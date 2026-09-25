@@ -18,7 +18,7 @@ import time
 import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol
 
 from kvcached.cross_page import CrossPageLayout, block_pages
 from kvcached.errors import MapQuarantinedError, QuarantinedResizeError, StateConsistencyError
@@ -36,6 +36,9 @@ from kvcached.utils import (
     get_kvcached_logger,
 )
 from kvcached.vmm_ops import kv_tensors_created
+
+if TYPE_CHECKING:
+    from kvcached.tp_ipc_util import GrowthRetry
 
 try:
     import kvcached.vmm_ops as kvcached_cpp
@@ -148,6 +151,7 @@ class KVCacheManager:
     # about the cache; available_size() re-fetches when the TTL elapses.
     _avail_physical_pages_cache: Optional[int] = None
     _avail_physical_pages_ts: float = 0.0
+    _growth_retry: Optional[GrowthRetry] = None
     _page_release_callbacks: tuple[weakref.WeakMethod, ...] = ()
     _block_backing: Optional[BlockBacking] = None
     _shrink_reclaimers: tuple[weakref.WeakMethod, ...] = ()
@@ -350,41 +354,17 @@ class KVCacheManager:
         if self.world_size > 1 or use_worker_ipc:
             try:
                 from kvcached.tp_ipc_util import (
+                    CapacityRejected,
+                    GrowthRetry,
                     broadcast_map_to_kv_tensors,
                     broadcast_unmap_from_kv_tensors,
+                    notify_physical_growth_capacity_changed,
                 )
 
-                # The native callback must not own the lifecycle holder:
-                # a recorded error's traceback can lead back to this manager,
-                # forming a cycle hidden from Python's garbage collector.
-                # Both wrappers re-raise unchanged, so alloc_page() and the
-                # prealloc thread see exactly the error they saw before. Only
-                # unmap failures change lifecycle state in phase 1:
-                #
-                # * A failed map broadcast is routinely the expected
-                #   co-tenancy capacity miss (#453): a worker that cannot
-                #   back the page replies status=error, the C++ alloc_page()
-                #   returns the page to its free list, and _alloc() turns the
-                #   re-raised error into a rollback and a scheduling miss
-                #   (None); the C++ prealloc thread likewise absorbs it. But
-                #   tp_ipc_util reports every per-rank failure, transport or
-                #   application, as one RuntimeError shape naming only the
-                #   first failing target (#373 kept that shape, renaming the
-                #   target "pp{p}/rank{r}" and propagating worker-side
-                #   failures that used to report success), so this layer
-                #   cannot tell that recoverable miss from an unknown or
-                #   partial cross-rank outcome without matching message
-                #   text. Rather than publish a sticky false DEGRADED for
-                #   normal memory pressure, phase 1 does not transition on
-                #   map failures; per-rank classification (safe miss stays
-                #   READY, unknown DEGRADED, confirmed partial FAILED) is
-                #   phase 2, once the broadcast returns structured per-rank
-                #   results.
-                # * A failed unmap broadcast has no recoverable caller: the
-                #   Python block ledger is updated before free_pages()
-                #   reaches the broadcast, so ranks may still hold mappings
-                #   the ledger dropped. That is an unknown cross-rank outcome
-                #   and degrades the pool per the #375 rule.
+                # Do not capture the manager in the native callbacks. They
+                # run on the prealloc thread too and must not take its lock.
+                retry = GrowthRetry(self.world_size, self.pp_rank)
+                self._growth_retry = retry
                 lifecycle_ref = weakref.ref(self._lifecycle)
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
@@ -400,8 +380,20 @@ class KVCacheManager:
                     group_id: int = self.group_id,
                 ) -> None:
                     """Wrapper for Python broadcast function"""
-                    broadcast_map_to_kv_tensors(
-                        world_size, offsets, pp_rank, group_id, offset_stride=offset_stride)
+                    # A multi-page failure does not rule out one page. Read
+                    # the token before IPC so a concurrent release wakes us.
+                    single = len(offsets) == 1
+                    epoch = retry.epoch() if single else ()
+                    try:
+                        broadcast_map_to_kv_tensors(
+                            world_size, offsets, pp_rank, group_id, offset_stride=offset_stride)
+                    except CapacityRejected as rejection:
+                        if single:
+                            retry.reject(epoch, rejection.targets)
+                        raise
+                    window = retry.window
+                    if window and window.probe_thread == threading.get_ident():
+                        window.grew = True
 
                 def unmap_callback(
                     world_size: int,
@@ -418,6 +410,13 @@ class KVCacheManager:
                         if lifecycle is not None:
                             lifecycle.record_broadcast_failure("unmap", exc)
                         raise
+                    # Returning this request's unpublished pages does not
+                    # resolve the shortfall that caused its own rollback.
+                    released = [offset // offset_stride for offset in offsets]
+                    own = retry.rolling_back or all(page in retry.rollback_pages for page in released)
+                    retry.rollback_pages.difference_update(released)
+                    notify_physical_growth_capacity_changed(
+                        world_size, pp_rank, rollback=retry.window if own else None)
 
                 # Set the callbacks in the PageAllocator
                 self.page_allocator.set_broadcast_map_callback(map_callback)
@@ -1038,6 +1037,8 @@ class KVCacheManager:
             return
         # These pages have never handed a block to the caller. Existing pages
         # and their deferred-release epochs are untouched by this rollback.
+        if self._growth_retry:
+            self._growth_retry.retire(page_ids, rollback=True)
         try:
             self.page_allocator.free_pages(page_ids)
         except Exception as exc:
@@ -1071,6 +1072,11 @@ class KVCacheManager:
         if counters is not None:
             counters["allocation_requests_total"] = counters.get("allocation_requests_total", 0) + 1
         reserved_before = len(self.reserved_blocks)
+        retry = self._growth_retry
+        window = retry.window if retry else None
+        if window:
+            window.probe_thread = threading.get_ident()
+            window.grew = False
         try:
             indices = self._alloc_impl(need_size, _skip_wait=_skip_wait, pack_pages=pack_pages)
             backing = getattr(self, "_block_backing", None)
@@ -1093,6 +1099,10 @@ class KVCacheManager:
                 counters["allocation_successes_total"] = counters.get("allocation_successes_total", 0) + 1
                 counters["allocated_blocks_total"] = counters.get("allocated_blocks_total", 0) + len(indices)
         if indices is not None and not _skip_wait:
+            # A probe succeeds only when the entire request was served.
+            # Preserve a newer rejection from the preallocation thread.
+            if retry and window and retry.window is window and window.grew:
+                retry.window = None
             # Blocks set aside by try_to_reserve() were counted when reserved.
             taken = len(indices) - (reserved_before - len(self.reserved_blocks))
             self._step_alloc_blocks = getattr(self, "_step_alloc_blocks", 0) + taken
@@ -1204,7 +1214,7 @@ class KVCacheManager:
                     # dead pool.
                     if self._record_native_fatal("alloc", e):
                         raise
-                    self._release_bound_empty_pages(bound_empty_pages)
+                    self._release_bound_empty_pages(bound_empty_pages, rollback=True)
                     self._rollback_partial_alloc(ret_index, num_from_reserved)
                     logger.warning(
                         f"alloc_page() failed after partially allocating "
@@ -1264,7 +1274,7 @@ class KVCacheManager:
             return None
         return ret_index
 
-    def _release_bound_empty_pages(self, page_ids: List[int]) -> None:
+    def _release_bound_empty_pages(self, page_ids: List[int], *, rollback: bool = False) -> None:
         """Unmap pages that hold no usable block under ``max_block_id``.
 
         _alloc_impl() holds such pages aside while it walks the allocator's
@@ -1275,6 +1285,8 @@ class KVCacheManager:
         """
         if not page_ids:
             return
+        if self._growth_retry:
+            self._growth_retry.retire(page_ids, rollback=rollback)
         try:
             self.page_allocator.free_pages(page_ids)
         except Exception as e:
@@ -1297,7 +1309,14 @@ class KVCacheManager:
         """
         page_blocks = ret_index[num_from_reserved:]
         if page_blocks:
-            self._free(page_blocks)
+            retry = self._growth_retry
+            if retry:
+                retry.rolling_back = True
+            try:
+                self._free(page_blocks)
+            finally:
+                if retry:
+                    retry.rolling_back = False
         reserved_blocks = ret_index[:num_from_reserved]
         if reserved_blocks:
             self.reserved_blocks = reserved_blocks + self.reserved_blocks
@@ -1527,6 +1546,11 @@ class KVCacheManager:
         if pages_to_free or surplus:
             if priority_active:
                 self._claim_priority_retired_pages(pages_to_free)
+            # Both the scheduler fence and the native reserve can delay
+            # unmap beyond rollback. A later retirement supersedes the tag.
+            retry = self._growth_retry
+            if retry:
+                retry.retire(pages_to_free + surplus, rollback=retry.rolling_back)
             if getattr(self, "defer_physical_release", False):
                 self._physical_release_epoch = (
                     getattr(self, "_physical_release_epoch", 0) + 1
@@ -2419,8 +2443,14 @@ class KVCacheManager:
                 if layout is not None:
                     avail_blocks = len(self.reserved_blocks) + sum(len(s) for s in layout.resident(self))
             else:
-                physical_free_pages = self._get_cached_avail_physical_pages()
                 backing = getattr(self, "_block_backing", None)
+                # Suppress only new ordinary growth. Keep mapped blocks and
+                # native reservations visible, including irregular geometry.
+                if layout is None and backing is None and self._growth_retry and self._growth_retry.blocked():
+                    physical_free_pages = 0
+                    self._avail_physical_pages_cache = None
+                else:
+                    physical_free_pages = self._get_cached_avail_physical_pages()
                 if backing is not None and (idle_bytes := backing.idle_bytes()):
                     room = self._avail_physical_bytes + idle_bytes
                     physical_free_pages = max(physical_free_pages, room // self._memory_limit_page_bundle_bytes())

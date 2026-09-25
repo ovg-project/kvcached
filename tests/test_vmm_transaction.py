@@ -563,3 +563,114 @@ def test_page_availability_observes_instance_budget(monkeypatch, tmp_path):
     finally:
         del allocator
         native.shutdown_kvcached()
+
+
+@pytest.mark.parametrize("reserved", [0, 1])
+@pytest.mark.parametrize("defer", [False, True])
+def test_native_release_notifies_a_waiting_manager(reserved, defer):
+    import subprocess
+    import sys
+
+    _compiled_vmm_ops()
+    # Native reserve limits are captured at extension load, not constructor time.
+    env = dict(os.environ, KVCACHED_MIN_RESERVED_PAGES=str(reserved),
+               KVCACHED_MAX_RESERVED_PAGES=str(reserved))
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys, tempfile; from pathlib import Path; import pytest; "
+         "check = runpy.run_path(sys.argv[1])['_check_deferred_capacity_notification']; "
+         "\nwith tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as mp:\n"
+         "    check(mp, Path(root), int(sys.argv[2]), bool(int(sys.argv[3])))",
+         __file__, str(reserved), str(int(defer))],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check_deferred_capacity_notification(monkeypatch, tmp_path, reserved, defer):
+    import tempfile
+
+    from kvcached import tp_ipc_util as ipc
+    from kvcached.integration.vllm import interfaces
+    from kvcached.kv_cache_manager import KVCacheManager
+
+    vmm_ops = _compiled_vmm_ops()
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
+    offsets, _ = _create_layout(vmm_ops, False, False)
+    import kvcached.kv_cache_manager as manager_module
+
+    page_size = 2 * 1024 * 1024
+    monkeypatch.setattr(manager_module, "PAGE_SIZE", page_size)
+    monkeypatch.setattr(manager_module, "PAGE_PREALLOC_ENABLED", False)
+    monkeypatch.setattr(manager_module, "CONTIGUOUS_LAYOUT", False)
+    monkeypatch.setattr(manager_module, "DEFAULT_IPC_NAME", "epoch-" + uuid.uuid4().hex[:8])
+    monkeypatch.setattr(interfaces, "should_use_worker_ipc", lambda: True)
+    monkeypatch.setattr(ipc, "_PHYSICAL_DEVICE_ID_CACHE", {})
+    socket_root = tempfile.TemporaryDirectory(prefix="kv-epoch-", dir="/tmp")
+    monkeypatch.setattr(ipc, "SOCKET_DIR", socket_root.name)
+    ipc.start_worker_listener_thread(0, device_index=0)
+    manager = None
+    try:
+        # Check the actual native prepare result, worker reply and IPC
+        # classification before letting the manager grow.
+        assert vmm_ops.set_instance_budget_limit(0, 1) == "applied"
+        with pytest.raises(ipc.CapacityRejected):
+            ipc.broadcast_map_to_kv_tensors(1, [0])
+        assert vmm_ops.set_instance_budget_limit(8 * page_size, 2) == "applied"
+        manager = KVCacheManager(len(offsets), 1, page_size, 2, defer_physical_release=defer)
+        blocks = manager.alloc(1)
+        assert blocks == [0]
+        waiter = ipc.GrowthRetry(1, 0)
+        before = waiter.epoch()
+        for _ in range(8):
+            waiter.reject(before, [(0, 0)])
+        assert waiter.blocked()
+        manager.free(blocks)
+        if defer:
+            assert waiter.epoch() == before
+            manager.release_retired_pages_through(manager.capture_physical_release_marker())
+        if reserved:
+            # Retirement alone may keep an idle page mapped for reuse.
+            assert waiter.epoch() == before
+            manager.trim()
+        assert waiter.epoch() != before
+        assert waiter.window is not None
+        waiter.window.next_poll = 0
+        assert not waiter.blocked()
+
+        # Simulate a request that grew one page, then failed to get the
+        # next. The delayed release must not wake the request's own retry.
+        retry = manager._growth_retry
+        assert retry is not None
+        for _attempt in range(2):
+            if retry.window:
+                retry.window.deadline = 0
+            partial = manager.alloc(1)
+            assert partial is not None
+            before = retry.epoch()
+            for _ in range(8):
+                retry.reject(before, [(0, 0)])
+                waiter.reject(before, [(0, 0)])
+            assert waiter.blocked()
+            manager._rollback_partial_alloc(partial, 0)
+            if defer:
+                manager.release_retired_pages_through(manager.capture_physical_release_marker())
+            assert manager.page_allocator.get_num_reserved_pages() == reserved
+            manager.trim()
+            assert waiter.window is not None
+            waiter.window.next_poll = 0
+            assert not waiter.blocked()
+            assert retry.epoch() != before
+            assert retry.window is not None
+            retry.window.next_poll = 0
+            assert retry.blocked()
+        assert retry.window is not None
+        retry.window.deadline = 0
+        assert manager.alloc(1) is not None
+        assert retry.window is None
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        assert ipc.stop_worker_listener_threads()
+        vmm_ops.shutdown_kvcached()
+        socket_root.cleanup()
