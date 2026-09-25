@@ -1147,8 +1147,6 @@ class KVCacheManager:
         # Retired pages must remain free for shrink or priority reclamation.
         retiring = self._unreusable_page_ids()
         ret_index = []
-        page: Optional[InternalPage] = None
-
         remaining_need = need_size
         # Pages mapped by this loop whose whole blocks all sit at or past
         # max_block_id. They are released together once the loop settles:
@@ -1168,18 +1166,14 @@ class KVCacheManager:
         while remaining_need > 0:  # Allocate the remaining blocks from pages
             if not self.avail_pages or (retiring and all(pid in retiring for pid in self.avail_pages)):
                 # Guarded local pages do not prevent using spare native capacity.
-                # Only alloc_page() is recoverable here. available_size() saw
-                # enough logical capacity, but another instance sharing the
-                # physical pool consumed pages before we reached this call, so
-                # roll back and report an allocation miss instead of leaking
-                # blocks or crashing. Anything else raising in this loop is an
-                # invariant failure (e.g. InternalPage.alloc()'s "Not enough
-                # free blocks in page", raised after _pick_avail_page() has
-                # already removed the page from avail_pages and before its
-                # blocks reach ret_index, which rollback therefore cannot
-                # restore) and must stay fail-loud.
+                # A page holds at most this many whole blocks. Alignment
+                # gaps and the ID bound can require another pass.
+                per_page = self.page_size // self.block_mem_size
+                count = (remaining_need + per_page - 1) // per_page
+                # Only the native claim can be a recoverable capacity miss.
                 try:
-                    page = self.page_allocator.alloc_page()
+                    pages = ([self.page_allocator.alloc_page()] if count == 1
+                             else self.page_allocator.alloc_pages(count))
                     # A new mapping changes the driver's free capacity.
                     self._avail_physical_pages_cache = None
                 except StateConsistencyError as e:
@@ -1210,28 +1204,17 @@ class KVCacheManager:
                         f"alloc_page() failed after partially allocating "
                         f"{len(ret_index)}/{need_size} blocks; rolled back: {e}")
                     return None
-                self._increment_operation_counter("manager_page_allocations_total")
-                if self.max_block_id is None:
-                    page.init(self.block_mem_size)
-                else:
-                    page.init(self.block_mem_size, self.max_block_id)
-                # __init__ rejects geometries where a page can hold no whole
-                # block, so with no ID bound a blockless page is an invariant
-                # failure; parking it would keep it mapped forever (free()
-                # never visits a page without blocks), so fail loud. Under
-                # max_block_id, pages at the end of the backing span hold
-                # only IDs past the bound (the #619 exhaustion review), and
-                # the free list can serve one while usable pages sit behind
-                # it: hold it aside and take the next page.
-                if page.num_free_blocks() == 0:
-                    if self.max_block_id is not None:
-                        bound_empty_pages.append(page.page_id)
-                        continue
-                    raise StateConsistencyError(
-                        f"page {page.page_id} holds no whole "
-                        f"{self.block_mem_size}-byte block; the page geometry "
-                        "check should have rejected this configuration")
-                self.num_avail_blocks += page.num_free_blocks()
+                self._increment_operation_counter("manager_page_allocations_total", len(pages))
+                for page in pages:
+                    if self.max_block_id is None:
+                        page.init(self.block_mem_size)
+                    else:
+                        page.init(self.block_mem_size, self.max_block_id)
+                    if not page.num_free_blocks() and self.max_block_id is None:
+                        raise StateConsistencyError(
+                            f"page {page.page_id} holds no whole "
+                            f"{self.block_mem_size}-byte block")
+                self.num_avail_blocks += sum(page.num_free_blocks() for page in pages)
             else:
                 page = self._pick_avail_page(
                     1 if pack_pages else remaining_need, skip=retiring)
@@ -1244,18 +1227,26 @@ class KVCacheManager:
                         for epoch, page_ids in self._retired_pages
                         if (remaining := [pid for pid in page_ids if pid != page.page_id])
                     ]
-            num_from_page = min(page.num_free_blocks(), remaining_need)
-            alloced_index = page.alloc(num_from_page)
-            if getattr(self, "logical_num_blocks", None) is not None:
-                self._logical_allocated_blocks += len(alloced_index)
-            ret_index.extend(alloced_index)
-            if page.full():
-                self.full_pages[page.page_id] = page
-            else:
-                self.avail_pages[page.page_id] = page
+                pages = [page]
 
-            self.num_avail_blocks -= num_from_page
-            remaining_need -= num_from_page
+            # Consume new pages in order without best-fit scans. Hold empty
+            # bounded pages aside until the whole request settles.
+            for page in pages:
+                if not page.num_free_blocks():
+                    bound_empty_pages.append(page.page_id)
+                    continue
+                num_from_page = min(page.num_free_blocks(), remaining_need)
+                alloced_index = page.alloc(num_from_page)
+                if getattr(self, "logical_num_blocks", None) is not None:
+                    self._logical_allocated_blocks += len(alloced_index)
+                ret_index.extend(alloced_index)
+                if page.full():
+                    self.full_pages[page.page_id] = page
+                else:
+                    self.avail_pages[page.page_id] = page
+
+                self.num_avail_blocks -= num_from_page
+                remaining_need -= num_from_page
 
         self._release_bound_empty_pages(bound_empty_pages)
         if (not _skip_wait and getattr(self, "_block_backing", None) is not None

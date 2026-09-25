@@ -911,27 +911,38 @@ def test_coupled_failed_trim_retries_debt_without_freeing_twice(manager_module, 
     assert freed == [1] and swa._priority_reserve_debt == 0
 
 
-def test_coupled_partial_allocation_rollback_keeps_shared_allowance(manager_module, monkeypatch):
+@pytest.mark.parametrize("resident", [False, True])
+def test_coupled_partial_allocation_rollback_keeps_shared_allowance(manager_module, monkeypatch, resident):
     _, _, plan = manager_module
     (full, swa), group = _coupled_managers(monkeypatch)
     plan.update(limit_bytes=4, running_bytes=4)
     full.reclaim_for_priority()
+    if resident:
+        # Start with one reusable mapping. Only this page can be returned
+        # by manager rollback and spend the shared release allowance.
+        page = full.page_allocator.alloc_page()
+        page.init(full.block_mem_size)
+        full.avail_pages[page.page_id] = page
+        full.num_avail_blocks += page.num_free_blocks()
     original = full.page_allocator.alloc_page
     attempts = []
 
     def allocate():
         attempts.append(1)
-        if len(attempts) == 2:
+        if resident or len(attempts) == 2:
             raise RuntimeError("physical pool exhausted")
         return original()
 
     monkeypatch.setattr(full.page_allocator, "alloc_page", allocate)
     assert full.alloc(8) is None
-    assert len(full.page_allocator.inuse) == 2
-    assert not group.pending() and group.limit == 0
-    # The rollback already consumed the allowance. A later coupled free is retained.
+    assert len(attempts) == (1 if resident else 2)
+    assert full.page_allocator.inuse == {0, 1}
+    assert group.pending() == (not resident)
+    assert group.limit == (0 if resident else 4)
+    # An atomic batch miss leaves the allowance available to the other pool.
     swa.free([4, 5, 6, 7])
-    assert swa._priority_empty_ids() == [1]
+    assert swa._priority_empty_ids() == ([1] if resident else [])
+    assert not group.pending() and group.limit == 0
 
 
 def test_sglang_partial_cache_page_is_not_offered_but_evicts_when_asked(manager_module, monkeypatch):
