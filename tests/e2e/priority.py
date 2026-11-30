@@ -14,7 +14,9 @@ the limit case needs an operator's `kvctl limit`:
      top of what is free: the ledger must show H's shortfall and L's
      watermark, L must release most of what it grew, and H must grow past
      what was free when its burst landed, which it can only do with the
-     memory L gave back;
+     memory L gave back; the charges must move with the pages, L's below
+     its pre-burst charge and H's past its own by more than was free,
+     since usage alone can rise on H's own preallocated pages;
   4. every request of both servers must finish, and greedy probes before
      and after must give the same tokens on each server.
 The ledger evidence comes from `kvctl list --json` sampled during the burst,
@@ -84,8 +86,9 @@ WORKLOAD = (
     f"burst: distinct {PROMPT_WORDS}-word filler prompts with {MAX_TOKENS} output "
     f"tokens and ignore_eos, all at once, sized to {TARGET:.0%} of the free memory "
     "plus what L holds",
-    f"`kvctl list --json` is sampled every {LEDGER_POLL:.0f} s during the burst for "
-    "H's shortfall and L's watermark",
+    "`kvctl list --json` is read once just before the burst for both servers' "
+    f"charged-bytes baseline, then sampled every {LEDGER_POLL:.0f} s during it for "
+    "H's shortfall, L's watermark and both charges",
     "3 greedy probe prompts of 32 tokens on each server before and after",
 )
 CHECKS = {
@@ -101,6 +104,10 @@ CHECKS = {
     "l_released_for_h": "after the burst, L holds less than half of what it grew",
     "h_reused_l_memory": "H's KV usage grows past what was free when its burst "
                          "landed",
+    "l_charge_fell": "a burst sample shows L's charged bytes below its pre-burst "
+                     "baseline",
+    "h_charge_grew": "H's charged bytes peak more than the initial free bytes "
+                     "above its pre-burst baseline",
     "<server>_probe_unchanged": "the probes give the same tokens before and after",
     "<server>_alive": "the server is still running at the end",
     "<server>_<shutdown check>": "the shutdown and cleanup checks of each server",
@@ -149,27 +156,48 @@ def ledger_stats(text: str, ipcs: Sequence[str]) -> dict[str, dict[str, int]]:
 
 class Ledger:
     """Sample both servers' ledger state during the burst via `kvctl list
-    --json`, run where the servers run, as `kvctl priority` is."""
+    --json`, run where the servers run, as `kvctl priority` is. The
+    constructor takes one synchronous sample before the thread starts: the
+    pre-burst baseline the charge checks compare against."""
 
     def __init__(self, ct: Container, ipcs: Sequence[str]) -> None:
         self.ct = ct
         self.ipcs = tuple(ipcs)
         self.samples: list[tuple[float, dict[str, dict[str, int]]]] = []
+        self.baseline = self._sample()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def _sample(self) -> dict[str, dict[str, int]]:
+        proc = self.ct.exec(f"kvctl list --json {shlex.join(self.ipcs)}", timeout=60)
+        text = proc.stdout.decode(errors="replace") if proc.returncode == 0 else ""
+        stats = ledger_stats(text, self.ipcs)
+        self.samples.append((time.time(), stats))
+        return stats
+
     def _run(self) -> None:
-        cmd = f"kvctl list --json {shlex.join(self.ipcs)}"
         while not self._stop.is_set():
-            proc = self.ct.exec(cmd, timeout=60)
-            text = proc.stdout.decode(errors="replace") if proc.returncode == 0 else ""
-            self.samples.append((time.time(), ledger_stats(text, self.ipcs)))
+            self._sample()
             self._stop.wait(LEDGER_POLL)
 
     def peak(self, ipc: str, field: str, since: float = 0.0) -> int:
         return max((s.get(ipc, {}).get(field, 0) for t, s in self.samples if t >= since),
                    default=0)
+
+    def base(self, ipc: str, field: str) -> Optional[int]:
+        """The baseline value, None when the pre-burst sample did not carry
+        the instance, so missing evidence fails a check instead of passing."""
+        stats = self.baseline.get(ipc)
+        return None if stats is None else stats.get(field, 0)
+
+    def floor(self, ipc: str, field: str, since: float = 0.0) -> Optional[int]:
+        """The smallest sampled value, None when no sample since `since`
+        carried the instance: a dead server must fail the falling-charge
+        check, not pass it with a phantom 0."""
+        values = [s[ipc].get(field, 0) for t, s in self.samples
+                  if t >= since and ipc in s]
+        return min(values) if values else None
 
     def timeline(self) -> list[dict[str, Any]]:
         """Per-sample ledger stats in MiB, for the case log."""
@@ -182,17 +210,28 @@ class Ledger:
         self._thread.join()
 
 
-def priority_checks(mem: Mapping[str, float], shortfall_h: int,
-                    watermark_l: int) -> list[Check]:
+def priority_checks(mem: Mapping[str, float], shortfall_h: int, watermark_l: int,
+                    charges: Mapping[str, Optional[int]]) -> list[Check]:
     """Whether the memory and the ledger moved as #585's watermark semantics
     say. `mem` is in bytes: L's usage idle (l_idle), what the fill grew it
     (l_growth), at the burst (l_at_burst) and after it (l_after), H's growth
     during the burst (h_growth), and the GPU memory free when the burst
     landed (free_at_burst). The ledger peaks are H's posted shortfall and
-    L's watermark during the burst, 0 when no sample carried one."""
+    L's watermark during the burst, 0 when no sample carried one. `charges`
+    is the charged_bytes evidence, the pre-burst baseline of each server
+    (l_base, h_base) and the burst samples' extremes (l_low, h_peak), None
+    when no sample carried the instance: usage can rise on H's own
+    preallocated pages, so the handoff is physical only if L's charge falls
+    below its baseline and H's grows past its own by more than was free."""
     held = mem["l_at_burst"] - mem["l_idle"]
     kept = mem["l_after"] - mem["l_idle"]
     grew = f"of the {mem['l_growth'] / MIB:.0f} MiB it grew"
+    l_base, l_low = charges["l_base"], charges["l_low"]
+    h_base, h_peak = charges["h_base"], charges["h_peak"]
+
+    def mib(value: Optional[int]) -> str:
+        return "no sample" if value is None else f"{value / MIB:.0f} MiB"
+
     return [
         Check("l_held_at_burst", held >= 0.5 * mem["l_growth"],
               f"L held {held / MIB:.0f} MiB {grew} when H's burst landed"),
@@ -205,6 +244,16 @@ def priority_checks(mem: Mapping[str, float], shortfall_h: int,
         Check("h_reused_l_memory", mem["h_growth"] > mem["free_at_burst"],
               f"H grew {mem['h_growth'] / MIB:.0f} MiB; {mem['free_at_burst'] / MIB:.0f} "
               "MiB was free when its burst landed"),
+        Check("l_charge_fell",
+              l_base is not None and l_low is not None and l_low < l_base,
+              f"L's lowest charge in the burst samples is {mib(l_low)} against "
+              f"{mib(l_base)} just before it"),
+        Check("h_charge_grew",
+              h_base is not None and h_peak is not None
+              and h_peak - h_base > mem["free_at_burst"],
+              f"H's charge peaked at {mib(h_peak)} from {mib(h_base)} just before "
+              f"the burst, with {mem['free_at_burst'] / MIB:.0f} MiB free at its "
+              "start"),
     ]
 
 
@@ -332,7 +381,11 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
                  "l_after": l_after, "h_growth": h_growth,
                  "free_at_burst": free_at_burst},
                 ledger.peak(high.ipc, "shortfall_bytes", t_burst),
-                ledger.peak(low.ipc, "watermark_bytes", t_burst))
+                ledger.peak(low.ipc, "watermark_bytes", t_burst),
+                {"l_base": ledger.base(low.ipc, "charged_bytes"),
+                 "h_base": ledger.base(high.ipc, "charged_bytes"),
+                 "l_low": ledger.floor(low.ipc, "charged_bytes", t_burst),
+                 "h_peak": ledger.peak(high.ipc, "charged_bytes", t_burst)})
             res.log["ledger_mib"] = ledger.timeline()
             drain(usage, high)
 

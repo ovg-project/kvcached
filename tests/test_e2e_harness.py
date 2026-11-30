@@ -348,12 +348,13 @@ def test_set_priority_requires_an_accepted_publish():
     assert set_priority(ct(1), "e2e_1_hi", 1) == "kvctl failed"
 
 
-def _failed_priority_checks(mem, shortfall_h, watermark_l):
+def _failed_priority_checks(mem, shortfall_h, watermark_l, charges):
     from e2e.priority import priority_checks
 
     mib = 1 << 20
-    return {c.name for c in priority_checks({k: v * mib for k, v in mem.items()},
-                                            shortfall_h * mib, watermark_l * mib) if not c.ok}
+    return {c.name for c in priority_checks(
+        {k: v * mib for k, v in mem.items()}, shortfall_h * mib, watermark_l * mib,
+        {k: None if v is None else v * mib for k, v in charges.items()}) if not c.ok}
 
 
 def test_priority_checks_need_the_ledger_and_the_release():
@@ -362,15 +363,59 @@ def test_priority_checks_need_the_ledger_and_the_release():
     # L kept 300 MiB, and H grew past the 2500 MiB that were free.
     mem = {"l_idle": 100, "l_growth": 6000, "l_at_burst": 6100, "l_after": 400,
            "h_growth": 5000, "free_at_burst": 2500}
-    assert failed(mem, 800, 320) == set()
+    # The burst samples show the handoff in the ledger too: L's charge fell
+    # from 6200 to 500 and H's grew from 100 past the 2500 free, to 5100.
+    charge = {"l_base": 6200, "l_low": 500, "h_base": 100, "h_peak": 5100}
+    assert failed(mem, 800, 320, charge) == set()
     # The ledger evidence is required on both sides: H must have posted a
     # shortfall and L must have seen a watermark.
-    assert failed(mem, 0, 320) == {"h_shortfall_posted"}
-    assert failed(mem, 800, 0) == {"l_watermark_raised"}
+    assert failed(mem, 0, 320, charge) == {"h_shortfall_posted"}
+    assert failed(mem, 800, 0, charge) == {"l_watermark_raised"}
     # L kept its cache: more than half of what it grew is still charged.
-    assert failed(dict(mem, l_after=3200), 800, 320) == {"l_released_for_h"}
+    assert failed(dict(mem, l_after=3200), 800, 320, charge) == {"l_released_for_h"}
     # H grew into memory that was free anyway, not into what L gave back.
-    assert failed(dict(mem, h_growth=2400), 800, 320) == {"h_reused_l_memory"}
+    assert failed(dict(mem, h_growth=2400), 800, 320, charge) == {"h_reused_l_memory"}
     # L reached the burst with less than half of what it grew, e.g. with its
     # retention cap still on: the case must fail its pressure precondition.
-    assert failed(dict(mem, l_at_burst=2900, l_after=200), 800, 320) == {"l_held_at_burst"}
+    assert failed(dict(mem, l_at_burst=2900, l_after=200), 800, 320,
+                  charge) == {"l_held_at_burst"}
+
+
+def test_priority_checks_need_the_charges_to_move():
+    failed = _failed_priority_checks
+    mem = {"l_idle": 100, "l_growth": 6000, "l_at_burst": 6100, "l_after": 400,
+           "h_growth": 5000, "free_at_burst": 2500}
+    charge = {"l_base": 6200, "l_low": 500, "h_base": 100, "h_peak": 5100}
+    # Usage counts in-use pages, so H's usage can rise on its own
+    # preallocated pages: unchanged charges must fail the charge checks even
+    # though h_growth clears the free_at_burst bar.
+    assert failed(mem, 800, 320, dict(charge, l_low=6200, h_peak=100)) == {
+        "l_charge_fell", "h_charge_grew"}
+    # H's charge must grow past its baseline by more than the free bytes;
+    # 2600 - 100 = 2500 is not beyond them.
+    assert failed(mem, 800, 320, dict(charge, h_peak=2600)) == {"h_charge_grew"}
+    # Missing evidence fails: a baseline or burst-sample stream that did not
+    # carry the instance must not pass as a fallen or grown charge.
+    assert failed(mem, 800, 320, dict(charge, l_low=None)) == {"l_charge_fell"}
+    assert failed(mem, 800, 320, dict(charge, l_base=None, h_base=None)) == {
+        "l_charge_fell", "h_charge_grew"}
+
+
+def test_ledger_baseline_and_floor_need_the_instance():
+    from e2e.priority import Ledger
+
+    # No thread, no kvctl: the accessors read recorded samples only.
+    ledger = Ledger.__new__(Ledger)
+    ledger.ipcs = ("e2e_1_lo", "e2e_1_hi")
+    ledger.baseline = {"e2e_1_lo": {"charged_bytes": 600}}
+    ledger.samples = [
+        (1.0, {"e2e_1_lo": {"charged_bytes": 600}, "e2e_1_hi": {"charged_bytes": 50}}),
+        (2.0, {"e2e_1_lo": {"charged_bytes": 200}}),
+        (3.0, {"e2e_1_hi": {"charged_bytes": 950}}),
+    ]
+    assert ledger.base("e2e_1_lo", "charged_bytes") == 600
+    assert ledger.base("e2e_1_hi", "charged_bytes") is None
+    assert ledger.floor("e2e_1_lo", "charged_bytes") == 200
+    assert ledger.floor("e2e_1_lo", "charged_bytes", since=3.0) is None
+    assert ledger.floor("e2e_1_hi", "charged_bytes", since=2.0) == 950
+    assert ledger.peak("e2e_1_hi", "charged_bytes") == 950
