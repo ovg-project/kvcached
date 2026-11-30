@@ -13,6 +13,7 @@ from __future__ import annotations
 import sys
 import threading
 import types
+from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
@@ -246,9 +247,18 @@ def test_page_index_counts_pages_of_only_evictable_blocks():
     assert sorted(index.victims(10, max_pages=1)) == [0, 1]
 
 
-def test_sglang_cache_owner_counts_and_evicts_pages(monkeypatch):
+@pytest.mark.parametrize("swa", [False, True], ids=["full", "swa"])
+def test_sglang_cache_owner_counts_and_evicts_pages(monkeypatch, swa):
     from kvcached.integration.sglang import patches
 
+    @dataclass
+    class EvictParams:
+        # SGLang v0.5.11 requires an explicit FULL demand, even for SWA-only requests.
+        num_tokens: int
+        swa_num_tokens: int = 0
+        mamba_num: int = 0
+
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: EvictParams)
     evicted: list[int] = []
 
     class Cache:
@@ -258,18 +268,28 @@ def test_sglang_cache_owner_counts_and_evicts_pages(monkeypatch):
         def evictable_size(self) -> int:
             return self.tokens
 
+        def swa_evictable_size(self) -> int:
+            return self.tokens
+
     cache = Cache()
 
-    def evict(target: Any, num_tokens: int) -> None:
-        evicted.append(num_tokens)
-        target.tokens -= min(target.tokens, num_tokens)
+    def evict(target: Any, params: Any) -> None:
+        tokens = params.swa_num_tokens if swa else params.num_tokens
+        assert (params.num_tokens if swa else params.swa_num_tokens) == 0
+        assert params.mamba_num == 0
+        evicted.append(tokens)
+        target.tokens -= min(target.tokens, tokens)
 
     class Scheduler:
         tree_cache = cache
+        token_to_kv_pool_allocator: Any = None
 
-    monkeypatch.setattr(patches, "_evict_prefix_cache", evict)
+    monkeypatch.setattr(patches, "evict_prefix_cache", evict)
     scheduler = Scheduler()
     manager = types.SimpleNamespace(page_size=8, block_mem_size=2)
+    if swa:
+        scheduler.token_to_kv_pool_allocator = types.SimpleNamespace(
+            swa_attn_allocator=types.SimpleNamespace(kvcached_allocator=manager))
     reclaimer = patches._PrefixCacheShrinkReclaimer(scheduler, manager)
     # Eight tokens per page: 20 tokens fill two whole pages; the partial
     # third page is not counted.
@@ -696,13 +716,14 @@ def test_explicit_shrink_releases_safe_retained_empty_pages(manager_module):
     assert manager.page_allocator.reserved == 0
 
 
-def _coupled_managers(monkeypatch, *, deferred=False, swa_layers=1):
+def _coupled_managers(monkeypatch, *, deferred=False, swa_layers=1, count=2):
     from test_prefix_cache_shrink import FakePage, _make_manager
 
     from kvcached import kv_cache_manager
     from kvcached.priority_reclaim import PriorityReclaimGroup
 
-    members: tuple[Any, ...] = (_make_manager(deferred), _make_manager(deferred))
+    monkeypatch.setattr(kv_cache_manager, "InternalPage", FakePage)
+    members: tuple[Any, ...] = tuple(_make_manager(deferred) for _ in range(count))
     ops = sys.modules.get("kvcached.vmm_ops")
     if ops is None:
         ops = types.ModuleType("kvcached.vmm_ops")
@@ -716,7 +737,6 @@ def _coupled_managers(monkeypatch, *, deferred=False, swa_layers=1):
         return True
 
     monkeypatch.setattr(ops, "_publish_pool_reclaimable", publish_pools, raising=False)
-    monkeypatch.setattr(kv_cache_manager, "InternalPage", FakePage)
     for i, member in enumerate(members):
         member.group_id = i
         member.world_size = 1
@@ -728,6 +748,26 @@ def _coupled_managers(monkeypatch, *, deferred=False, swa_layers=1):
         assert member.alloc(7) == list(range(1, 8))
     members[1].num_layers = swa_layers
     return members, PriorityReclaimGroup(members)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_multiple_native_backings_share_one_reclaim_allowance(manager_module, monkeypatch, deferred):
+    _, _, plan = manager_module
+    members, group = _coupled_managers(monkeypatch, deferred=deferred, count=4)
+    plan.update(limit_bytes=8, running_bytes=8)
+    assert members[0].reclaim_for_priority() == 2
+    before = sum(len(member.page_allocator.inuse) * member._memory_limit_page_bundle_bytes()
+                 for member in members)
+    for member in reversed(members):
+        member.free([4, 5, 6, 7])
+    assert not group.pending()
+    if deferred:
+        for member in members:
+            member.release_retired_pages_through(member.capture_physical_release_marker())
+    after = sum(len(member.page_allocator.inuse) * member._memory_limit_page_bundle_bytes()
+                for member in members)
+    assert before - after == 8
+    assert sum(len(member._priority_empty_ids()) for member in members) == 2
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -1031,3 +1071,25 @@ def test_coupled_reclaim_refreshes_pool_metadata_after_legacy_publication(manage
     plan.update(limit_bytes=0)
     group.reclaim()
     assert published.call_count == before + 1
+
+
+def test_rank_local_reporting_never_executes_victim_reclamation(manager_module, monkeypatch):
+    from kvcached.priority_reclaim import PriorityReclaimGroup
+
+    members, _ = _coupled_managers(monkeypatch, swa_layers=2)
+    full, swa = members
+    monkeypatch.setattr(full, "_reclaimable_levels", lambda: (1, 0, 0))
+    monkeypatch.setattr(swa, "_reclaimable_levels", lambda: (2, 0, 0))
+    group = PriorityReclaimGroup(members, report_only=True)
+    _, posted, plan = manager_module
+    plan.update(limit_bytes=8, running_bytes=8)
+    assert group.reclaim() == 0
+    full_bytes = full._memory_limit_page_bundle_bytes()
+    swa_bytes = swa._memory_limit_page_bundle_bytes()
+    posted.assert_called_once_with(full_bytes + 2 * swa_bytes, 0, 0, 0)
+    assert not group.active
+    monkeypatch.setattr(swa, "_reclaimable_levels", lambda: (0, 0, 0))
+    assert group.reclaim() == 0
+    assert posted.call_args_list == [
+        mock.call(full_bytes + 2 * swa_bytes, 0, 0, 0), mock.call(full_bytes, 0, 0, 0),
+    ]
