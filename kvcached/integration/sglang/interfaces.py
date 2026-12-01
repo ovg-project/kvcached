@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -57,22 +58,36 @@ SUPPORTED_ATTENTION_TYPES = ("MHA", "GQA", "MLA")
 SUPPORTED_KV_LAYOUTS = ("NHD",)
 
 
+def per_layer_layout_available() -> bool:
+    """Whether this worker can use dense per-layer views for a resident pool."""
+    if _kvcached_initialized:
+        return not _contiguous_layout
+    return os.getenv("KVCACHED_CONTIGUOUS_LAYOUT", "").lower() != "true"
+
+
 def init_kvcached(
     tp_rank: int = 0,
     world_size: int = 1,
     pp_rank: int = 0,
     device: Optional[str] = None,
     async_sched: bool = False,
+    *,
+    contiguous_layout: Optional[bool] = None,
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _async_sched, _world_size, _pp_rank
+    global _contiguous_layout
     if _kvcached_initialized:
+        if contiguous_layout is not None and contiguous_layout != _contiguous_layout:
+            raise KVCachedConfigError("Cannot change KV layout after worker initialization")
         return
 
     if device is None:
         device = f"cuda:{torch.cuda.current_device()}"
     device = normalize_gpu_device(device)
 
-    _init_kvcached_impl(device, PAGE_SIZE, _contiguous_layout)
+    layout = _contiguous_layout if contiguous_layout is None else contiguous_layout
+    _init_kvcached_impl(device, PAGE_SIZE, layout)
+    _contiguous_layout = layout
     _kvcached_initialized = True
     _kvcached_device = device
     _async_sched = async_sched
@@ -90,7 +105,7 @@ def init_kvcached(
 
 def shutdown_kvcached() -> bool:
     """Release KV resources, or return False if an active listener needs a retry."""
-    global _kvcached_initialized, _kvcached_device, _async_sched
+    global _kvcached_initialized, _kvcached_device, _async_sched, _contiguous_layout
     if not _kvcached_initialized:
         clear_registered_kv_cache_pools(integration="sglang")
         runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
@@ -103,6 +118,7 @@ def shutdown_kvcached() -> bool:
     clear_registered_kv_cache_pools(integration="sglang")
     runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
     _kvcached_initialized = False
+    _contiguous_layout = CONTIGUOUS_LAYOUT
     _kvcached_device = None
     _async_sched = False
     return True
@@ -654,6 +670,7 @@ def get_kv_cache_manager(
         # SWA and Mamba pools differ in size from the full-attention pool:
         # each needs its own limit and usage, i.e. its own segment.
         own_segment=True,
+        contiguous_layout=_contiguous_layout,
         page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
     )
     register_kv_cache_pool(

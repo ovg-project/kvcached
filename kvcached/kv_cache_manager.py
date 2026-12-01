@@ -163,6 +163,7 @@ class KVCacheManager:
         logical_num_blocks: Optional[int] = None,
         max_block_id: Optional[int] = None,
         permanent_block_ids: tuple[int, ...] = (),
+        contiguous_layout: Optional[bool] = None,
     ):
         """
         Args:
@@ -220,6 +221,8 @@ class KVCacheManager:
         self.block_mem_size = block_size * cell_size
         self.num_layers = num_layers
         self.num_kv_buffers = num_kv_buffers
+        if contiguous_layout is None:
+            contiguous_layout = CONTIGUOUS_LAYOUT
         self.reserve_null_block = reserve_null_block
         self.group_id = group_id
         self._pool_name = pool_name
@@ -296,7 +299,7 @@ class KVCacheManager:
             self.world_size,
             pp_rank=self.pp_rank,
             async_sched=async_sched,
-            contiguous_layout=CONTIGUOUS_LAYOUT,
+            contiguous_layout=contiguous_layout,
             enable_page_prealloc=PAGE_PREALLOC_ENABLED,
             num_kv_buffers=self.num_kv_buffers,
             group_id=self.group_id,
@@ -362,7 +365,7 @@ class KVCacheManager:
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
                 offset_stride = self.page_size
-                if CONTIGUOUS_LAYOUT:
+                if contiguous_layout:
                     offset_stride *= self.num_layers * self.num_kv_buffers
 
                 # Wrap Python functions to match C++ callback signature

@@ -3,11 +3,14 @@
 
 """Physical backing for the native paged allocation boundaries in SGLang 0.5.20."""
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 
 import torch
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.utils import get_num_new_pages
+
+from kvcached.integration.sglang.dsv4_backing import _largest_fitting_prefix
 
 
 class _PreparedPages(AbstractContextManager):
@@ -45,16 +48,86 @@ class _PreparedPages(AbstractContextManager):
 class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     """Keep native page placement, prefix ownership, and deferred free groups."""
 
+    _kvcached_native_dsa = True
+
     def __init__(self, *args, backing, **kwargs):
         self.backing = backing
         self._failed = False
         self._prepared = None
         self._decode_pages = set()
+        self._missed_prefix = ()
+        self._token_budget = ContextVar("dsa_token_budget", default=None)
         super().__init__(*args, **kwargs)
+
+    @property
+    def _kvcached_dsa_mla_backing(self):
+        return self.backing
 
     def _require_healthy(self):
         if self._failed:
             raise RuntimeError("DSA page ownership is uncertain after an allocation error")
+
+    def _local_capacity(self):
+        self._require_healthy()
+        self.backing.manager.apply_resize_target()
+        native = super().available_size()
+        capacity = min(native, (self.backing.available_pages() + len(self._decode_pages)) * self.page_size)
+        if not self._missed_prefix or not capacity:
+            return capacity
+        # Idle bytes in a partly backed page do not fund a different native
+        # ID. Only inspect placement after a real miss, until it can grow.
+        limit = min(len(self._missed_prefix), capacity // self.page_size)
+        prefix = tuple(self.get_all_free_pages()[:limit].tolist())
+        if prefix == self._missed_prefix[:limit] and len(prefix) == limit:
+            if not self.backing.can_acquire(set(prefix)):
+                return self.page_size * _largest_fitting_prefix(
+                    limit - 1, lambda n: self.backing.can_acquire(set(prefix[:n])))
+            if limit < len(self._missed_prefix):
+                return capacity
+        self._missed_prefix = ()
+        return capacity
+
+    def available_size(self):
+        budget = self._token_budget.get()
+        if budget is None:
+            return self._local_capacity()
+        return max(0, min(budget, super().available_size()))
+
+    def _kvcached_budget_counts(self):
+        return (self._local_capacity(),)
+
+    def _kvcached_invalidate_token_capacity(self):
+        self.backing.manager.invalidate_physical_capacity()
+
+    @contextmanager
+    def _kvcached_budget_context(self, counts):
+        token = self._token_budget.set(counts[0])
+        try:
+            yield
+        finally:
+            self._token_budget.reset(token)
+
+    def _kvcached_update_budget(self, counts):
+        if self._token_budget.get() is not None:
+            self._token_budget.set(counts[0])
+
+    def _move_budget(self, pages):
+        budget = self._token_budget.get()
+        if budget is not None:
+            self._token_budget.set(budget + pages * self.page_size)
+
+    def _capacity_miss(self, count):
+        from kvcached.integration.sglang.patches import _sglang_capacity_miss
+
+        return _sglang_capacity_miss(self, count, "native DSA pages", self)
+
+    def _kvcached_backing_demand(self, native_pages):
+        physical = self.backing.physical_demand(native_pages)
+        if self._missed_prefix and native_pages:
+            prefix = self._missed_prefix[:native_pages]
+            if tuple(self.get_all_free_pages()[:len(prefix)].tolist()) == prefix:
+                physical = max(physical, len(self.backing.missing_physical_pages(set(prefix))))
+        return [(self.backing.manager, physical)]
 
     def _allocate(self, count, sort_threshold, allocate, *args, decode=False):
         self._require_healthy()
@@ -69,19 +142,27 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if sort_threshold > len(self.free_pages):
             self.merge_and_sort_free()
         if count > len(self.free_pages):
-            return None
-        pages = set(self.free_pages[:count].tolist())
+            return self._capacity_miss(count)
+        prefix = tuple(self.free_pages[:count].tolist())
+        pages = set(prefix)
         if len(pages) != count or not (pages - self._decode_pages).isdisjoint(self.backing.live):
             raise RuntimeError("DSA native free list contains an already owned page")
         if self._decode_pages and not pages <= self._decode_pages:
             raise RuntimeError("Native decode placement differs from its DSA reservation")
         try:
-            if not self.backing.acquire(pages):
-                return None
+            acquired = self.backing.acquire(pages)
+        except Exception:
+            self._failed = True
+            raise
+        if not acquired:
+            self._missed_prefix = prefix
+            return self._capacity_miss(count)
+        try:
             result = allocate(*args)
             if result is None:
                 self.backing.release(pages)
             else:
+                self._move_budget(-count)
                 self._decode_pages.difference_update(pages)
                 if self._prepared is not None:
                     self._prepared.pages.update(pages)
@@ -113,18 +194,51 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         return self._allocate(count, len(seq_lens), super().alloc_decode,
                               seq_lens, seq_lens_cpu, last_loc, decode=True)
 
-    def check_decode_capacity(self, *, num_tokens, **kwargs):
+    def check_decode_capacity(self, *, num_tokens, tree_cache, **kwargs):
+        from kvcached.integration.sglang.scheduler.rank_coordination import active
+
+        previous = None
+        while True:
+            if self._reserve_decode(num_tokens, tree_cache, kwargs):
+                return True
+            remaining = self._kvcached_decode_eviction_tokens
+            if active() is not None or not remaining or (previous is not None and remaining >= previous):
+                return False
+            # Re-enter native eviction with the exact placement shortfall.
+            # Stop if it cannot free any more unlocked prefixes.
+            previous = remaining
+
+    def _reserve_decode(self, num_tokens, tree_cache, kwargs):
+        from kvcached.integration.sglang.patches import _sglang_priority_decode_miss
+
+        self._kvcached_decode_eviction_tokens = 0
+        self._kvcached_decode_budget_miss = False
         self._require_healthy()
         self._kvcached_release_decode_reservation()
-        if not super().check_decode_capacity(num_tokens=num_tokens, **kwargs):
+        if _sglang_priority_decode_miss(self.backing.manager, kwargs.get("requests")):
+            return False
+        if not super().check_decode_capacity(num_tokens=num_tokens, tree_cache=tree_cache, **kwargs):
+            self._kvcached_decode_budget_miss = True
+            if tree_cache is not None:
+                self._kvcached_decode_eviction_tokens = tree_cache.evictable_size()
             return False
         count = (num_tokens + self.page_size - 1) // self.page_size
         if not count:
             return True
         self.merge_and_sort_free()
-        pages = set(self.free_pages[:count].tolist())
-        if len(pages) != count or not self.backing.acquire(pages):
+        prefix = tuple(self.free_pages[:count].tolist())
+        pages = set(prefix)
+        if len(pages) != count:
             return False
+        try:
+            if not self.backing.acquire(pages):
+                self._missed_prefix = prefix
+                if tree_cache is not None:
+                    self._kvcached_decode_eviction_tokens = tree_cache.evictable_size()
+                return False
+        except Exception:
+            self._failed = True
+            raise
         self._decode_pages = pages
         return True
 
@@ -153,6 +267,7 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             else:
                 self.backing.release(pages)
             super()._release_page_ids(*page_ids)
+            self._move_budget(len(pages))
             if self._prepared is not None:
                 self._prepared.pages.difference_update(pages)
         except Exception:
@@ -164,6 +279,7 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if self._prepared is not None:
             raise RuntimeError("Cannot reset a DSA allocator during prefill preparation")
         self._kvcached_release_decode_reservation()
+        self._missed_prefix = ()
         if self.backing.live:
             torch.cuda.synchronize(self.device)
             self.backing.release(set(self.backing.live))

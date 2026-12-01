@@ -5,9 +5,28 @@
 
 import gc
 import importlib.metadata
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from test_vmm_transaction import _compiled_vmm_ops
+
+
+def test_resident_dsa_native_builder():
+    _compiled_vmm_ops()
+    import torch
+
+    pytest.importorskip("sglang")
+    if torch.version.hip or importlib.metadata.version("sglang") != "0.5.20":
+        pytest.skip("Requires the released SGLang 0.5.20 CUDA DSA builder")
+    env = dict(os.environ, ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="true",
+               KVCACHED_PAGE_SIZE_MB="2",
+               KVCACHED_PAGE_PREALLOC_ENABLED="false", KVCACHED_IPC_NAME=f"dsa_native_{os.getpid()}")
+    env.pop("KVCACHED_CONTIGUOUS_LAYOUT", None)
+    subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_dsa_pool.py")],
+                   env=env, check=True, timeout=120)
 
 
 @pytest.mark.parametrize("elastic", [False, True], ids=["native", "elastic-mla"])
@@ -127,21 +146,28 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
             assert backing.manager.resize(backing.physical_page_bytes)
             free_before = allocator.get_all_free_pages().sort().values
             assert allocator.alloc(size // 4) is None
+            capacity, = allocator._kvcached_budget_counts()
+            assert 0 <= capacity < size // 4
+            assert allocator.available_size() == capacity
             assert not allocator.check_decode_capacity(num_tokens=size // 4, tree_cache=None)
             assert torch.equal(allocator.get_all_free_pages().sort().values, free_before)
             assert backing.live == {pages[0].item()}
             for i, mla in enumerate(pool.kv_buffer):
                 assert torch.all(mla[loc[:page_size]] == 11 + i).item()
             assert backing.manager.resize(backing.manager.mem_size)
+            assert allocator.available_size() >= size // 4
             # A rejected preparation may have borrowed the retained prefix's
             # tail as well as allocating one new page. Roll back only the latter.
             prefix = torch.tensor([1])
             seq = prefix + page_size
-            with allocator._kvcached_prepare_transaction() as prepared:
-                tentative = allocator.alloc_extend(
-                    prefix.to(device), prefix, seq.to(device), seq, loc[:1], page_size)
-                assert tentative is not None and len(prepared.pages) == 1
-            prepared.rollback()
+            with allocator._kvcached_budget_context((3 * page_size,)):
+                with allocator._kvcached_prepare_transaction() as prepared:
+                    tentative = allocator.alloc_extend(
+                        prefix.to(device), prefix, seq.to(device), seq, loc[:1], page_size)
+                    assert tentative is not None and len(prepared.pages) == 1
+                    assert allocator.available_size() == 2 * page_size
+                prepared.rollback()
+                assert allocator.available_size() == 3 * page_size
             assert backing.live == {pages[0].item()}
             assert not allocator.staged_pages
             assert torch.equal(allocator.free_pages, free_before)
