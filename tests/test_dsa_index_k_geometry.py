@@ -65,7 +65,9 @@ def test_index_k_backing_extent_covers_logical_blocks():
     assert sum(_page_capacity(page) for page in range(1)) < 256
 
 
-@pytest.mark.parametrize("logical,expected", [(0, 0), (1, 249), (248, 249), (249, 497), (495, 497)])
+@pytest.mark.parametrize("logical,expected", [
+    (0, 0), (1, 249), (248, 249), (249, 497), (495, 497), (496, 745),
+])
 def test_index_k_backing_extent_boundaries(logical: int, expected: int):
     assert backing_blocks_for_capacity(logical, BLOCK_BYTES, PAGE_BYTES) == expected
 
