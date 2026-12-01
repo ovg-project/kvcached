@@ -311,7 +311,8 @@ def test_ledger_stats_reads_only_the_cases_instances():
 
     ipcs = ("e2e_1_lo", "e2e_1_hi")
     stats = ledger_stats(LEDGER_JSON, ipcs)
-    # Fields are summed over the instance's GPUs; a missing field counts as 0.
+    # Fields are summed over the instance's GPUs; a missing watermark or
+    # shortfall counts as 0, their checks need a positive sample.
     assert stats["e2e_1_lo"] == {"charged_bytes": 700, "watermark_bytes": 320,
                                  "shortfall_bytes": 0}
     assert stats["e2e_1_hi"] == {"charged_bytes": 50, "watermark_bytes": 0,
@@ -324,7 +325,29 @@ def test_ledger_stats_reads_only_the_cases_instances():
     assert ledger_stats("[]", ipcs) == {}
     assert ledger_stats('{"ipc": "e2e_1_lo"}', ipcs) == {}
     assert ledger_stats('[{"ipc": "e2e_1_lo"}]', ipcs) == {
-        "e2e_1_lo": {"charged_bytes": 0, "watermark_bytes": 0, "shortfall_bytes": 0}}
+        "e2e_1_lo": {"watermark_bytes": 0, "shortfall_bytes": 0}}
+
+
+def test_ledger_stats_keeps_missing_charges_distinct_from_zero():
+    from e2e.priority import ledger_stats
+
+    ipcs = ("e2e_1_lo", "e2e_1_hi")
+    # An empty GPU list and a GPU row without charged_bytes are no
+    # observation: the key is left out, never recorded as a 0 that a charge
+    # check could read as a real drop from a positive baseline.
+    empty = '[{"ipc": "e2e_1_lo", "gpus": []}]'
+    assert "charged_bytes" not in ledger_stats(empty, ipcs)["e2e_1_lo"]
+    bare = '[{"ipc": "e2e_1_lo", "gpus": [{"watermark_bytes": 256}]}]'
+    assert ledger_stats(bare, ipcs)["e2e_1_lo"] == {
+        "watermark_bytes": 256, "shortfall_bytes": 0}
+    # Partial evidence is no evidence: a row with a charge next to one
+    # without must not sum into an understated "explicit" charge.
+    split = ('[{"ipc": "e2e_1_lo", "gpus": [{"charged_bytes": 600}, '
+             '{"watermark_bytes": 64}]}]')
+    assert "charged_bytes" not in ledger_stats(split, ipcs)["e2e_1_lo"]
+    # A measured zero is a real observation and stays one.
+    zero = '[{"ipc": "e2e_1_lo", "gpus": [{"charged_bytes": 0}]}]'
+    assert ledger_stats(zero, ipcs)["e2e_1_lo"]["charged_bytes"] == 0
 
 
 def test_set_priority_requires_an_accepted_publish():
@@ -348,13 +371,14 @@ def test_set_priority_requires_an_accepted_publish():
     assert set_priority(ct(1), "e2e_1_hi", 1) == "kvctl failed"
 
 
-def _failed_priority_checks(mem, shortfall_h, watermark_l, charges):
+def _failed_priority_checks(mem, shortfall_h, watermark_l, base, pairs):
     from e2e.priority import priority_checks
 
     mib = 1 << 20
     return {c.name for c in priority_checks(
         {k: v * mib for k, v in mem.items()}, shortfall_h * mib, watermark_l * mib,
-        {k: None if v is None else v * mib for k, v in charges.items()}) if not c.ok}
+        {k: None if v is None else v * mib for k, v in base.items()},
+        [(lo * mib, hi * mib) for lo, hi in pairs]) if not c.ok}
 
 
 def test_priority_checks_need_the_ledger_and_the_release():
@@ -363,59 +387,91 @@ def test_priority_checks_need_the_ledger_and_the_release():
     # L kept 300 MiB, and H grew past the 2500 MiB that were free.
     mem = {"l_idle": 100, "l_growth": 6000, "l_at_burst": 6100, "l_after": 400,
            "h_growth": 5000, "free_at_burst": 2500}
-    # The burst samples show the handoff in the ledger too: L's charge fell
-    # from 6200 to 500 and H's grew from 100 past the 2500 free, to 5100.
-    charge = {"l_base": 6200, "l_low": 500, "h_base": 100, "h_peak": 5100}
-    assert failed(mem, 800, 320, charge) == set()
+    # The burst samples show the handoff in the ledger too: one complete
+    # sample has L's charge down from 6200 to 500 and H's grown from 100
+    # past the 2500 free, to 5100.
+    base = {"l": 6200, "h": 100}
+    pairs = [(6200, 150), (500, 5100)]
+    assert failed(mem, 800, 320, base, pairs) == set()
     # The ledger evidence is required on both sides: H must have posted a
     # shortfall and L must have seen a watermark.
-    assert failed(mem, 0, 320, charge) == {"h_shortfall_posted"}
-    assert failed(mem, 800, 0, charge) == {"l_watermark_raised"}
+    assert failed(mem, 0, 320, base, pairs) == {"h_shortfall_posted"}
+    assert failed(mem, 800, 0, base, pairs) == {"l_watermark_raised"}
     # L kept its cache: more than half of what it grew is still charged.
-    assert failed(dict(mem, l_after=3200), 800, 320, charge) == {"l_released_for_h"}
+    assert failed(dict(mem, l_after=3200), 800, 320, base, pairs) == {
+        "l_released_for_h"}
     # H grew into memory that was free anyway, not into what L gave back.
-    assert failed(dict(mem, h_growth=2400), 800, 320, charge) == {"h_reused_l_memory"}
+    assert failed(dict(mem, h_growth=2400), 800, 320, base, pairs) == {
+        "h_reused_l_memory"}
     # L reached the burst with less than half of what it grew, e.g. with its
     # retention cap still on: the case must fail its pressure precondition.
     assert failed(dict(mem, l_at_burst=2900, l_after=200), 800, 320,
-                  charge) == {"l_held_at_burst"}
+                  base, pairs) == {"l_held_at_burst"}
 
 
 def test_priority_checks_need_the_charges_to_move():
     failed = _failed_priority_checks
     mem = {"l_idle": 100, "l_growth": 6000, "l_at_burst": 6100, "l_after": 400,
            "h_growth": 5000, "free_at_burst": 2500}
-    charge = {"l_base": 6200, "l_low": 500, "h_base": 100, "h_peak": 5100}
+    base = {"l": 6200, "h": 100}
     # Usage counts in-use pages, so H's usage can rise on its own
-    # preallocated pages: unchanged charges must fail the charge checks even
+    # preallocated pages: unchanged charges must fail the handoff even
     # though h_growth clears the free_at_burst bar.
-    assert failed(mem, 800, 320, dict(charge, l_low=6200, h_peak=100)) == {
-        "l_charge_fell", "h_charge_grew"}
-    # H's charge must grow past its baseline by more than the free bytes;
-    # 2600 - 100 = 2500 is not beyond them.
-    assert failed(mem, 800, 320, dict(charge, h_peak=2600)) == {"h_charge_grew"}
-    # Missing evidence fails: a baseline or burst-sample stream that did not
-    # carry the instance must not pass as a fallen or grown charge.
-    assert failed(mem, 800, 320, dict(charge, l_low=None)) == {"l_charge_fell"}
-    assert failed(mem, 800, 320, dict(charge, l_base=None, h_base=None)) == {
-        "l_charge_fell", "h_charge_grew"}
+    assert failed(mem, 800, 320, base, [(6200, 100)]) == {"charges_handed_off"}
+    # H's charge must grow past its baseline by more than the free bytes in
+    # the same sample; 2600 - 100 = 2500 is not beyond them.
+    assert failed(mem, 800, 320, base, [(500, 2600)]) == {"charges_handed_off"}
+    assert failed(mem, 800, 320, base, [(500, 5100)]) == set()
+    # Missing evidence fails: a baseline without an explicit charge must not
+    # pass as a fallen or grown one.
+    assert failed(mem, 800, 320, {"l": None, "h": 100}, [(500, 5100)]) == {
+        "charges_handed_off"}
+    assert failed(mem, 800, 320, {"l": None, "h": None}, [(500, 5100)]) == {
+        "charges_handed_off"}
 
 
-def test_ledger_baseline_and_floor_need_the_instance():
+def test_priority_checks_need_a_complete_burst_sample():
+    failed = _failed_priority_checks
+    # The review's split-rows counterexample: against a 600/50 MiB baseline
+    # and 300 MiB initially free, one sample carried only L at 200 MiB and
+    # another only H at 950 MiB. Independent extrema passed both old charge
+    # checks on that split; the handoff may only read samples that carry
+    # both charges, and the split rows leave none.
+    mem = {"l_idle": 100, "l_growth": 6000, "l_at_burst": 6100, "l_after": 400,
+           "h_growth": 5000, "free_at_burst": 300}
+    base = {"l": 600, "h": 50}
+    assert failed(mem, 800, 320, base, []) == {"charges_handed_off"}
+    # The same numbers in one complete sample are a real handoff.
+    assert failed(mem, 800, 320, base, [(200, 950)]) == set()
+
+
+def test_ledger_baseline_and_pairs_need_explicit_charges():
     from e2e.priority import Ledger
 
-    # No thread, no kvctl: the accessors read recorded samples only.
+    # No thread, no kvctl: the accessors read recorded samples only. The
+    # stream is the review's split-rows counterexample, L at 200 MiB in one
+    # sample and H at 950 MiB in another.
     ledger = Ledger.__new__(Ledger)
     ledger.ipcs = ("e2e_1_lo", "e2e_1_hi")
-    ledger.baseline = {"e2e_1_lo": {"charged_bytes": 600}}
+    ledger.baseline = {"e2e_1_lo": {"charged_bytes": 600},
+                       "e2e_1_hi": {"watermark_bytes": 0}}
     ledger.samples = [
-        (1.0, {"e2e_1_lo": {"charged_bytes": 600}, "e2e_1_hi": {"charged_bytes": 50}}),
+        (1.0, {"e2e_1_lo": {"charged_bytes": 600},
+               "e2e_1_hi": {"charged_bytes": 50}}),
         (2.0, {"e2e_1_lo": {"charged_bytes": 200}}),
         (3.0, {"e2e_1_hi": {"charged_bytes": 950}}),
+        (4.0, {"e2e_1_lo": {"watermark_bytes": 64},
+               "e2e_1_hi": {"charged_bytes": 970}}),
     ]
+    # The baseline needs the instance and an explicit charge: H's baseline
+    # entry carries no charged_bytes, so there is no observation.
     assert ledger.base("e2e_1_lo", "charged_bytes") == 600
     assert ledger.base("e2e_1_hi", "charged_bytes") is None
-    assert ledger.floor("e2e_1_lo", "charged_bytes") == 200
-    assert ledger.floor("e2e_1_lo", "charged_bytes", since=3.0) is None
-    assert ledger.floor("e2e_1_hi", "charged_bytes", since=2.0) == 950
-    assert ledger.peak("e2e_1_hi", "charged_bytes") == 950
+    # Only samples that carry both charges pair up: the split rows at 2.0
+    # and 3.0 and the chargeless L row at 4.0 are not handoff evidence.
+    assert ledger.pairs("e2e_1_lo", "e2e_1_hi", "charged_bytes") == [(600, 50)]
+    assert ledger.pairs("e2e_1_lo", "e2e_1_hi", "charged_bytes", since=2.0) == []
+    # peak() serves the watermark and shortfall checks, which need a positive
+    # sample, so a missing field may still read as 0 there.
+    assert ledger.peak("e2e_1_hi", "charged_bytes") == 970
+    assert ledger.peak("e2e_1_lo", "watermark_bytes") == 64
