@@ -5024,15 +5024,11 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
-def _install_prefix_cache_retention_hooks(
+def _wrap_prefix_cache_completion(
     patch: BasePatch,
     cache_cls: Any,
     original_cache_finished: Callable[..., Any],
-    enforce: Callable[[Any, int], None],
 ) -> None:
-    """Install the common runtime retention hooks on one cache adapter."""
-    cache_cls._enforce_prefix_cache_retention = enforce
-
     @functools.wraps(original_cache_finished)
     def wrapped_cache_finished(cache: Any, *args: Any, **kwargs: Any) -> Any:
         result = original_cache_finished(cache, *args, **kwargs)
@@ -5043,6 +5039,16 @@ def _install_prefix_cache_retention_hooks(
     patch._mark_as_patched(wrapped_cache_finished)
     cache_cls.cache_finished_req = wrapped_cache_finished
 
+
+def _install_prefix_cache_retention_hooks(
+    patch: BasePatch,
+    cache_cls: Any,
+    original_cache_finished: Callable[..., Any],
+    enforce: Callable[[Any, int], None],
+) -> None:
+    """Install the common runtime retention hooks on one cache adapter."""
+    cache_cls._enforce_prefix_cache_retention = enforce
+    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished)
     original_init = cache_cls.__init__
     marker = "__kvcached_retention_registration__"
     if patch._is_already_patched(original_init, marker):
@@ -5137,6 +5143,26 @@ class RadixCacheLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
+class PureSWARadixCacheLimitPatch(RadixCacheLimitPatch):
+    """PureSWA inherits RadixCache's evictable count but overrides request completion."""
+
+    target_module = "sglang.srt.mem_cache.pure_swa_radix_cache"
+    target_class = "PureSWARadixCache"
+    patch_name = "pure_swa_radix_cache_limit"
+
+    @version_range(">=0.5.15,<0.5.21.dev0")
+    def patch_radix_cache_limit(self, module: types.ModuleType) -> bool:
+        cache_cls = self._get_target_class(module)
+        if not callable(getattr(cache_cls, "_enforce_prefix_cache_retention", None)):
+            return False
+        original = vars(cache_cls).get("cache_finished_req")
+        if original is None:
+            return False
+        if not self._is_already_patched(original):
+            _wrap_prefix_cache_completion(self, cache_cls, original)
+        return True
+
+
 class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
     """Enforce KVCACHED_MAX_CACHED_TOKENS on a prefix cache that is not a
     RadixCache subclass, so RadixCacheLimitPatch alone leaves it unbounded.
@@ -5189,8 +5215,7 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
 
 
 class UnifiedRadixCacheLimitPatch(_FullTokenCacheLimitPatch):
-    """SGLang builds UnifiedRadixCache for hybrid SWA/Mamba models from
-    0.5.16 and for every radix-cache model from 0.5.19."""
+    """SGLang's unified cache for hybrid SWA/Mamba and ordinary radix caching."""
 
     target_module = "sglang.srt.mem_cache.unified_radix_cache"
     target_class = "UnifiedRadixCache"
