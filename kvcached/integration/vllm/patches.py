@@ -1315,6 +1315,19 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
+        if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
+            scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
+            if scheduler_config is not None:
+                @wraps(scheduler_config)
+                def checked_scheduler_config(kv_cache_configs):
+                    if enable_kvcached():
+                        from kvcached.integration.vllm.model_runner_v2 import check_worker_geometry
+
+                        check_worker_geometry(kv_cache_configs)
+                    return scheduler_config(kv_cache_configs)
+
+                setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
+
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
                 # Before 0.29 OffloadingConnector allocates cross-layer KV

@@ -173,6 +173,93 @@ def test_mla_native_views_preserve_latent_vectors_and_neighboring_pages(monkeypa
             assert torch.all(caches[name][block, ..., 512:] == 100 + 10 * layer + block)
 
 
+def resident_dsa_config(index_layers, mla_layers=4):
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+
+    mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    indexer = types.SimpleNamespace(cache_config=types.SimpleNamespace(block_size=64),
+                                    head_dim=132, dtype=torch.uint8)
+    index = DeepseekV32IndexerCache.get_kv_cache_spec(indexer, None)
+    specs = {f"mla_{i}": mla for i in range(mla_layers)}
+    specs.update({f"index_{i}": index for i in range(index_layers)})
+    group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=specs))
+    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
+        num_gpu_blocks_override=3,
+        prefix_cache_retention_interval=None,
+    ), attention_config=types.SimpleNamespace(hisparse_config=None))
+    return get_kv_cache_config_from_groups(config, [group], available_memory=4 * 1024**2)
+
+
+@pytest.mark.parametrize(("index_layers", "num_pools"), [(4, 8), (3, 6)])
+def test_resident_dsa_with_shared_topk(monkeypatch, index_layers, num_pools):
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+    from vllm.v1.worker.utils import allocate_kv_cache as native_allocate
+
+    captured = mock_native_allocator(monkeypatch, True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _: types.SimpleNamespace(total_memory=16 * 1024**2))
+    config = resident_dsa_config(index_layers)
+    geometry = adapter.cache_geometry(config)
+    assert adapter.cache_geometry(generate_scheduler_kv_cache_config([config])) == geometry
+    assert geometry.num_pools == num_pools
+    packed_bytes = 64 * (4 * 576 * 2 + index_layers * 132)
+    assert geometry.cell_size * geometry.block_size * geometry.num_pools == packed_bytes
+
+    native = native_allocate(config, torch.device("cpu"), KVCacheLayout.BLNHC, [64])
+    actual = adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLNHC, [64])
+    assert captured[0][3] == num_pools
+    assert actual.keys() == native.keys()
+    for layer_id, (name, view) in enumerate(actual.items()):
+        reference = native[name]
+        assert (view.shape, view.stride(), view.dtype, view.storage_offset()) == (
+            reference.shape, reference.stride(), reference.dtype, reference.storage_offset())
+        for block in range(config.num_blocks):
+            view[block].fill_(10 * layer_id + block)
+            reference[block].fill_(10 * layer_id + block)
+    # The FP8 indexer puts 128 key bytes per token before the block's FP32 scales.
+    # Overwriting the scales must leave every MLA vector, key and neighbor intact.
+    bound = types.SimpleNamespace()
+    DeepseekV32IndexerCache.bind_kv_cache(bound, actual["index_0"])
+    assert bound.kv_cache.shape == (3, 64, 132)
+    bound.kv_cache[1].view(-1)[64 * 128:].fill_(251)
+    for name, view in actual.items():
+        expected = native[name].clone()
+        if name == "index_0":
+            expected[1].view(-1)[64 * 128:].fill_(251)
+        assert torch.equal(view, expected)
+
+
+def test_resident_dsa_worker_geometry_before_scheduler_collapse(monkeypatch):
+    from kvcached.integration.vllm.patches import EngineCorePatch
+
+    mock_native_allocator(monkeypatch, True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+
+    class EngineCore:
+        def __init__(self, config):
+            pass
+
+    engine = types.SimpleNamespace(EngineCore=EngineCore,
+                                   generate_scheduler_kv_cache_config=generate_scheduler_kv_cache_config)
+    patch = EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    assert patch.patch_engine_init(engine)
+    config = resident_dsa_config(3)
+    stages = [config, resident_dsa_config(4)]
+    monkeypatch.setenv("ENABLE_KVCACHED", "false")
+    assert engine.generate_scheduler_kv_cache_config(stages) == generate_scheduler_kv_cache_config(stages)
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    # Uneven PP partitions can map the same block IDs per page with different
+    # stage-local strides. The worker translates each page ID on receipt.
+    uneven = [resident_dsa_config(4), resident_dsa_config(2, mla_layers=2)]
+    assert adapter.cache_geometry(uneven[0]).num_pools != adapter.cache_geometry(uneven[1]).num_pools
+    assert engine.generate_scheduler_kv_cache_config(uneven) == generate_scheduler_kv_cache_config(uneven)
+    with pytest.raises(adapter.KVCachedConfigError, match="rank 0 .*rank 1"):
+        engine.generate_scheduler_kv_cache_config(stages)
+
+
 def mixed_config(layout_name):
     small = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
     large = FullAttentionSpec(block_size=2, num_kv_heads=3, head_size=4, dtype=torch.bfloat16)

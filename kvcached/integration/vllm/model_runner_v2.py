@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from functools import wraps
 from math import prod
 from typing import Any
@@ -112,9 +113,15 @@ def cache_geometry(config: Any) -> CacheGeometry:
         packed_bytes, remainder = divmod(backing_size, config.num_blocks)
         if remainder:
             raise KVCachedConfigError("KV backing size must divide exactly into configured blocks")
-        page_bytes, remainder = divmod(packed_bytes, num_pools)
-        if remainder or page_bytes <= 0:
-            raise KVCachedConfigError("Packed KV block bytes must divide exactly into native pool units")
+        cell_bytes, remainder = divmod(packed_bytes, block_size)
+        if remainder or cell_bytes <= 0:
+            raise KVCachedConfigError("Packed KV block must contain a whole number of bytes per token")
+        # A contiguous allocation has one address range. Its physical pool
+        # count need not match the number of views (e.g. DSA layers that
+        # share top-k). Keep the largest count that gives equal whole cells.
+        while cell_bytes % num_pools:
+            num_pools -= 1
+        page_bytes = packed_bytes // num_pools
         for tensor in config.kv_cache_tensors:
             if (tensor.block_stride != packed_bytes or tensor.offset < 0
                     or tensor.layer_stride <= 0
@@ -138,6 +145,28 @@ def cache_geometry(config: Any) -> CacheGeometry:
     if geometry_error is not None:
         raise KVCachedConfigError(geometry_error)
     return CacheGeometry(block_size, page_bytes, num_pools)
+
+
+def check_worker_geometry(configs):
+    """A single elastic block pool issues the same page IDs to every rank."""
+    if len(configs) < 2 or not any(cfg.kv_cache_groups for cfg in configs):
+        return
+
+    def blocks_per_page(config):
+        geometry = cache_geometry(config)
+        physical_page = get_page_size_for_block(geometry.page_bytes, PAGE_SIZE)
+        # IPC translates page IDs to stage-local byte offsets. The exact
+        # ratio determines which blocks straddle each boundary, even when
+        # stages have different numbers of layers in their compound pages.
+        return Fraction(physical_page, geometry.page_bytes)
+
+    first = blocks_per_page(configs[0])
+    for rank, config in enumerate(configs[1:], start=1):
+        current = blocks_per_page(config)
+        if current != first:
+            raise KVCachedConfigError(
+                f"KV blocks per physical page differ between rank 0 ({first}) and rank {rank} ({current})"
+            )
 
 
 def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None):
