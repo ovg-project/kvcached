@@ -79,6 +79,7 @@ def test_sglang_keeps_real_tp_size_for_ipc_but_owns_pool_locally(
         "pp_rank": pp_rank,
         "async_sched": True,
         "reserve_null_block": True,
+        "defer_initial_preallocation": False,
         "num_kv_buffers": 2,
         "group_id": 3,
         "pool_name": None,
