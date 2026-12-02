@@ -1430,7 +1430,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         )
 
                         return DSAPagedTokenToKVPoolAllocator(
-                            size, page_size, dtype, device, kvcache, *args, backing=backing, **kwargs)
+                            size, page_size, dtype, device, kvcache, *args, backing=backing,
+                            index_backing=getattr(kvcache, "_kvcached_dsa_index_backing", None), **kwargs)
                     if (cls._native_allocator_cls is not None
                             and _sglang_pool_has_zero_attention_layers(kvcache)):
                         # Zero-layer attention pool (e.g. pure Mamba2):
@@ -4533,7 +4534,8 @@ class _PrefixCacheShrinkReclaimer:
         native = getattr(allocator, "logical_attn_allocator", allocator)
         self.dsa = getattr(native, "_kvcached_native_dsa", False) is True
         backings = [getattr(native, "_kvcached_dsv4_backing", None),
-                    getattr(native, "_kvcached_dsa_mla_backing", None)]
+                    getattr(native, "_kvcached_dsa_mla_backing", None),
+                    getattr(native, "_kvcached_dsa_index_backing", None)]
         for name in ("_kvcached_dsv4_full_backings", "_kvcached_dsv4_swa_backings"):
             backings.extend(getattr(native, name, ()))
         self.native_backing = next((item for item in backings
@@ -4662,6 +4664,7 @@ def _token_kv_managers(allocator: Any, *, component: Optional[str] = None) -> Li
         (getattr(allocator, "_kvcached_dsv4_backing", None), "swa"),
         (getattr(allocator, "_kvcached_dsv4_full_backing", None), "full"),
         (getattr(allocator, "_kvcached_dsa_mla_backing", None), "full"),
+        (getattr(allocator, "_kvcached_dsa_index_backing", None), "full"),
     ]
     backings.extend((backing, "full") for backing in
                     getattr(allocator, "_kvcached_dsv4_full_backings", ()))

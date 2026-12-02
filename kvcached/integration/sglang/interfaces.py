@@ -645,6 +645,7 @@ def get_kv_cache_manager(
     logical_num_blocks: Optional[int] = None,
     max_block_id: Optional[int] = None,
     permanent_block_ids: tuple[int, ...] = (),
+    defer_initial_preallocation: bool = False,
 ) -> KVCacheManager:
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
@@ -667,6 +668,7 @@ def get_kv_cache_manager(
         logical_num_blocks=logical_num_blocks,
         max_block_id=max_block_id,
         permanent_block_ids=permanent_block_ids,
+        defer_initial_preallocation=defer_initial_preallocation,
         # SWA and Mamba pools differ in size from the full-attention pool:
         # each needs its own limit and usage, i.e. its own segment.
         own_segment=True,
