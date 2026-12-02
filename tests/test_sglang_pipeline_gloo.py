@@ -96,11 +96,7 @@ def _exercise(rank, tp_size, world):
         runtime.release_slots()
         if owner is not None:
             assert owner.active == {8} and not owner.standby
-            for backing in backings:
-                backing.manager.budget += 2
 
-        # Stages without C128 layers must join the token-capacity exchanges
-        # both after a fresh row reservation and after returning it unused.
         updates: list[tuple[int, int]] = []
         scheduler.token_to_kv_pool_allocator = NS(
             _kvcached_invalidate_token_capacity=lambda: None,
@@ -109,10 +105,34 @@ def _exercise(rank, tp_size, world):
         )
         runtime.token_budget = (10, 10)
         scheduler.waiting_queue = [NS(rid="fresh", kv=NS(req_pool_idx=None))]
-        runtime.reserve_slots(
-            lambda: min(4, pool.available_size()),
-            demand_preview=lambda slots: {"p": {"rows": [{"rid": "chunk"}, {"rid": "fresh"}]}},
-        )
+
+        def reserve_chunk_and_fresh():
+            return runtime.reserve_slots(
+                lambda: min(4, pool.available_size()),
+                demand_preview=lambda slots: {"p": {"rows": [{"rid": "chunk"}, {"rid": "fresh"}]}},
+            )
+
+        # With no new C128 row there is no token-budget refresh to carry a
+        # release error. Native-row stages must still hear the failing rank.
+        assert reserve_chunk_and_fresh() == 1
+        assert runtime.new_slot_budget == 0
+        with pytest.MonkeyPatch.context() as fault:
+            if rank == 0:
+                finish = mock.Mock(side_effect=RuntimeError("injected C128 release failure"))
+                fault.setattr(owner, "finish_admission", finish)
+            with pytest.raises(coord.RankConsensusError, match=r"local=row_release .*injected C128 release failure"):
+                runtime.release_slots(refresh=True)
+            if rank == 0:
+                finish.assert_called_once_with(mock.ANY, 0)
+        assert runtime.row_reservation is None
+        if owner is not None:
+            assert owner.admission_budget is None and owner.active == {8} and not owner.standby
+            for backing in backings:
+                backing.manager.budget += 2
+
+        # With backing available, every stage also joins both token refreshes.
+        updates.clear()
+        reserve_chunk_and_fresh()
         assert runtime.new_slot_budget == 1 and runtime.leading_row_reused
         runtime.release_slots(refresh=True)
         assert updates == [(10, 10), (10, 10)]
