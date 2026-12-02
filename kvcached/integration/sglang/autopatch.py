@@ -42,6 +42,7 @@ from kvcached.integration.sglang.patches import (
     ElasticSWAAllocatorPatch,
     MambaRadixCacheLimitPatch,
     PrefillAdderDemandPatch,
+    PureSWARadixCacheLimitPatch,
     RadixCacheLimitPatch,
     ScheduleBatchCapacityMissPatch,
     ScheduleBatchDecodeContextPatch,
@@ -119,6 +120,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (DeepSeekV4PoolStatsPatch(), ">=0.5.20"),
             (DeepSeekV4FullPoolCheckPatch(), ">=0.5.20"),
             (RadixCacheLimitPatch(), SGLANG_ALL_RANGE),
+            (PureSWARadixCacheLimitPatch(), ">=0.5.15"),
             # Prefix caches that are not RadixCache subclasses.
             (UnifiedRadixCacheLimitPatch(), ">=0.5.13"),
             (SWARadixCacheLimitPatch(), ">=0.5.13"),
