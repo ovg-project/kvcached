@@ -67,6 +67,11 @@ from kvcached.utils import (
 
 BYTES_PER_GB = 1024**3
 _CAPACITY_QUERY_FAILED = -(1 << 63)
+_INTERLEAVED_PD_LAYOUT_ERROR = (
+    "the interleaved elastic KV layout has no per-layer contiguous "
+    "regions, so PD transfer cannot register it. Use the per-layer layout "
+    "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
+    "(ENABLE_KVCACHED=false) for disaggregation.")
 
 # Version ranges for SGLang support
 # All supported versions. Autopatch leaves any other SGLang unpatched, so
@@ -2020,6 +2025,29 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     )
                     self.k_buffer, self.v_buffer = _kv_mha
 
+                def _kv_buffers_independently_contiguous(self):
+                    # The per-layer FTensor layout
+                    # (KVCACHED_CONTIGUOUS_LAYOUT=false) hands out dense
+                    # per-layer views, while the default contiguous layout
+                    # interleaves all layers and K/V in one
+                    # (tokens, layers, 2, heads, dim) buffer, so each
+                    # view's token stride spans every layer.
+                    return all(
+                        t.is_contiguous()
+                        for t in (*self.k_buffer, *self.v_buffer))
+
+                def get_contiguous_buf_infos(self):
+                    # PD transfer registers [ptr, ptr + len) per layer and
+                    # walks pages at ptr + page * item_len, which has no
+                    # valid answer when the layers interleave within every
+                    # token row. Defined for every SGLang version: the
+                    # native method computes the same addresses on both
+                    # sides of the 0.5.16 buffer seam.
+                    if self._kv_buffers_independently_contiguous():
+                        return super().get_contiguous_buf_infos()
+                    raise NotImplementedError(
+                        _INTERLEAVED_PD_LAYOUT_ERROR)
+
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
@@ -2043,17 +2071,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "quantized KV cache recipes (quant_method). "
                             "Disable kvcached (ENABLE_KVCACHED=false) to "
                             "use a quantized KV cache.")
-
-                    def _kv_buffers_independently_contiguous(self):
-                        # The per-layer FTensor layout
-                        # (KVCACHED_CONTIGUOUS_LAYOUT=false) hands out
-                        # dense per-layer views, while the default
-                        # contiguous layout interleaves all layers and K/V
-                        # in one (tokens, layers, 2, heads, dim) buffer,
-                        # so each view's token stride spans every layer.
-                        return all(
-                            t.is_contiguous()
-                            for t in (*self.k_buffer, *self.v_buffer))
 
                     def _init_data_ptrs_and_strides(self):
                         # The native tables store one scalar per buffer,
@@ -2100,21 +2117,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                                                     self.v_buffer):
                             k_cache[tgt] = k_cache[src]
                             v_cache[tgt] = v_cache[src]
-
-                    def get_contiguous_buf_infos(self):
-                        # PD transfer registers [ptr, ptr + len) per layer
-                        # and walks pages at ptr + page * item_len, which
-                        # has no valid answer when the layers interleave
-                        # within every token row.
-                        if self._kv_buffers_independently_contiguous():
-                            return super().get_contiguous_buf_infos()
-                        raise NotImplementedError(
-                            "the interleaved elastic KV layout has no "
-                            "per-layer contiguous regions, so PD transfer "
-                            "cannot register it. Use the per-layer layout "
-                            "(KVCACHED_CONTIGUOUS_LAYOUT=false) or "
-                            "disable kvcached (ENABLE_KVCACHED=false) "
-                            "for disaggregation.")
                 else:
                     # Before 0.5.16 _create_buffers() is a single stage
                     # (any pointer derivation is inlined after allocation),
@@ -2338,6 +2340,15 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     )
 
                     self.mem_usage = kv_size / BYTES_PER_GB
+
+                def get_contiguous_buf_infos(self):
+                    # Same guard as the MHA pool: the default contiguous
+                    # layout makes each layer a view of one
+                    # (tokens, layers, 1, dim) buffer, so PD transfer's
+                    # ptr + page * item_len lands on other layers' rows.
+                    if all(t.is_contiguous() for t in self.kv_buffer):
+                        return super().get_contiguous_buf_infos()
+                    raise NotImplementedError(_INTERLEAVED_PD_LAYOUT_ERROR)
 
                 def get_kv_size_bytes_phy(self):
                     """Return the physical memory limits of the KV buffer."""
