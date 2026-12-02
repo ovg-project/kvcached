@@ -89,7 +89,15 @@ def _make_elastic_env(monkeypatch, interleaved):
             return torch.zeros(shape, dtype=kwargs["dtype"])
 
         if kwargs["attention_type"] == "MLA":
-            calls["mla_buffers"] = [make_buffer() for _ in range(num_layers)]
+            if interleaved:
+                # interfaces.py contiguous layout for MLA: one
+                # (tokens, layers, *rest) buffer, per-layer views.
+                big = torch.zeros((shape[0], num_layers) + shape[1:],
+                                  dtype=kwargs["dtype"])
+                calls["mla_buffers"] = [big[:, i] for i in range(num_layers)]
+            else:
+                calls["mla_buffers"] = [
+                    make_buffer() for _ in range(num_layers)]
             return calls["mla_buffers"]
         if interleaved:
             # Mirror the interfaces.py contiguous layout: one
@@ -333,6 +341,14 @@ class PreSeamMHATokenToKVPool:
         self.k_buffer = []
         self.v_buffer = []
 
+    def get_contiguous_buf_infos(self):
+        # Pre-0.5.16 native method: the same per-layer page walk.
+        buffers = [*self.k_buffer, *self.v_buffer]
+        ptrs = [t.data_ptr() for t in buffers]
+        lens = [t.nbytes for t in buffers]
+        item_lens = [t[0].nbytes * self.page_size for t in buffers]
+        return ptrs, lens, item_lens
+
     def get_kv_size_bytes(self):
         return 0, 0
 
@@ -570,6 +586,25 @@ def test_seam_contiguous_buf_infos_stay_native(elastic_env):
     ]
 
 
+def test_pre_seam_interleaved_buf_infos_refused(interleaved_elastic_env):
+    module = _inject_mha(PreSeamMHATokenToKVPool)
+
+    pool = _make_mha_pool(module)
+
+    with pytest.raises(NotImplementedError,
+                       match="per-layer contiguous regions"):
+        pool.get_contiguous_buf_infos()
+
+
+def test_pre_seam_contiguous_buf_infos_stay_native(elastic_env):
+    module = _inject_mha(PreSeamMHATokenToKVPool)
+
+    pool = _make_mha_pool(module)
+
+    ptrs, _, _ = pool.get_contiguous_buf_infos()
+    assert ptrs == [t.data_ptr() for t in (*pool.k_buffer, *pool.v_buffer)]
+
+
 def test_pre_seam_interleaved_pool_stays_untouched(interleaved_elastic_env):
     module = _inject_mha(PreSeamMHATokenToKVPool)
 
@@ -609,11 +644,19 @@ class MLATokenToKVPool(KVCache):
     # Set by the elastic subclass constructor; declared for mypy.
     use_dsa: bool
     dsa_kv_cache_store_fp8: bool
+    kv_buffer: list[torch.Tensor]
 
     def native_write_gate(self):
         """Mirrors the sglang 0.5.13+ set_kv_buffer entry assertion."""
         assert not self.dsa_kv_cache_store_fp8
         return self.use_dsa
+
+    def get_contiguous_buf_infos(self):
+        # Mirrors the native MLA (ptrs, lens, item_lens) math.
+        ptrs = [t.data_ptr() for t in self.kv_buffer]
+        lens = [t.nbytes for t in self.kv_buffer]
+        item_lens = [t[0].nbytes * self.page_size for t in self.kv_buffer]
+        return ptrs, lens, item_lens
 
     def get_kv_size_bytes(self):
         return 0
@@ -646,6 +689,27 @@ def test_mla_pool_sets_renamed_dsa_attributes(elastic_env):
     assert pool.kv_cache_dim == 6
     assert pool.native_write_gate() is False
     assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 6)
+
+
+def test_mla_interleaved_buf_infos_refused(interleaved_elastic_env):
+    module = _inject_mla()
+
+    pool = _make_mla_pool(module)
+
+    with pytest.raises(NotImplementedError,
+                       match="per-layer contiguous regions"):
+        pool.get_contiguous_buf_infos()
+
+
+def test_mla_contiguous_buf_infos_stay_native(elastic_env):
+    module = _inject_mla()
+
+    pool = _make_mla_pool(module)
+
+    ptrs, lens, item_lens = pool.get_contiguous_buf_infos()
+    assert ptrs == [t.data_ptr() for t in pool.kv_buffer]
+    assert lens == [t.nbytes for t in pool.kv_buffer]
+    assert item_lens == [t[0].nbytes * pool.page_size for t in pool.kv_buffer]
 
 
 @pytest.mark.parametrize("size,page_size,logical,backing", [

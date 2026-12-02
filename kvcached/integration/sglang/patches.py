@@ -67,6 +67,11 @@ from kvcached.utils import (
 
 BYTES_PER_GB = 1024**3
 _CAPACITY_QUERY_FAILED = -(1 << 63)
+_INTERLEAVED_PD_LAYOUT_ERROR = (
+    "the interleaved elastic KV layout has no per-layer contiguous "
+    "regions, so PD transfer cannot register it. Use the per-layer layout "
+    "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
+    "(ENABLE_KVCACHED=false) for disaggregation.")
 
 # Version ranges for SGLang support
 # All supported versions. Autopatch leaves any other SGLang unpatched, so
@@ -2020,6 +2025,29 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     )
                     self.k_buffer, self.v_buffer = _kv_mha
 
+                def _kv_buffers_independently_contiguous(self):
+                    # The per-layer FTensor layout
+                    # (KVCACHED_CONTIGUOUS_LAYOUT=false) hands out dense
+                    # per-layer views, while the default contiguous layout
+                    # interleaves all layers and K/V in one
+                    # (tokens, layers, 2, heads, dim) buffer, so each
+                    # view's token stride spans every layer.
+                    return all(
+                        t.is_contiguous()
+                        for t in (*self.k_buffer, *self.v_buffer))
+
+                def get_contiguous_buf_infos(self):
+                    # PD transfer registers [ptr, ptr + len) per layer and
+                    # walks pages at ptr + page * item_len, which has no
+                    # valid answer when the layers interleave within every
+                    # token row. Defined for every SGLang version: the
+                    # native method computes the same addresses on both
+                    # sides of the 0.5.16 buffer seam.
+                    if self._kv_buffers_independently_contiguous():
+                        return super().get_contiguous_buf_infos()
+                    raise NotImplementedError(
+                        _INTERLEAVED_PD_LAYOUT_ERROR)
+
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
@@ -2043,17 +2071,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "quantized KV cache recipes (quant_method). "
                             "Disable kvcached (ENABLE_KVCACHED=false) to "
                             "use a quantized KV cache.")
-
-                    def _kv_buffers_independently_contiguous(self):
-                        # The per-layer FTensor layout
-                        # (KVCACHED_CONTIGUOUS_LAYOUT=false) hands out
-                        # dense per-layer views, while the default
-                        # contiguous layout interleaves all layers and K/V
-                        # in one (tokens, layers, 2, heads, dim) buffer,
-                        # so each view's token stride spans every layer.
-                        return all(
-                            t.is_contiguous()
-                            for t in (*self.k_buffer, *self.v_buffer))
 
                     def _init_data_ptrs_and_strides(self):
                         # The native tables store one scalar per buffer,
@@ -2100,21 +2117,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                                                     self.v_buffer):
                             k_cache[tgt] = k_cache[src]
                             v_cache[tgt] = v_cache[src]
-
-                    def get_contiguous_buf_infos(self):
-                        # PD transfer registers [ptr, ptr + len) per layer
-                        # and walks pages at ptr + page * item_len, which
-                        # has no valid answer when the layers interleave
-                        # within every token row.
-                        if self._kv_buffers_independently_contiguous():
-                            return super().get_contiguous_buf_infos()
-                        raise NotImplementedError(
-                            "the interleaved elastic KV layout has no "
-                            "per-layer contiguous regions, so PD transfer "
-                            "cannot register it. Use the per-layer layout "
-                            "(KVCACHED_CONTIGUOUS_LAYOUT=false) or "
-                            "disable kvcached (ENABLE_KVCACHED=false) "
-                            "for disaggregation.")
                 else:
                     # Before 0.5.16 _create_buffers() is a single stage
                     # (any pointer derivation is inlined after allocation),
@@ -2338,6 +2340,15 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     )
 
                     self.mem_usage = kv_size / BYTES_PER_GB
+
+                def get_contiguous_buf_infos(self):
+                    # Same guard as the MHA pool: the default contiguous
+                    # layout makes each layer a view of one
+                    # (tokens, layers, 1, dim) buffer, so PD transfer's
+                    # ptr + page * item_len lands on other layers' rows.
+                    if all(t.is_contiguous() for t in self.kv_buffer):
+                        return super().get_contiguous_buf_infos()
+                    raise NotImplementedError(_INTERLEAVED_PD_LAYOUT_ERROR)
 
                 def get_kv_size_bytes_phy(self):
                     """Return the physical memory limits of the KV buffer."""
@@ -3366,7 +3377,7 @@ def _dsv4_single_rank_backing() -> bool:
         return True
     if enabled():
         validate_runtime_config()
-        return tp_size > 1 and pp_size == 1
+        return tp_size > 1 or pp_size > 1
     return False
 
 
@@ -3545,12 +3556,19 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
 
             num_pages = (self.size + self.page_size + 1) // self.page_size
             tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
+            from sglang.srt.distributed import get_pipeline_model_parallel_world_size
+
+            release_policy = (
+                {"defer_physical_release": True}
+                if get_pipeline_model_parallel_world_size() > 1 else {}
+            )
             kvi.init_kvcached(
                 tp_rank=tp_rank,
                 world_size=tp_size,
                 pp_rank=pp_rank,
                 device=self.device,
                 async_sched=True,
+                **release_policy,
             )
             buffers, self._kvcached_raw_tensors = (
                 kvi.alloc_dsv4_swa_cache(
@@ -4162,6 +4180,15 @@ def _release_cuda_cache_for_parked_dsv4(adder: Any) -> None:
     allocator = _sglang_dsv4_demand_allocator(adder)
     if allocator is None:
         return
+    # PP peers may still need a later admission round to receive an output.
+    # The next safe round retries the probe on this rank's persistent allocator.
+    if pipeline_stages() > 1:
+        allocator._kvcached_parked_cuda_probe = True
+        return
+    _probe_parked_dsv4_cuda_cache(allocator)
+
+
+def _probe_parked_dsv4_cuda_cache(allocator: Any) -> None:
     # TP admission previews clone the request on every scheduler round.
     # The logical allocator outlives those previews on this rank.
     now = time.monotonic()
@@ -4497,6 +4524,16 @@ def _frees_are_deferred(allocator: Any) -> bool:
     return not _sglang_free_immediately(allocator)
 
 
+def _evict_shrink_tokens(cache: Any, tokens: int, *, swa: bool) -> None:
+    params = _sglang_evict_params_cls()
+    if swa:
+        if params is None:
+            raise RuntimeError("SWA reclaim requires EvictParams")
+        evict_prefix_cache(cache, params(num_tokens=0, swa_num_tokens=tokens))
+    else:
+        evict_prefix_cache(cache, _make_sglang_evict_arg(tokens, params))
+
+
 class _PrefixCacheShrinkReclaimer:
     """Evicts a scheduler's prefix cache while one kvcached pool shrinks.
 
@@ -4555,7 +4592,7 @@ class _PrefixCacheShrinkReclaimer:
         before = int(evictable())
         if before <= 0:
             return 0
-        self._evict(cache, pages * tokens_per_page)
+        _evict_shrink_tokens(cache, pages * tokens_per_page, swa=self.swa)
         return max(0, before - int(evictable())) // tokens_per_page
 
     def shrink_tokens(self) -> int:
@@ -4565,28 +4602,6 @@ class _PrefixCacheShrinkReclaimer:
         if evictable is None or excess <= 0:
             return 0
         return min(int(evictable()), excess * tokens_per_page)
-
-    def evict_tokens(self, tokens: int) -> None:
-        """Evict ``tokens`` in lockstep; every TP rank calls this together."""
-        hicache = getattr(self._scheduler(), "_kvcached_shrink_hicache", None)
-        if hicache is None:
-            cache, _, _ = self._cache()
-            self._evict(cache, tokens)
-        elif not self.swa:
-            # The ranks agree on the victims, not just the count (#641).
-            # Agreement covers the full component; an SWA pool waits.
-            from kvcached.integration.sglang.hicache_retention import evict_parallel_hicache
-
-            evict_parallel_hicache(hicache, tokens)
-
-    def _evict(self, cache: Any, tokens: int) -> None:
-        if self.swa:
-            params = _sglang_evict_params_cls()
-            if params is None:
-                raise RuntimeError("SWA reclaim requires EvictParams")
-            evict_prefix_cache(cache, params(num_tokens=0, swa_num_tokens=tokens))
-        else:
-            evict_prefix_cache(cache, _make_sglang_evict_arg(tokens, _sglang_evict_params_cls()))
 
     def reclaim(self) -> None:
         cache, evictable, tokens_per_page = self._cache()
@@ -4599,7 +4614,7 @@ class _PrefixCacheShrinkReclaimer:
             before = evictable()
             if before <= 0:
                 return
-            self._evict(cache, excess * tokens_per_page)
+            _evict_shrink_tokens(cache, excess * tokens_per_page, swa=self.swa)
             if evictable() >= before or _frees_are_deferred(allocator):
                 # Nothing evicted, or the frees wait for the free group to
                 # end: the next allocation or idle pass continues.
@@ -4789,12 +4804,16 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
         return
     else:
         agreed = _agreed_shrink_tokens(reclaimers, groups)
-        # The managers of a component (e.g. DSV4's C128 KV, C4 KV and C4
-        # index) share one prefix tree, so evict once per component.
+        # Pipeline stages share the logical prefix tree even when a stage
+        # has no local backing pool for the component that requested space.
         for slot, tokens in enumerate(agreed):
-            owner = next((r for r in reclaimers if int(r.swa) == slot), None)
-            if tokens > 0 and owner is not None:
-                owner.evict_tokens(tokens)
+            if tokens <= 0:
+                continue
+            if hicache is None:
+                _evict_shrink_tokens(scheduler.tree_cache, tokens, swa=bool(slot))
+            elif slot == 0:
+                # HiCache victim agreement covers only the full component.
+                hicache_retention.evict_parallel_hicache(hicache, tokens)
     for reclaimer in reclaimers:
         if reclaimer.manager.in_shrink:
             # No reclaimer is registered, so this only releases the pages
@@ -4989,15 +5008,25 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     request_state = _sglang_request_state(sched_self)
                     managed = token_managers + (request_state.managers() if request_state is not None else [])
                     ranks = _sglang_parallel_size(sched_self)
+                    control_options: dict[str, Any] = {}
+                    if getattr(getattr(sched_self, "ps", None), "pp_size", 1) > 1:
+                        from kvcached.integration.sglang.scheduler.config import enabled
+                        from kvcached.integration.sglang.scheduler.pipeline import (
+                            sum_pipeline_counts,
+                        )
+
+                        if enabled():
+                            control_options["count_participants"] = functools.partial(
+                                sum_pipeline_counts, sched_self)
                     # Under TP or PP only pools the ranks reclaim in lockstep
                     # may shrink; others keep the native cap on growth.
                     shrinkable = (managed if ranks == 1 else
                                   [reclaimer.manager for reclaimer in reclaimers
-                                   # evict_tokens skips an SWA pool under HiCache.
+                                   # HiCache victim agreement covers only the full component.
                                    if not (reclaimer.swa and sched_self._kvcached_shrink_hicache is not None)]
                                   if sched_self._kvcached_shrink_lockstep_groups else [])
                     sched_self._kvcached_control_managers = initialize_runtime_controls(
-                        "sglang", ranks=ranks,
+                        "sglang", ranks=ranks, **control_options,
                         can_shrink=lambda manager: any(
                             manager is member for member in shrinkable))
                     if len(managed) > 1 and (
@@ -5024,15 +5053,11 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
-def _install_prefix_cache_retention_hooks(
+def _wrap_prefix_cache_completion(
     patch: BasePatch,
     cache_cls: Any,
     original_cache_finished: Callable[..., Any],
-    enforce: Callable[[Any, int], None],
 ) -> None:
-    """Install the common runtime retention hooks on one cache adapter."""
-    cache_cls._enforce_prefix_cache_retention = enforce
-
     @functools.wraps(original_cache_finished)
     def wrapped_cache_finished(cache: Any, *args: Any, **kwargs: Any) -> Any:
         result = original_cache_finished(cache, *args, **kwargs)
@@ -5043,6 +5068,16 @@ def _install_prefix_cache_retention_hooks(
     patch._mark_as_patched(wrapped_cache_finished)
     cache_cls.cache_finished_req = wrapped_cache_finished
 
+
+def _install_prefix_cache_retention_hooks(
+    patch: BasePatch,
+    cache_cls: Any,
+    original_cache_finished: Callable[..., Any],
+    enforce: Callable[[Any, int], None],
+) -> None:
+    """Install the common runtime retention hooks on one cache adapter."""
+    cache_cls._enforce_prefix_cache_retention = enforce
+    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished)
     original_init = cache_cls.__init__
     marker = "__kvcached_retention_registration__"
     if patch._is_already_patched(original_init, marker):
@@ -5137,6 +5172,26 @@ class RadixCacheLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
+class PureSWARadixCacheLimitPatch(RadixCacheLimitPatch):
+    """PureSWA inherits RadixCache's evictable count but overrides request completion."""
+
+    target_module = "sglang.srt.mem_cache.pure_swa_radix_cache"
+    target_class = "PureSWARadixCache"
+    patch_name = "pure_swa_radix_cache_limit"
+
+    @version_range(">=0.5.15,<0.5.21.dev0")
+    def patch_radix_cache_limit(self, module: types.ModuleType) -> bool:
+        cache_cls = self._get_target_class(module)
+        if not callable(getattr(cache_cls, "_enforce_prefix_cache_retention", None)):
+            return False
+        original = vars(cache_cls).get("cache_finished_req")
+        if original is None:
+            return False
+        if not self._is_already_patched(original):
+            _wrap_prefix_cache_completion(self, cache_cls, original)
+        return True
+
+
 class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
     """Enforce KVCACHED_MAX_CACHED_TOKENS on a prefix cache that is not a
     RadixCache subclass, so RadixCacheLimitPatch alone leaves it unbounded.
@@ -5189,8 +5244,7 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
 
 
 class UnifiedRadixCacheLimitPatch(_FullTokenCacheLimitPatch):
-    """SGLang builds UnifiedRadixCache for hybrid SWA/Mamba models from
-    0.5.16 and for every radix-cache model from 0.5.19."""
+    """SGLang's unified cache for hybrid SWA/Mamba and ordinary radix caching."""
 
     target_module = "sglang.srt.mem_cache.unified_radix_cache"
     target_class = "UnifiedRadixCache"
