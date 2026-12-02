@@ -645,6 +645,9 @@ def sglang_scheduler(monkeypatch):
     manager = _make_manager(defer_physical_release=False)
     from runtime_control_fake import attach_control
     attach_control(manager, monkeypatch)
+    # This fixture publishes one local control record.
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.pipeline.sum_pipeline_counts",
+                        lambda scheduler, count: count)
     def initialize(*args, **kwargs):
         state = getattr(manager, "_runtime_control").test_state
         state["can_shrink"] = kwargs["can_shrink"](manager)
@@ -897,7 +900,6 @@ def test_autopatch_installs_victim_protocol_before_shrink_support(monkeypatch):
     protocol must wrap inside the idle-limit init, so it is installed when
     shrink support is decided."""
     from kvcached.integration.sglang import autopatch, hicache_retention, patches
-    from kvcached.integration.sglang.scheduler import rank_coordination
 
     order: List[type] = []
 
@@ -915,7 +917,6 @@ def test_autopatch_installs_victim_protocol_before_shrink_support(monkeypatch):
     monkeypatch.setattr(autopatch, "is_integration_version_supported", lambda *args: True)
     monkeypatch.setattr(autopatch, "PatchManager", Manager)
     monkeypatch.setattr(autopatch, "log_patch_results", lambda *args: None)
-    monkeypatch.setattr(rank_coordination, "patch_rank_coordination", lambda: None)
     autopatch._patch_sglang(None)
 
     assert (order.index(hicache_retention.DistributedHiCacheRetentionPatch)
@@ -1093,14 +1094,13 @@ def test_sglang_pipeline_shrinks_in_lockstep(sglang_scheduler, tp_lockstep, tp_s
     _assert_sglang_within_limit(scheduler)
 
 
-def test_coordinated_pipeline_counts_pools_and_keeps_lockstep_shrink(
+def test_native_pipeline_counts_pools_and_keeps_lockstep_shrink(
         sglang_scheduler, tp_lockstep, monkeypatch):
     from kvcached.integration.sglang.scheduler import pipeline
 
     tp_lockstep.stages = 2
-    monkeypatch.setenv("KVCACHED_RANK_COORDINATION_ENABLE", "1")
-    # One pool on this stage, two on the peer stage.
-    monkeypatch.setattr(pipeline, "sum_pipeline_counts", lambda scheduler, local: local + 2)
+    # Native scheduling can still have one pool here and two on the peer stage.
+    monkeypatch.setattr(pipeline, "sum_pipeline_counts", lambda scheduler, count: count + 2)
     scheduler = sglang_scheduler(pp_size=2)
     control = scheduler.tree_cache.manager._runtime_control.test_state
     assert control["expected_participants"] == 3

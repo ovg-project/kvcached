@@ -47,6 +47,9 @@ from kvcached.integration.sglang.rank_groups import (
     reduce_counts,
     stage_cpu_groups,
 )
+from kvcached.integration.sglang.scheduler.pipeline import (
+    managed_dsv4_allocator as _sglang_dsv4_demand_allocator,
+)
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
     version_range,
@@ -642,12 +645,6 @@ def _sglang_note_unfit(need_blocks: int, allocated_overlap: int = 0) -> None:
     if getattr(_SGLANG_DEMAND, "open", False) and _SGLANG_DEMAND.need is None:
         _SGLANG_DEMAND.need = max(0, int(need_blocks))
         _SGLANG_DEMAND.need_overlap = max(0, allocated_overlap)
-
-
-def _sglang_dsv4_demand_allocator(scheduler: Any) -> Any:
-    allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
-    allocator = getattr(allocator, "logical_attn_allocator", allocator)
-    return allocator if callable(getattr(allocator, "_kvcached_backing_demand", None)) else None
 
 
 def _sglang_request_state(scheduler: Any) -> Any:
@@ -3347,10 +3344,11 @@ def _resolve_sglang_parallel_context() -> tuple[int, int, int]:
     return 0, 1, 0
 
 
-def _dsv4_single_rank_backing() -> bool:
+def _dsv4_native_backing_reason() -> Optional[str]:
     if not enable_kvcached():
-        return False
-    from kvcached.integration.sglang.scheduler.config import enabled, validate_runtime_config
+        return "KVCached is disabled"
+    if CONTIGUOUS_LAYOUT:
+        return "KVCACHED_CONTIGUOUS_LAYOUT is enabled"
 
     try:
         from sglang.srt.distributed import (
@@ -3361,13 +3359,17 @@ def _dsv4_single_rank_backing() -> bool:
         tp_size = int(get_tensor_model_parallel_world_size())
         pp_size = int(get_pipeline_model_parallel_world_size())
     except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
-        return False
+        return "TP/PP groups are unavailable"
     if tp_size == 1 and pp_size == 1:
-        return True
-    if enabled():
-        validate_runtime_config()
-        return tp_size > 1 or pp_size > 1
-    return False
+        return None
+    if min(tp_size, pp_size) < 1:
+        return "TP/PP groups have invalid sizes"
+    from kvcached.integration.sglang.scheduler.config import rank_coordination_fallback_reason
+    from kvcached.integration.sglang.scheduler.rank_coordination import installed
+
+    if not installed():
+        return "rank coordination hooks are unavailable"
+    return rank_coordination_fallback_reason()
 
 
 def _new_tp_scoped_kvcached_allocator(
@@ -3651,6 +3653,10 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
             elastic_indexer_class = ElasticDeepSeekV4IndexerPool
 
         class ElasticDeepSeekV4TokenToKVPool(original_top):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self._kvcached_dsv4_native_reason = _dsv4_native_backing_reason()
+                super().__init__(*args, **kwargs)
+
             def _make_kv_pool(self, *args: Any, **kwargs: Any) -> Any:
                 if not enable_kvcached():
                     return original_make_pool_fn(self, *args, **kwargs)
@@ -3664,10 +3670,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                     and int(bound.arguments["size"]) > 0
                     and int(bound.arguments["layer_num"]) > 0
                 )
-                # Rank-local physical misses cannot atomically roll back
-                # SGLang's distributed logical allocation. Until a cross-rank
-                # transaction exists, TP/PP pools retain native storage/accounting.
-                if is_swa_pool and not CONTIGUOUS_LAYOUT and _dsv4_single_rank_backing():
+                if is_swa_pool and self._kvcached_dsv4_native_reason is None:
                     context = _dsv4_pool_context.get()
                     if context is None:
                         raise KVCachedConfigError(
@@ -3700,7 +3703,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                     and int(bound.arguments["size"]) > 0
                     and int(bound.arguments["layer_num"]) > 0
                 )
-                if is_compressed_pool and not CONTIGUOUS_LAYOUT and _dsv4_single_rank_backing():
+                if is_compressed_pool and self._kvcached_dsv4_native_reason is None:
                     context = _dsv4_pool_context.get()
                     if context is None:
                         raise KVCachedConfigError("Compressed KV construction requires runner ownership")
@@ -3780,7 +3783,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
         install_c4_state_backing(dsv4_pool_mod, ElasticDeepSeekV4TokenToKVPool,
                                  next_state_group_id)
         self._mark_as_patched(dsv4_pool_mod, marker)
-        self.logger.info("Enabled kvcached-backed DeepSeek-V4 SWA KV pool")
+        self.logger.debug("Installed the DeepSeek-V4 SWA KV pool adapter")
         return True
 
 
@@ -4999,14 +5002,12 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     ranks = _sglang_parallel_size(sched_self)
                     control_options: dict[str, Any] = {}
                     if getattr(getattr(sched_self, "ps", None), "pp_size", 1) > 1:
-                        from kvcached.integration.sglang.scheduler.config import enabled
                         from kvcached.integration.sglang.scheduler.pipeline import (
                             sum_pipeline_counts,
                         )
 
-                        if enabled():
-                            control_options["count_participants"] = functools.partial(
-                                sum_pipeline_counts, sched_self)
+                        control_options["count_participants"] = functools.partial(
+                            sum_pipeline_counts, sched_self)
                     # Under TP or PP only pools the ranks reclaim in lockstep
                     # may shrink; others keep the native cap on growth.
                     shrinkable = (managed if ranks == 1 else
