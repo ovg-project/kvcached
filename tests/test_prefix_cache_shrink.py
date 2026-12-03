@@ -17,6 +17,7 @@ import random
 import sys
 import threading
 import types
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Dict, List
 from unittest import mock
@@ -606,6 +607,13 @@ def test_vllm_idle_engine_applies_lower_limit(pool, monkeypatch, source, events_
     assert [batch.events for batch in published] == ([[event]] if events_enabled else [])
 
 
+@dataclass
+class FakeEvictParams:
+    num_tokens: int
+    swa_num_tokens: int = 0
+    mamba_num: int = 0
+
+
 class FakeSGLangCache:
     """Prefix cache with SGLang's evict() contract: LRU tokens, page_size 1."""
 
@@ -622,7 +630,8 @@ class FakeSGLangCache:
     def full_evictable_size(self) -> int:
         return len(self.cached)
 
-    def evict(self, num_tokens: int) -> None:
+    def evict(self, params: FakeEvictParams) -> None:
+        num_tokens = params.num_tokens
         self.evicting_threads.append(threading.current_thread().name)
         victims, self.cached = self.cached[:num_tokens], self.cached[num_tokens:]
         free_group = self.token_to_kv_pool_allocator.free_group
@@ -638,8 +647,7 @@ def sglang_scheduler(monkeypatch):
     prefix cache holding 32 tokens of 8 finished requests on 9 pages."""
     from kvcached.integration.sglang import patches
 
-    # FakeSGLangCache uses the legacy integer eviction contract.
-    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: None)
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
     monkeypatch.setattr(kcm, "InternalPage", FakePage)
     manager = _make_manager(defer_physical_release=False)
@@ -673,6 +681,7 @@ def sglang_scheduler(monkeypatch):
 
     sched_mod = types.ModuleType("sglang.srt.managers.scheduler")
     sched_mod.Scheduler = Scheduler  # type: ignore[attr-defined]
+    sched_mod.SchedulerRequestReceiver = type("Receiver", (), {})  # type: ignore[attr-defined]
     assert patches.SchedulerIdleLimitPatch().patch_idle_hook(sched_mod)
     return Scheduler
 
@@ -1002,13 +1011,13 @@ def test_lockstep_evicts_once_per_component(monkeypatch):
         return SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: tokens)
 
     reclaimers = [reclaimer(0, 16), reclaimer(1, 0), reclaimer(2, 0)]
-    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: None)
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
     scheduler = SimpleNamespace(tree_cache=SimpleNamespace(evict=evicted.append),
                                 _kvcached_lockstep_idle_passes=patches._LOCKSTEP_SHRINK_INTERVAL - 1)
     with mock.patch.object(patches, "reduce_counts", lambda counts, groups, op: counts):
         patches._shrink_in_lockstep(scheduler, reclaimers, ["group"])
 
-    assert evicted == [16]
+    assert evicted == [FakeEvictParams(16)]
     assert reclaimed == [0, 1, 2]
 
 
@@ -1183,7 +1192,7 @@ def test_dsv4_backing_is_discovered_for_idle_limit_reclamation(sglang_scheduler,
     original_evict = cache.evict
     cache.swa_evictable_size = lambda: len(cache.cached)
     cache.full_evictable_size = lambda: 0  # The full prefix is still locked.
-    cache.evict = lambda params: original_evict(params.swa_num_tokens)
+    cache.evict = lambda params: original_evict(FakeEvictParams(params.swa_num_tokens))
     monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: (
         lambda num_tokens=0, swa_num_tokens=0, mamba_num=0: SimpleNamespace(
             num_tokens=num_tokens, swa_num_tokens=swa_num_tokens, mamba_num=mamba_num)))
@@ -1338,7 +1347,8 @@ def _group_frees(cache, monkeypatch):
         if pending:
             cache.manager.free([block for victims in pending for block in victims])
 
-    def evict(num_tokens):
+    def evict(params):
+        num_tokens = params.num_tokens
         cache.evicting_threads.append(threading.current_thread().name)
         victims, cache.cached = cache.cached[:num_tokens], cache.cached[num_tokens:]
         evictions.append(len(victims))

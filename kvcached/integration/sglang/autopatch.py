@@ -88,14 +88,14 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (ElasticMLAMemoryPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticMambaPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticHybridLinearKVPoolPatch(), SGLANG_ALL_RANGE),
-            (DeepSeekV4RuntimeReservationPatch(), ">=0.5.12,<0.5.21.dev0"),
+            (DeepSeekV4RuntimeReservationPatch(), ">=0.5.13,<0.5.21.dev0"),
             (DeepSeekV4KVPoolPatch(), ">=0.5.13"),
             (DeepSeekV4SWAAllocatorPatch(), ">=0.5.13"),
             (DeepSeekV4RunnerOwnershipPatch(), ">=0.5.13"),
             (DeepSeekV4RequestStatePatch(), ">=0.5.20"),
             # Importing the capacity owner captures memory-pool classes in
             # module globals, so apply these only after every pool alias.
-            (SGLangLegacyVirtualKVCapacityPatch(), ">=0.5.11,<0.5.16"),
+            (SGLangLegacyVirtualKVCapacityPatch(), ">=0.5.13,<0.5.16"),
             (SGLangVirtualKVCapacityPatch(), ">=0.5.16"),
             (SchedulerMemoryLeakPatch(), SGLANG_ALL_RANGE),
             # A kvcached pool can miss after admission. These turn the
