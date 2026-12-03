@@ -687,18 +687,23 @@ def _device_leaves(cache: Any) -> Any:
 
 
 def shrink_trim_cache(scheduler: Any) -> Optional[Any]:
-    """The HiCache a memory-limit shrink can trim with agreed victims, if any.
+    """The HiCache a memory-limit shrink can evict from in lockstep, if any.
 
-    Requires the condition evict_parallel_hicache needs: a write-through
-    cache whose device leaves the victim protocol tracks. The protocol
-    (DistributedHiCacheRetentionPatch, HICACHE_RANGE only) wraps inside the
-    scheduler's idle-limit init, so it is installed before this runs. Older
-    SGLang keeps the native leaf set, and the pool keeps the growth cap.
+    A write-back cache evicts natively. Its eviction backs a victim up and
+    waits for the copy before it frees the device pages, so ranks that call
+    it with the same count drop the same prefixes; SGLang's own allocation
+    eviction relies on that under TP. A write-through cache needs what
+    evict_parallel_hicache needs: device leaves the victim protocol tracks.
+    The protocol (DistributedHiCacheRetentionPatch, HICACHE_RANGE only)
+    wraps inside the scheduler's idle-limit init, so it is installed before
+    this runs. Older SGLang keeps the native leaf set, and the pool keeps
+    the growth cap.
     """
     cache = parallel_trim_cache(scheduler)
-    if cache is None or not _write_through(cache):
-        return None
-    return cache if isinstance(_device_leaves(cache), _DeviceLeaves) else None
+    if (cache is not None and _write_through(cache)
+            and not isinstance(_device_leaves(cache), _DeviceLeaves)):
+        return None  # write-through without the victim protocol
+    return cache
 
 
 class _ShrinkTrim:

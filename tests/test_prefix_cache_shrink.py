@@ -751,7 +751,8 @@ def tp_lockstep(monkeypatch):
         assert op == "MAX"
         state.groups.append(list(groups))
         state.reduces.append(list(counts))
-        return [max(here, there) for here, there in zip(counts, state.peer or [0] * len(counts))]
+        peer = state.peer + [0] * (len(counts) - len(state.peer))
+        return [max(here, there) for here, there in zip(counts, peer)]
 
     parallel_state = SimpleNamespace(
         get_attn_tp_group=lambda: SimpleNamespace(world_size=2, cpu_group="tp-cpu-group"),
@@ -1011,23 +1012,35 @@ def test_lockstep_evicts_once_per_component(monkeypatch):
     assert reclaimed == [0, 1, 2]
 
 
-def test_sglang_tensor_parallel_hicache_write_back_keeps_cap(
+def test_sglang_tensor_parallel_hicache_write_back_shrinks_natively(
         sglang_scheduler, tp_lockstep, monkeypatch):
-    """Victim agreement trims only a write-through cache, so a write-back
-    HiCache keeps the native cap instead of a shrink that never finishes."""
+    """A write-back HiCache backs each victim up as it evicts it, so the
+    ranks evict the agreed count natively, as without HiCache."""
     from kvcached.integration.sglang import hicache_retention
 
-    monkeypatch.setattr(hicache_retention, "parallel_trim_cache",
-                        lambda scheduler: _hicache("write_back"))
+    hicache = _hicache("write_back")
+    trims: List[int] = []
+    monkeypatch.setattr(hicache_retention, "parallel_trim_cache", lambda scheduler: hicache)
+    monkeypatch.setattr(hicache_retention, "evict_parallel_hicache",
+                        lambda cache, tokens: trims.append(tokens))
     monkeypatch.setattr(sglang_scheduler, "enable_hierarchical_cache", True, raising=False)
     scheduler = sglang_scheduler(tp_size=2)
-    manager = scheduler.tree_cache.manager
+    fake = scheduler.tree_cache
+    fake.evicting_threads.clear()
+    manager = fake.manager
+    assert manager._runtime_control.test_state["can_shrink"] is True
+    manager.set_memory_limit(manager.page_size * LIMIT_PAGES)
 
     _idle_round(scheduler)
 
-    assert manager._runtime_control.test_state["can_shrink"] is False
-    assert tp_lockstep.reduces == []
-    assert len(scheduler.tree_cache.cached) == 32
+    excess_tokens = (9 - LIMIT_PAGES) * BLOCKS_PER_PAGE
+    assert tp_lockstep.reduces[0] == [excess_tokens, 0, 0]
+    assert trims == []
+    for _ in range(3):
+        if manager.memory_limit_state()["status"] == "converged":
+            break
+        _idle_round(scheduler)
+    _assert_sglang_within_limit(scheduler)
 
 
 @pytest.mark.parametrize("hicache", [False, True])
