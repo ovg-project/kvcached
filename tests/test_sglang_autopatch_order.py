@@ -48,6 +48,10 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         if isinstance(version, ast.Constant):
             patch_versions[patch_name] = version.value
 
+    assert patch_versions["DeepSeekV4PoolStatsPatch"] == ">=0.5.20"
+    assert patch_versions["DeepSeekV4FullPoolCheckPatch"] == patch_versions["DeepSeekV4PoolStatsPatch"]
+    assert patch_names.index("DeepSeekV4PoolStatsPatch") > patch_names.index("DeepSeekV4SWAAllocatorPatch")
+
     legacy_virtual_index = patch_names.index(
         "SGLangLegacyVirtualKVCapacityPatch"
     )
@@ -70,6 +74,7 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         "DeepSeekV4KVPoolPatch",
         "DeepSeekV4SWAAllocatorPatch",
         "DeepSeekV4RunnerOwnershipPatch",
+        "DeepSeekV4RequestStatePatch",
     ):
         assert patch_names.index(pool_patch) < legacy_virtual_index
         assert patch_names.index(pool_patch) < virtual_index
@@ -77,6 +82,9 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
     assert patch_versions["DeepSeekV4KVPoolPatch"] == ">=0.5.13"
     assert patch_versions["DeepSeekV4SWAAllocatorPatch"] == ">=0.5.13"
     assert patch_versions["DeepSeekV4RunnerOwnershipPatch"] == ">=0.5.13"
+    assert patch_versions["DeepSeekV4RequestStatePatch"] == ">=0.5.20"
+    assert patch_versions["DeepSeekV4RequestAdmissionPatch"] == ">=0.5.20"
+    assert patch_names.index("DeepSeekV4RequestAdmissionPatch") > virtual_index
     assert patch_names.index("DeepSeekV4RunnerOwnershipPatch") > patch_names.index(
         "DeepSeekV4KVPoolPatch"
     )
@@ -85,6 +93,10 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         == ">=0.5.11,<0.5.16"
     )
     assert patch_versions["SGLangVirtualKVCapacityPatch"] == ">=0.5.16"
+
+    # PureSWA's completion hook uses the policy installed on its base class.
+    assert patch_versions["PureSWARadixCacheLimitPatch"] == ">=0.5.15"
+    assert patch_names.index("RadixCacheLimitPatch") < patch_names.index("PureSWARadixCacheLimitPatch")
 
     # The capacity-miss wrappers read the 0.5.20 batch and request shapes
     # and must run after the pool aliases they rely on.

@@ -11,16 +11,25 @@ from kvcached.integration.patch_base import (
     is_integration_version_supported,
     log_patch_results,
 )
+from kvcached.integration.sglang.dsv4_pool_stats import (
+    DeepSeekV4FullPoolCheckPatch,
+    DeepSeekV4PoolStatsPatch,
+)
 from kvcached.integration.sglang.hicache import (
     HICACHE_RANGE,
     HiCacheKVHostPoolPatch,
     HiCacheMambaHostPoolPatch,
     HiCacheMLAHostPoolPatch,
     HiCacheSizeSplitPatch,
+    HiRadixCacheRetentionPatch,
+    UnifiedHiCacheRetentionPatch,
 )
+from kvcached.integration.sglang.hicache_retention import DistributedHiCacheRetentionPatch
 from kvcached.integration.sglang.patches import (
     SGLANG_ALL_RANGE,
     DeepSeekV4KVPoolPatch,
+    DeepSeekV4RequestAdmissionPatch,
+    DeepSeekV4RequestStatePatch,
     DeepSeekV4RunnerOwnershipPatch,
     DeepSeekV4RuntimeReservationPatch,
     DeepSeekV4SWAAllocatorPatch,
@@ -32,6 +41,7 @@ from kvcached.integration.sglang.patches import (
     ElasticSWAAllocatorPatch,
     MambaRadixCacheLimitPatch,
     PrefillAdderDemandPatch,
+    PureSWARadixCacheLimitPatch,
     QSAIndexPatch,
     RadixCacheLimitPatch,
     ScheduleBatchCapacityMissPatch,
@@ -82,6 +92,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (DeepSeekV4KVPoolPatch(), ">=0.5.13"),
             (DeepSeekV4SWAAllocatorPatch(), ">=0.5.13"),
             (DeepSeekV4RunnerOwnershipPatch(), ">=0.5.13"),
+            (DeepSeekV4RequestStatePatch(), ">=0.5.20"),
             # Importing the capacity owner captures memory-pool classes in
             # module globals, so apply these only after every pool alias.
             (SGLangLegacyVirtualKVCapacityPatch(), ">=0.5.11,<0.5.16"),
@@ -100,12 +111,23 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             # Records the waiting request a round cannot admit as KV demand.
             (PrefillAdderDemandPatch(), ">=0.5.13"),
             (SGLangShutdownPatch(), SGLANG_ALL_RANGE),
+            # Before SchedulerIdleLimitPatch, so its Scheduler.__init__ wrapper
+            # is the inner one: the victim protocol is installed by the time
+            # shrink support is decided (hicache_retention.shrink_trim_cache).
+            (DistributedHiCacheRetentionPatch(), HICACHE_RANGE),
             (SchedulerIdleLimitPatch(), SGLANG_ALL_RANGE),
+            (DeepSeekV4RequestAdmissionPatch(), ">=0.5.20"),
+            (DeepSeekV4PoolStatsPatch(), ">=0.5.20"),
+            (DeepSeekV4FullPoolCheckPatch(), ">=0.5.20"),
             (RadixCacheLimitPatch(), SGLANG_ALL_RANGE),
+            (PureSWARadixCacheLimitPatch(), ">=0.5.15"),
             # Prefix caches that are not RadixCache subclasses.
             (UnifiedRadixCacheLimitPatch(), ">=0.5.13"),
             (SWARadixCacheLimitPatch(), ">=0.5.13"),
             (MambaRadixCacheLimitPatch(), ">=0.5.13"),
+            # Async copies can keep device KV locked past a retention update.
+            (HiRadixCacheRetentionPatch(), HICACHE_RANGE),
+            (UnifiedHiCacheRetentionPatch(), HICACHE_RANGE),
             # HiCache host copies that assume dense device layers.
             (HiCacheKVHostPoolPatch(), HICACHE_RANGE),
             (HiCacheMLAHostPoolPatch(), HICACHE_RANGE),

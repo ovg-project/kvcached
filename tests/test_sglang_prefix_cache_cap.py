@@ -1,14 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""KVCACHED_MAX_CACHED_TOKENS must also bound the prefix caches that are not
-RadixCache subclasses.
-
-SGLang uses SWARadixCache / MambaRadixCache for hybrid models up to 0.5.15,
-UnifiedRadixCache for them from 0.5.16 and for every radix-cache model from
-0.5.19. The RadixCache-only cap left an idle server holding its whole prefix
-cache mapped.
-"""
+"""Prefix retention on SGLang caches with their own request-completion methods."""
 
 import dataclasses
 import sys
@@ -102,6 +95,48 @@ def test_cache_within_the_cap_is_left_alone(monkeypatch, target, evictable):
     cache = cache_cls()
     cache.cache_finished_req("req", kv_len_to_handle=8)
     assert cache.evicted == []
+
+
+@pytest.mark.parametrize("limit,expected", [(0, 0), (3, 3), (-1, 8)])
+def test_pure_swa_uses_inherited_policy_after_native_completion(monkeypatch, limit, expected):
+    base = types.ModuleType("radix_cache")
+    pure = types.ModuleType("pure_swa_radix_cache")
+
+    class RadixCache:
+        def reset(self):
+            pass
+
+        def cache_finished_req(self, req, *, kv_len_to_handle):
+            pytest.fail("PureSWA owns request completion")
+
+    class PureSWARadixCache(RadixCache):
+        evictable_size_ = 0
+
+        def cache_finished_req(self, req, *, kv_len_to_handle):
+            self.evictable_size_ += kv_len_to_handle
+
+        def full_evictable_size(self):
+            return 0
+
+        def evict(self, params):
+            self.evictable_size_ -= params.num_tokens
+
+    monkeypatch.setattr(base, "RadixCache", RadixCache, raising=False)
+    monkeypatch.setattr(base, "EvictParams", EvictParams, raising=False)
+    monkeypatch.setattr(pure, "PureSWARadixCache", PureSWARadixCache, raising=False)
+    for patch_type, mod in ((sgl_patches.RadixCacheLimitPatch, base),
+                            (sgl_patches.PureSWARadixCacheLimitPatch, pure)):
+        patch = patch_type()
+        monkeypatch.setattr(patch.version_manager, "detect_version", lambda _: "0.5.20")
+        assert patch.apply(mod)
+    once = PureSWARadixCache.cache_finished_req
+    assert patch.apply(pure) and PureSWARadixCache.cache_finished_req is once
+    monkeypatch.setattr(retention, "_policy", retention._PrefixCacheRetentionPolicy(limit))
+    cache = PureSWARadixCache()
+    cache.cache_finished_req("req", kv_len_to_handle=8)
+    assert cache.evictable_size_ == expected
+    retention._policy.set_limit(0)
+    assert cache.evictable_size_ == 0
 
 
 def test_unlimited_cap_installs_runtime_hook_but_does_not_evict(
