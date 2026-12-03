@@ -14,7 +14,7 @@ import importlib.metadata
 import logging
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
 
@@ -24,7 +24,7 @@ from .prefill_transaction import (
     PrefillPrepareDeferred,
     PrefillScheduleSnapshot,
 )
-from .rank_plan import batch_signature, common_plan, preview
+from .rank_plan import batch_signature, common_plan, preview, request_slot
 
 LOG = logging.getLogger(__name__)
 _ACTIVE: ContextVar[Any] = ContextVar("kvcached_rank_coordination", default=None)
@@ -52,10 +52,22 @@ class RankCoordinator:
         self.scheduler = scheduler
         self.group = getattr(scheduler, "tp_group", None)
         ps = getattr(scheduler, "ps", None)
-        self.size = int(getattr(self.group, "world_size", getattr(ps, "tp_size", 1)))
-        self.rank = int(getattr(self.group, "rank_in_group", 0))
+        self.tp_size = int(getattr(self.group, "world_size", getattr(ps, "tp_size", 1)))
+        self.tp_rank = int(getattr(self.group, "rank_in_group", 0))
+        self.pp_size = int(getattr(ps, "pp_size", 1))
+        pp_group = getattr(scheduler, "pp_group", None)
+        self.pp_rank = int(getattr(pp_group, "rank_in_group", 0))
+        self.pp_cpu_group = getattr(pp_group, "cpu_group", None)
+        if self.pp_size > 1 and (
+            self.pp_cpu_group is None or getattr(pp_group, "world_size", None) != self.pp_size
+            or getattr(scheduler, "_kvcached_pipeline_progress", None) is None
+        ):
+            raise RankConsensusError("PP coordination requires the native pipeline progress hooks")
+        self.size = self.tp_size * self.pp_size
+        self.rank = self.pp_rank * self.tp_size + self.tp_rank
+        self.committed_signature = None
         self.cpu_group = getattr(scheduler, "tp_cpu_group", None)
-        if self.size > 1 and (self.group is None or self.cpu_group is None):
+        if self.tp_size > 1 and (self.group is None or self.cpu_group is None):
             raise RankConsensusError("rank coordination requires the instance TP CPU group")
         self.round = 0
         self.last_restriction_log = float("-inf")
@@ -73,18 +85,19 @@ class RankCoordinator:
                 "KVCACHED_RANK_COORDINATION_PREFILL_BACKOFF_MS must be numeric"
             ) from exc
         self.slot_budget = None
+        self.new_slot_budget = None
         self.prefill_plan = None
         self.admission_materialization = None
         self.outer_required = None
         self.token_budget = None
+        self.row_retry_cap = None
+        self.leading_row_reused = False
         self.prefill_attempt = None
+        self.row_reservation: Any = None
         self.planned = self.grammar_polled = self.priority_sorted = False
         error = None
-        if (
-            bool(getattr(scheduler, "enable_dp_attention", False))
-            or int(getattr(ps, "pp_size", 1)) != 1
-        ):
-            error = "rank coordination currently requires PP=1 and attention-DP disabled"
+        if bool(getattr(scheduler, "enable_dp_attention", False)):
+            error = "rank coordination requires attention-DP disabled"
         spec = getattr(scheduler, "spec_algorithm", None)
         if spec is not None and (not spec.is_none()):
             error = "rank coordination requires non-speculative generation"
@@ -108,7 +121,10 @@ class RankCoordinator:
             and (not set(cp.ranks) <= set(self.group.ranks))
         ):
             error = "instance TP consensus must contain every CP rank"
-        self.exchange("init", None, error=error)
+        topology = self.exchange("init", (self.tp_size, self.pp_size, self.rank), error=error)
+        expected = [(self.tp_size, self.pp_size, rank) for rank in range(self.size)]
+        if topology != expected:
+            raise RankConsensusError(f"invalid TP/PP rank layout: {topology}")
         if self.rank == 0:
             LOG.info(
                 "[kvcached-rank-consensus] enabled size=%s ranks=%s; no cross-instance collective",
@@ -116,28 +132,31 @@ class RankCoordinator:
                 getattr(self.group, "ranks", None),
             )
 
-    def exchange(self, stage, value, *, error=None):
+    def exchange(self, stage, value, *, error=None, tp_only=False):
         """Every boundary uses the same tagged CPU collective protocol.
 
         A peer taking a different branch meets a phase/round mismatch rather
         than interpreting another boundary's payload as its own decision.
         """
         local = {"round": self.round, "stage": stage, "value": value, "error": error}
-        if self.size == 1:
-            states: list[Any] = [local]
-        else:
-            import torch.distributed as dist
+        import torch.distributed as dist
 
-            states = [None] * self.size
+        states: list[Any] = [local]
+        if self.tp_size > 1:
+            states = [None] * self.tp_size
             dist.all_gather_object(states, local, group=self.cpu_group)
+        if self.pp_size > 1 and not tp_only:
+            stages: list[Any] = [None] * self.pp_size
+            dist.all_gather_object(stages, states, group=self.pp_cpu_group)
+            states = [state for peers in stages for state in peers]
         if any((s["round"] != self.round or s["stage"] != stage or s["error"] for s in states)):
             raise RankConsensusError(
                 f"rank consensus boundary failed: local={stage} states={states}"
             )
         return [s["value"] for s in states]
 
-    def agree(self, stage, value, *, error=None):
-        values = self.exchange(stage, value, error=error)
+    def agree(self, stage, value, *, error=None, tp_only=False):
+        values = self.exchange(stage, value, error=error, tp_only=tp_only)
         if any((v != values[0] for v in values[1:])):
             raise RankConsensusError(
                 f"rank consensus mismatch before forward: round={self.round} stage={stage} values={values}"
@@ -165,6 +184,7 @@ class RankCoordinator:
         self.round += 1
         self.prefill_plan = None
         self.slot_budget = None
+        self.new_slot_budget = None
         self.planned = self.grammar_polled = self.priority_sorted = False
         self.has_running_decode = bool(
             running is not None
@@ -211,7 +231,24 @@ class RankCoordinator:
         counts = getattr(allocator, "_kvcached_budget_counts", None)
         if value is not None:
             value["native_backing"] = counts is not None
+        progress = getattr(self.scheduler, "_kvcached_pipeline_progress", None)
+        if self.pp_size > 1 and value is not None:
+            try:
+                value["pipeline"] = (
+                    self.scheduler.pp_loop_size,
+                    next(i for i, batch in enumerate(self.scheduler.running_mbs) if batch is running),
+                )
+            except Exception as exc:
+                error = f"invalid PP microbatch: {exc}"
         self.agree("start", value, error=error)
+        if progress is not None:
+            release_error = None
+            try:
+                progress.after_agreement()
+                progress.release_storage()
+            except Exception as exc:
+                release_error = f"{type(exc).__name__}: {exc}"
+            self.exchange("pipeline_release", None, error=release_error)
         self.token_budget = None
         if counts is not None:
             local, count_error = None, None
@@ -227,19 +264,175 @@ class RankCoordinator:
             return nullcontext()
         return self.scheduler.token_to_kv_pool_allocator._kvcached_budget_context(self.token_budget)
 
-    def agree_slots(self, query):
-        local_slots, error = 0, None
+    def reserve_slots(self, query, *, demand_preview=None, matches=None):
+        """One tagged boundary combines physical C128 readiness and slot MIN.
+
+        All ranks participate, including those with a standby, zero logical
+        rows, or a previously blocked allocator. No conditional inner AND can
+        collide with the scheduler's next collective.
+        """
+        pool: Any = getattr(self.scheduler, "req_to_token_pool", None)
+        allocator: Any = getattr(pool, "_kvcached_dsv4_request_state", None)
+        reservation, local_slots, error = (None, 0, None)
+        ownership, reused = (None, 0)
+        leading_reuse = False
+
+        @contextmanager
+        def capacity(count):
+            if allocator is not None:
+                with allocator.capacity_query(count):
+                    yield
+            else:
+                # Expose held chunk rows as logical capacity without editing
+                # native free lists. The scheduler owns this synchronous query.
+                previous = pool.__dict__.get("available_size")
+                pool.available_size = lambda: count
+                try:
+                    yield
+                finally:
+                    if previous is None:
+                        del pool.available_size
+                    else:
+                        pool.available_size = previous
+
         try:
-            local_slots = int(query())
+            logical = allocator.logical_available() if allocator is not None else None
+            if demand_preview is not None:
+                if logical is None:
+                    logical = pool.available_size()
+                chunk = getattr(self.scheduler, "chunked_req", None)
+                reqs = ([chunk] if chunk is not None else []) + list(self.scheduler.waiting_queue)
+                by_id = {str(req.rid): req for req in reqs}
+                if len(by_id) != len(reqs):
+                    raise ValueError("duplicate prefill request IDs")
+                # A streaming session may restore its row during prefix matching,
+                # including on a stage that uses only native request rows.
+                with capacity(logical + len(reqs)):
+                    logical_slots = int(query())
+                candidate = demand_preview(logical_slots)["p"]
+                matched_requests = matches.get("requests", {}) if matches is not None else {}
+                slots_by_id = {
+                    rid: request_slot(matched_requests.get(rid, req)) for rid, req in by_id.items()
+                }
+                ownership = [(rid, slot is not None) for rid, slot in slots_by_id.items()]
+                if allocator is not None:
+                    for rid, slot in slots_by_id.items():
+                        if slot is not None and int(slot) not in allocator.active:
+                            raise ValueError(f"request {rid} does not own a backed C128 row")
+                rows = [] if candidate is None else candidate["rows"]
+                reused = sum(slots_by_id[row["rid"]] is not None for row in rows)
+                target = len(rows) - reused
+                leading_reuse = bool(rows and slots_by_id[rows[0]["rid"]] is not None)
+                if self.row_retry_cap is not None and (self.row_retry_cap > 0 or leading_reuse):
+                    target = min(target, self.row_retry_cap)
+            elif allocator is not None:
+                with capacity(logical):
+                    target = max(0, int(query()))
+            if allocator is not None:
+                reservation = allocator.prepare_admission(target)
+                self.row_reservation = (allocator, reservation)
+                with capacity(reservation.available + reused):
+                    local_slots = int(query())
+            elif demand_preview is not None:
+                with capacity(logical + reused):
+                    local_slots = int(query())
+            else:
+                local_slots = int(query())
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        value = {
+            "slots": local_slots,
+            "ownership": ownership,
+            "leading_reuse": leading_reuse,
+            "c128": None
+            if reservation is None
+            else {"available": reservation.available, "target": reservation.target},
+        }
+        try:
+            states = self.exchange("slots", value, error=error)
+            for offset in range(0, self.size, self.tp_size):
+                peers = states[offset:offset + self.tp_size]
+                if any((s["c128"] is None) != (peers[0]["c128"] is None) for s in peers):
+                    raise RankConsensusError(f"C128 allocator presence differs within TP: {states}")
+            if any((s["ownership"] != states[0]["ownership"] for s in states)):
+                raise RankConsensusError(f"C128 request row ownership differs: {states}")
+        except Exception as exc:
+            if reservation is not None:
+                try:
+                    self.release_slots()
+                except Exception:
+                    LOG.exception("C128 rollback failed after rank consensus failure")
+            if isinstance(exc, RankConsensusError):
+                raise
+            raise RankConsensusError(
+                "C128 slot exchange failed; refusing collective retry"
+            ) from exc
+        self.slot_budget = max(0, min((s["slots"] for s in states)))
+        managed = [s["c128"]["available"] for s in states if s["c128"] is not None]
+        if managed:
+            self.leading_row_reused = all(s["leading_reuse"] for s in states)
+            self.new_slot_budget = max(0, min(managed))
+            finish_error = None
+            if allocator is None:
+                # A stage without C128 rows still joins the release and budget
+                # refresh for this distributed admission.
+                self.row_reservation = (None, None)
+            else:
+                try:
+                    allocator.finish_admission(reservation, self.new_slot_budget)
+                except Exception as exc:
+                    finish_error = f"{type(exc).__name__}: {exc}"
+            if self.token_budget is not None:
+                self.refresh_token_budget("token_capacity_after_rows", finish_error)
+            elif self.pp_size > 1:
+                self.exchange("row_finalize", None, error=finish_error)
+            elif finish_error is not None:
+                raise RuntimeError(finish_error)
+        return self.slot_budget
+
+    def refresh_token_budget(self, stage, error=None):
+        backing = self.scheduler.token_to_kv_pool_allocator
+        local = None
+        try:
+            if error is None:
+                backing._kvcached_invalidate_token_capacity()
+                local = backing._kvcached_budget_counts()
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         try:
-            states = self.exchange("slots", local_slots, error=error)
+            peers = self.exchange(stage, local, error=error)
         except RankConsensusError:
             raise
         except Exception as exc:
-            raise RankConsensusError("Slot exchange failed; refusing collective retry") from exc
-        self.slot_budget = max(0, min(states))
+            raise RankConsensusError(f"C128 {stage} exchange failed") from exc
+        self.token_budget = tuple(min(values) for values in zip(*peers))
+        backing._kvcached_update_budget(self.token_budget)
+
+    def release_slots(self, *, refresh=False):
+        """Release this attempt's unused leases; active and older rows survive."""
+        pending, self.row_reservation = self.row_reservation, None
+        if pending is None:
+            return
+        allocator, reservation = pending
+        refresh_budget = refresh and self.token_budget is not None and bool(self.new_slot_budget)
+        error = None
+        if allocator is not None:
+            try:
+                try:
+                    allocator.finish_admission(reservation, 0)
+                finally:
+                    allocator.end_admission()
+            except Exception as exc:
+                if not refresh:
+                    raise
+                error = f"{type(exc).__name__}: {exc}"
+        if refresh_budget:
+            # Decode in this round must see pages returned by the rollback.
+            self.refresh_token_budget("token_capacity_after_row_release", error)
+        elif refresh and self.pp_size > 1:
+            self.exchange("row_release", None, error=error)
+        elif error is not None:
+            raise RuntimeError(error)
 
     def prepare(self, candidates, *, error=None):
         states = self.exchange("candidates", candidates, error=error)
@@ -261,7 +454,12 @@ class RankCoordinator:
                 signature = batch_signature(batch)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-        self.agree(stage, signature, error=error)
+        tp_only = self.pp_size > 1 and stage == "forward"
+        if tp_only and signature != self.committed_signature:
+            error = error or "PP batch changed after admission consensus"
+        self.agree(stage, signature, error=error, tp_only=tp_only)
+        if stage == "selected":
+            self.committed_signature = signature
 
     def begin_admission(self, req, states):
         """Accept tier-placement differences for one logical prefix.
@@ -442,6 +640,11 @@ def patch_rank_coordination():
 
     @functools.wraps(original_next)
     def next_batch(self, running_batch, last_batch):
+        if getattr(self, "_kvcached_native_pipeline", False):
+            return original_next(self, running_batch, last_batch)
+        progress = getattr(self, "_kvcached_pipeline_progress", None)
+        if progress is not None:
+            progress.before_admission()
         runtime = _runtime(self)
         if runtime.size == 1:
             return original_next(self, running_batch, last_batch)
@@ -482,68 +685,104 @@ def patch_rank_coordination():
         runtime = _ACTIVE.get()
         if runtime is None:
             return original_new(self, running_batch)
-        candidates, error = (None, None)
+        allocator = getattr(
+            getattr(self, "req_to_token_pool", None), "_kvcached_dsv4_request_state", None
+        )
         try:
-            if self.grammar_manager.has_waiting_grammars():
-                for req in self.grammar_manager.get_ready_grammar_requests():
-                    self._add_request_to_queue(req)
-            runtime.agree(
-                "prefill_input",
-                {
-                    "waiting": [str(r.rid) for r in self.waiting_queue],
-                    "chunk": str(self.chunked_req.rid)
-                    if self.chunked_req is not None
-                    else None,
-                },
-            )
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                **{"processed_tokens": self.processed_tokens_counter},
-            )
-            runtime.priority_sorted = True
-            backoff_states = runtime.exchange(
-                "prefill_backoff", {"active": runtime.prefill_backoff_active()}
-            )
-            if self.chunked_req is not None and any(
-                (state["active"] for state in backoff_states)
-            ):
-                runtime.prepare({"p": None})
-                return empty_prefill(running_batch)
-            if self.chunked_req is None and any((state["active"] for state in backoff_states)):
-                runtime.slot_budget = 0
-                candidates = {"p": None}
-                runtime.prepare(candidates)
-                result = original_new(self, running_batch)
-                running_batch.batch_is_full = False
-                return result
-            runtime.agree_slots(
-                lambda: original_slots(self, len(running_batch.reqs), running_batch=running_batch)
-            )
-            token = _ACTIVE.set(None)
+            candidates, error = (None, None)
             try:
-                candidates = preview(self, running_batch, slots=runtime.slot_budget)
-            finally:
-                _ACTIVE.reset(token)
-        except RankConsensusError:
-            raise
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        runtime.prepare(candidates, error=error)
-        attempt = PrefillScheduleSnapshot(self)
-        runtime.prefill_attempt = attempt
-        try:
-            return original_new(self, running_batch)
-        except PrefillPrepareDeferred:
-            rollback_error = None
-            try:
-                attempt.rollback(running_batch)
+                if self.grammar_manager.has_waiting_grammars():
+                    for req in self.grammar_manager.get_ready_grammar_requests():
+                        self._add_request_to_queue(req)
+                runtime.agree(
+                    "prefill_input",
+                    {
+                        "waiting": [str(r.rid) for r in self.waiting_queue],
+                        "chunk": str(self.chunked_req.rid)
+                        if self.chunked_req is not None
+                        else None,
+                    },
+                )
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    **{"processed_tokens": self.processed_tokens_counter},
+                )
+                runtime.priority_sorted = True
+                backoff_states = runtime.exchange(
+                    "prefill_backoff", {"active": runtime.prefill_backoff_active()}
+                )
+                if self.chunked_req is not None and any(
+                    (state["active"] for state in backoff_states)
+                ):
+                    runtime.prepare({"p": None})
+                    return empty_prefill(running_batch)
+                if self.chunked_req is None and any((state["active"] for state in backoff_states)):
+                    runtime.slot_budget = 0
+                    runtime.new_slot_budget = 0
+                    candidates = {"p": None}
+                    runtime.prepare(candidates)
+                    result = original_new(self, running_batch)
+                    running_batch.batch_is_full = False
+                    return result
+                preview_matches: dict[str, Any] = {}
+
+                def shadow(slots, **kwargs):
+                    token = _ACTIVE.set(None)
+                    try:
+                        return preview(
+                            self, running_batch, slots=slots, match_cache=preview_matches, **kwargs
+                        )
+                    finally:
+                        _ACTIVE.reset(token)
+
+                runtime.reserve_slots(
+                    lambda: original_slots(
+                        self, len(running_batch.reqs), **{"running_batch": running_batch}
+                    ),
+                    demand_preview=shadow if allocator is not None or runtime.pp_size > 1 else None,
+                    matches=preview_matches,
+                )
+                candidates = shadow(
+                    runtime.slot_budget,
+                    **{"new_slots": runtime.new_slot_budget} if runtime.new_slot_budget is not None else {},
+                )
+            except RankConsensusError:
+                raise
             except Exception as exc:
-                rollback_error = f"{type(exc).__name__}: {exc}"
-            runtime.exchange("prepare_extend.schedule_rollback", True, error=rollback_error)
-            return empty_prefill(running_batch)
+                error = f"{type(exc).__name__}: {exc}"
+            runtime.prepare(candidates, error=error)
+            if allocator is not None:
+                # If the row leases left too little room for even one token
+                # prefix, retry a smaller window when the next round starts.
+                minimum = 0 if runtime.leading_row_reused else 1
+                if runtime.prefill_plan is None and (runtime.new_slot_budget or 0) > minimum:
+                    runtime.row_retry_cap = runtime.new_slot_budget // 2
+                elif runtime.prefill_plan is not None or runtime.new_slot_budget == 0:
+                    runtime.row_retry_cap = None
+            attempt = PrefillScheduleSnapshot(self)
+            runtime.prefill_attempt = attempt
+            try:
+                return original_new(self, running_batch)
+            except PrefillPrepareDeferred:
+                rollback_error = None
+                try:
+                    attempt.rollback(running_batch)
+                except Exception as exc:
+                    rollback_error = f"{type(exc).__name__}: {exc}"
+                runtime.exchange("prepare_extend.schedule_rollback", True, error=rollback_error)
+                return empty_prefill(running_batch)
+            finally:
+                runtime.prefill_attempt = None
+        except RankConsensusError:
+            try:
+                runtime.release_slots()
+            except Exception:
+                LOG.exception("C128 rollback failed after rank consensus failure")
+            raise
         finally:
-            runtime.prefill_attempt = None
+            if runtime.row_reservation is not None:
+                runtime.release_slots(refresh=True)
 
     @functools.wraps(original_slots)
     def slots(self, *args, **kwargs):
@@ -864,6 +1103,8 @@ def patch_rank_coordination():
 
     @functools.wraps(original_run)
     def run(self, batch, *args, **kwargs):
+        if getattr(self, "_kvcached_native_pipeline", False):
+            return original_run(self, batch, *args, **kwargs)
         runtime = _runtime(self)
         if runtime.size > 1:
             runtime.selected(batch, stage="forward")
@@ -886,5 +1127,8 @@ def patch_rank_coordination():
         ScheduleBatch.prepare_for_decode, "prepare_decode"
     )
     Scheduler.run_batch = run
+    from .pipeline import patch_pipeline_progress
+
+    patch_pipeline_progress(Scheduler)
     _PATCHED = True
     return ["rank-coordination"]
