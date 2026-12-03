@@ -13,6 +13,19 @@ from kvcached.integration import sglang
 from kvcached.integration.sglang import patches, qsa
 
 
+def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
+    memory_pool = SimpleNamespace(ElasticMHATokenToKVPool=object)
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool", memory_pool)
+    parallel = SimpleNamespace(get_pipeline_model_parallel_world_size=lambda: 2)
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", parallel)
+    monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
+
+    initialize = qsa.qsa_initializer(object)
+    with pytest.raises(qsa.KVCachedConfigError, match="pipeline parallel size 1"):
+        initialize(object(), device="cuda")
+
+
 def test_shared_index_tiles_are_mapped_and_zeroed_once(monkeypatch):
     raw = torch.full((320,), 255, dtype=torch.uint8)
     manager = Mock(permanent_block_ids={2})

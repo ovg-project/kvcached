@@ -275,11 +275,11 @@ def qsa_initializer(cls):
     @functools.wraps(original)
     def initialize(pool, **options):
         from kvcached.integration.sglang import interfaces as kvi
-        from kvcached.integration.sglang.patches import _sglang_pipeline_stages
+        from kvcached.integration.sglang.rank_groups import pipeline_stages
 
         if not enable_kvcached() or not str(options["device"]).startswith("cuda"):
             return original(pool, **options)
-        if _sglang_pipeline_stages() > 1:
+        if pipeline_stages() > 1:
             raise KVCachedConfigError("Elastic QSA requires pipeline parallel size 1 for coordinated admission")
         # The 0.5.20 configurator enables KV copy for every speculative
         # algorithm. Its draft pool shares target page IDs, not target backing.
