@@ -19,9 +19,9 @@ def test_pipeline_startup_preserves_native_or_warms_return_edge(monkeypatch, man
     interfaces, _, torch_mock = _load_modules(monkeypatch)
     install = mock.Mock()
     monkeypatch.setattr(interfaces, "set_pipeline_release_barrier", install)
-    monkeypatch.setattr(pipeline, "sum_pipeline_counts", lambda sched, count: count * 3)
 
     class Scheduler:
+        _kvcached_coordinate_ranks = managed
         ps = NS(tp_size=1, pp_size=3)
         pp_group = mock.Mock(is_last_rank=rank == 2, is_first_rank=rank == 0, device="cuda")
         token_to_kv_pool_allocator = NS(_kvcached_backing_demand=lambda: 0) if managed else None
@@ -36,7 +36,6 @@ def test_pipeline_startup_preserves_native_or_warms_return_edge(monkeypatch, man
     scheduler = Scheduler()
     scheduler.init_pp_loop_state()
     assert scheduler.native_initialized
-    assert getattr(scheduler, "_kvcached_native_pipeline", False) == (not managed)
     assert install.call_count == int(managed)
     assert scheduler.pp_group.send_tensor_dict.call_count == int(managed and rank == 2)
     assert scheduler.pp_group.recv_tensor_dict.call_count == int(managed and rank == 0)

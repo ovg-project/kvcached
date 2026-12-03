@@ -3,20 +3,73 @@
 """Keep the native PP output ring progressing across admission collectives."""
 
 from collections import deque
+from datetime import timedelta
 from functools import wraps
 from typing import Any
 
 
-def sum_pipeline_counts(scheduler, local_count):
-    """Sum rank-local counts within this TP/PP serving instance."""
-    import torch
-    import torch.distributed as dist
+def _sum_startup_group(group, value, phase, timeout):
+    from torch.distributed import PrefixStore
+    from torch.distributed.distributed_c10d import _get_process_group_store
 
-    count = torch.tensor(local_count, dtype=torch.int64, device="cpu")
+    # A native-only peer can already be using the group's ordinary collectives.
+    # Exchange these startup values out of band so it cannot consume our vote.
+    store = PrefixStore(f"kvcached/sglang/startup/{phase}", _get_process_group_store(group))
+    rank = group.rank()
+    generation = store.add(f"generation/{rank}", 1)
+    keys = [f"{generation}/{peer}" for peer in range(group.size())]
+    store.set(keys[rank], str(value))
+    try:
+        store.wait(keys, timeout)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"KVCached startup could not collect all {phase} counts. "
+            "Check that every rank uses the same SGLang and KVCached installation."
+        ) from exc
+    return sum(int(store.get(key)) for key in keys)
+
+
+def sum_pipeline_counts(scheduler, local_count, *, phase="control"):
+    """Sum startup counts over each TP group, then each PP column."""
+    seconds = getattr(getattr(scheduler, "server_args", None), "dist_timeout", None)
+    timeout = timedelta(seconds=seconds if seconds is not None else 120)
     if scheduler.ps.tp_size > 1:
-        dist.all_reduce(count, group=scheduler.tp_cpu_group)
-    dist.all_reduce(count, group=scheduler.pp_group.cpu_group)
-    return int(count.item())
+        local_count = _sum_startup_group(scheduler.tp_cpu_group, local_count, phase, timeout)
+    if scheduler.ps.pp_size > 1:
+        local_count = _sum_startup_group(scheduler.pp_group.cpu_group, local_count, phase, timeout)
+    return local_count
+
+
+def managed_dsv4_allocator(scheduler: Any) -> Any:
+    allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
+    allocator = getattr(allocator, "logical_attn_allocator", allocator)
+    return allocator if callable(getattr(allocator, "_kvcached_backing_demand", None)) else None
+
+
+def select_rank_coordination(scheduler):
+    """Every DSV4 rank votes, including ranks that constructed native storage."""
+    ps = getattr(scheduler, "ps", None)
+    if ps is None or ps.tp_size * ps.pp_size == 1:
+        return False
+    from sglang.srt.configs.model_config import is_deepseek_v4
+
+    if not is_deepseek_v4(scheduler.model_config.hf_config):
+        return False
+    managed = sum_pipeline_counts(scheduler, int(managed_dsv4_allocator(scheduler) is not None),
+                                  phase="backing")
+    if managed not in (0, ps.tp_size * ps.pp_size):
+        raise RuntimeError("Managed DSV4 storage must be available on every TP/PP rank")
+    if ps.tp_rank == 0 and ps.pp_rank == 0:
+        from kvcached.utils import get_kvcached_logger
+
+        if managed:
+            mode = "managed SWA, coordinated scheduling"
+        else:
+            pool = scheduler.tp_worker.model_runner.token_to_kv_pool
+            reason = getattr(pool, "_kvcached_dsv4_native_reason", None)
+            mode = f"native SWA, native scheduling: {reason or 'no managed SWA allocator was constructed'}"
+        get_kvcached_logger().info("DeepSeek-V4 startup (TP=%d, PP=%d): %s", ps.tp_size, ps.pp_size, mode)
+    return managed > 0
 
 
 class PipelineProgress:
@@ -100,17 +153,9 @@ def patch_pipeline_progress(scheduler_class):
 
     @wraps(original_init)
     def initialize(self):
-        from kvcached.integration.sglang.patches import _sglang_dsv4_demand_allocator
-
         original_init(self)
-        if self.ps.pp_size > 1:
-            allocator = _sglang_dsv4_demand_allocator(self)
-            managed = sum_pipeline_counts(self, int(allocator is not None))
-            if managed == 0:
-                self._kvcached_native_pipeline = True
-                return
-            if managed != self.ps.tp_size * self.ps.pp_size:
-                raise RuntimeError("Managed DSV4 storage must be available on every TP/PP rank")
+        if self.ps.pp_size > 1 and getattr(self, "_kvcached_coordinate_ranks", False):
+            allocator = managed_dsv4_allocator(self)
             from kvcached.integration.sglang.interfaces import set_pipeline_release_barrier
 
             progress = PipelineProgress(self, allocator)
