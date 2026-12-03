@@ -20,8 +20,7 @@ import torch
 import torch.distributed as dist
 from test_sglang_hicache_distributed_retention import Leaf, _use_groups
 
-from kvcached.integration.sglang import hicache_retention as retention
-from kvcached.integration.sglang import rank_groups
+from kvcached.integration.sglang import hicache_retention as retention, rank_groups
 
 
 def _native_loop(path, depth):
