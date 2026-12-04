@@ -519,8 +519,7 @@ def elastic_state_pool_factory(monkeypatch):
 
         module: Any = types.ModuleType("sglang.srt.mem_cache.memory_pool")
         module.current_platform = types.SimpleNamespace(synchronize=lambda: None)
-        if not version.startswith(("0.5.11", "0.5.12")):
-            module.MambaSlotAllocator = object
+        module.MambaSlotAllocator = object
         module.MambaPool = native_pool or _Native0520MambaPool
         patch = ElasticMambaPoolPatch()
         monkeypatch.setattr(
@@ -608,19 +607,15 @@ def test_transfer_iterator_orders_like_buf_infos(elastic_state_pool_factory,
     ]
 
 
-@pytest.mark.parametrize("version", [
-    "0.5.11", "0.5.12.post1", "0.5.13", "0.5.14", "0.5.15", "0.5.19",
-])
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.14", "0.5.15", "0.5.19"])
 @pytest.mark.parametrize("contiguous", [True, False])
-def test_legacy_pool_alloc_clears_only_selected_slots(
+def test_pool_alloc_defers_clear_to_selected_slots(
         elastic_state_pool_factory, version, contiguous):
     class LegacyPool:
         State = _Native0520MambaPool.State
+        _slot_siblings = ()
+        clear_slots = _Native0520MambaPool.clear_slots
 
-    # The slot method predates the shared ModelRunner hook in 0.5.15.
-    if version in ("0.5.13", "0.5.14", "0.5.15", "0.5.19"):
-        LegacyPool._slot_siblings = ()  # type: ignore[attr-defined]
-        LegacyPool.clear_slots = _Native0520MambaPool.clear_slots  # type: ignore[attr-defined]
     pool = elastic_state_pool_factory(
         contiguous=contiguous, version=version, native_pool=LegacyPool)
     pool.kvcached_allocator.alloc = lambda count: [3]
@@ -629,16 +624,15 @@ def test_legacy_pool_alloc_clears_only_selected_slots(
     state = pool.mamba_cache
     conv, temporal = ((state.conv[0], state.temporal) if contiguous else
                       (state.conv_per_layer[0], state.temporal_per_layer))
-    if version in ("0.5.13", "0.5.14", "0.5.15", "0.5.19"):
-        assert all((rows[3] == 7).all() for rows in [*conv, *temporal])
-        pool.clear_slots(selected)
+    assert all((rows[3] == 7).all() for rows in [*conv, *temporal])
+    pool.clear_slots(selected)
     for rows in [*conv, *temporal]:
         assert not rows[3].any()
         assert (rows[2] == 7).all()
 
 
 @pytest.mark.parametrize("version,needs_hook", [
-    ("0.5.12.post1", False), ("0.5.13", True), ("0.5.13.post1", True),
+    ("0.5.13", True), ("0.5.13.post1", True),
     ("0.5.14", True), ("0.5.15", False), ("0.5.20", False),
 ])
 def test_lightning_runs_pending_slot_ops_before_metadata(
@@ -742,21 +736,6 @@ def test_per_layer_ple_copy_and_host_checkpoint(elastic_state_pool_factory):
     for sibling, expected in zip(siblings, host[2]):
         assert torch.equal(sibling.rows[dst], expected)
         assert not sibling.rows[src].any()
-
-
-def test_failed_slot_reset_returns_all_ids(elastic_state_pool_factory, monkeypatch):
-    pool = elastic_state_pool_factory(contiguous=False, version="0.5.12")
-    released: list[int] = []
-    monkeypatch.setattr(pool.kvcached_allocator, "alloc", lambda count: [2, 1])
-    monkeypatch.setattr(pool.kvcached_allocator, "free", released.extend)
-
-    def fail(indices):
-        raise RuntimeError("reset failed")
-
-    monkeypatch.setattr(pool, "clear_slots", fail)
-    with pytest.raises(RuntimeError, match="reset failed"):
-        pool.alloc(2)
-    assert released == [2, 1]
 
 
 @pytest.mark.parametrize("contiguous", [True, False])

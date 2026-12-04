@@ -683,9 +683,6 @@ def test_mla_pool_sets_renamed_dsa_attributes(elastic_env):
 
     assert pool.use_dsa is False
     assert pool.dsa_kv_cache_store_fp8 is False
-    # Compatibility spellings for sglang older than 0.5.13.
-    assert pool.use_nsa is False
-    assert pool.nsa_kv_cache_store_fp8 is False
     assert pool.kv_cache_dim == 6
     assert pool.native_write_gate() is False
     assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 6)
@@ -819,21 +816,18 @@ def test_mla_capacity_uses_selected_physical_page(
     assert patches.PAGE_SIZE == configured_page
 
 
-@pytest.mark.parametrize("spelling", ["use_dsa", "use_nsa"])
-def test_mla_pool_accepts_either_dsa_kwarg_spelling(elastic_env, spelling):
+def test_mla_pool_uses_dsa_fp8_layout(elastic_env):
     module = _inject_mla()
 
     pool = _make_mla_pool(
         module,
         dtype=torch.float8_e4m3fn,
         override_kv_cache_dim=16,
-        **{spelling: True},
+        use_dsa=True,
     )
 
     assert pool.use_dsa is True
-    assert pool.use_nsa is True
     assert pool.dsa_kv_cache_store_fp8 is True
-    assert pool.nsa_kv_cache_store_fp8 is True
     assert pool.kv_cache_dim == 16
     assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 16)
 
