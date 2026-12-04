@@ -13,6 +13,39 @@ from kvcached.integration import sglang
 from kvcached.integration.sglang import patches, qsa
 
 
+@pytest.mark.parametrize("compressed_dtype", [None, torch.bfloat16, torch.float8_e4m3fn])
+def test_compressed_allocation_uses_index_storage_dtype(monkeypatch, compressed_dtype):
+    full = Mock()
+    full_pool = SimpleNamespace(kvcached_allocator=full, enable_custom_mem_pool=False,
+                                k_buffer=[torch.empty(0)])
+    pool = SimpleNamespace(full_kv_pool=full_pool, index_state_dtype=torch.bfloat16,
+                           qsa_index_kv_heads=1, qsa_index_head_dim=4,
+                           qsa_compress_ratio=4, qsa_compressed_capacity=16)
+    if compressed_dtype is not None:
+        pool.qsa_compressed_dtype = compressed_dtype
+    dtype = compressed_dtype or torch.bfloat16
+    options = dict(full_attention_layer_ids=[3], page_size=4, size=60)
+    api = Mock()
+    api.create_kv_tensors.side_effect = lambda size, *a, **kw: [torch.empty(size, dtype=torch.uint8)]
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", 64)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+
+    with qsa._CompressedAllocation(pool, options) as allocation:
+        pending = torch.zeros((1, 64), dtype=pool.index_state_dtype)
+        pool.qsa_rope_position_buffer = torch.zeros((8, 3), dtype=torch.int64)
+        if dtype != pool.index_state_dtype:
+            torch.zeros((1, 64), dtype=pool.index_state_dtype)
+        api.create_kv_tensors.assert_not_called()
+        compressed = torch.zeros((1, 64), dtype=dtype)
+
+    assert pending.dtype == torch.bfloat16
+    assert compressed is allocation.backing.flat
+    assert compressed.dtype == dtype
+    assert allocation.backing.leases.native_page_bytes == 4 * dtype.itemsize
+    assert api.create_kv_tensors.call_args.args[0] == compressed.nbytes
+
+
 def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
     memory_pool = SimpleNamespace(ElasticMHATokenToKVPool=object)
     monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool", memory_pool)

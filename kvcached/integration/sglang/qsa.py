@@ -242,8 +242,9 @@ class _CompressedAllocation(TorchFunctionMode):
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
         pool = self.pool
+        # Newer pools choose the compressed dtype separately from the BF16 pending ring.
         if (func is torch.zeros and self.backing is None and args
-                and kwargs.get("dtype") == pool.index_state_dtype
+                and kwargs.get("dtype") == getattr(pool, "qsa_compressed_dtype", pool.index_state_dtype)
                 and getattr(getattr(pool, "qsa_rope_position_buffer", None), "ndim", 0) == 2):
             layers = len(self.options["full_attention_layer_ids"])
             shape = (layers, pool.qsa_compressed_capacity * pool.qsa_index_kv_heads * pool.qsa_index_head_dim)
@@ -252,7 +253,7 @@ class _CompressedAllocation(TorchFunctionMode):
                 if not hasattr(full, "kvcached_allocator") or full.enable_custom_mem_pool:
                     raise KVCachedConfigError("QSA needs elastic full KV with ordinary CUDA VMM")
                 page_size = self.options["page_size"]
-                self.backing = QSAIndexBacking(pool, shape, pool.index_state_dtype,
+                self.backing = QSAIndexBacking(pool, shape, kwargs["dtype"],
                                                full.k_buffer[0].device, page_size,
                                                self.options["size"] // page_size + 1)
                 return self.backing.flat
