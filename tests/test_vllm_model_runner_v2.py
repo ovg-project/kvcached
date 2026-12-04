@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with native vLLM 0.29–0.33 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.34 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.", "0.33.")):
-    pytest.skip("requires the vLLM 0.29–0.33 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.")):
+    pytest.skip("requires the vLLM 0.29–0.34 view contract", allow_module_level=True)
 
 import torch
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
@@ -176,7 +176,7 @@ def plan_three_blocks(layout_name, groups):
         num_gpu_blocks_override=3,
         prefix_cache_retention_interval=None,
     ), attention_config=types.SimpleNamespace(hisparse_config=None))
-    if importlib.metadata.version("vllm").startswith("0.33."):
+    if importlib.metadata.version("vllm").startswith(("0.33.", "0.34.")):
         from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
         return DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 3)
@@ -233,7 +233,8 @@ def _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count):
 
     layout = KVCacheLayout[layout_name]
     native = native_allocate(config, torch.device("cpu"), layout, [2, 2])
-    owners = adapter.allocate_kv_cache(config, torch.device("cpu"), layout, [2, 2])
+    kwargs = {"native_allocate": native_allocate} if importlib.metadata.version("vllm").startswith("0.34.") else {}
+    owners = adapter.allocate_kv_cache(config, torch.device("cpu"), layout, [2, 2], **kwargs)
     assert set(owners) == {layer for tensor in backing for layer in tensor.layers}
     assert captured == [(512, 1, "cpu", 2, {"num_kv_buffers": 1, "unified_pool": True, "page_size": 64})]
     for name, cache in owners.items():
@@ -247,7 +248,7 @@ def _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count):
     # Exercise native post-allocation aliasing, capturing the binding boundary
     # without requiring model Attention objects for these CPU tensor contracts.
     bound = []
-    monkeypatch.setattr(attn_utils, "allocate_kv_cache", lambda *args: owners)
+    monkeypatch.setattr(attn_utils, "allocate_kv_cache", lambda *args, **kwargs: owners)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: sharing)
     engine_config = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout),
@@ -368,6 +369,87 @@ def test_single_layer_kernel_split_uses_dense_page_size(monkeypatch, layout_name
             caches["a"][block].fill_(block + 1)
         for block in range(caches["a"].shape[0]):
             assert torch.all(caches["a"][block] == block + 1)
+
+
+@pytest.mark.parametrize("enabled,requested,expected", [
+    (True, None, False), (True, False, False), (True, True, "conflict"),
+    (False, None, True), (False, True, True), (False, False, False),
+])
+def test_extensible_cache_resolves_before_native_configuration(monkeypatch, enabled, requested, expected):
+    class Config:
+        kv_transfer_config = None
+
+        def __init__(self):
+            self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=requested)
+
+        def _resolve_extensible_kv_cache(self):
+            if self.cache_config.enable_extensible_kv_cache is None:
+                self.cache_config.enable_extensible_kv_cache = True
+
+        def _post_init_kv_transfer_config(self):
+            pass
+
+    monkeypatch.setenv("ENABLE_KVCACHED", str(enabled).lower())
+    assert adapter.ExtensibleKVConfigPatch().apply(types.SimpleNamespace(VllmConfig=Config))
+    config = Config()
+    if expected == "conflict":
+        with pytest.raises(adapter.KVCachedConfigError, match="remove --enable-extensible-kv-cache"):
+            config._resolve_extensible_kv_cache()
+    else:
+        config._resolve_extensible_kv_cache()
+        assert config.cache_config.enable_extensible_kv_cache is expected
+
+
+@pytest.mark.skipif(not importlib.metadata.version("vllm").startswith("0.34."),
+                    reason="requires the vLLM 0.34 connector access declarations")
+@pytest.mark.parametrize("connector,device,extra,offload_backend,error", [
+    ("NixlConnector", "cpu", {}, None, None),
+    ("NixlConnector", "cuda", {}, None, "registers or exports"),
+    ("MooncakeConnector", "cuda", {"custom_mem_pool": "NVLINK"}, None, "connector-owned pool"),
+    (None, None, {}, "lmcache", "registers or exports"),
+    (None, None, {}, "native", None),
+])
+def test_extensible_cache_checks_connector_backing(monkeypatch, connector, device, extra, offload_backend, error):
+    from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.factory import (
+        KVConnectorBaseType,
+        KVConnectorFactory,
+    )
+
+    if offload_backend == "lmcache":
+        # Exercise vLLM's legacy IPC declaration without the optional LMCache package.
+        monkeypatch.setitem(KVConnectorFactory._registry, "LMCacheMPConnector", lambda: KVConnectorBaseType)
+
+    class Config:
+        _post_init_kv_transfer_config = VllmConfig._post_init_kv_transfer_config
+
+        def __init__(self):
+            self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=None,
+                                                      kv_offloading_size=1 if offload_backend else None,
+                                                      kv_offloading_backend=offload_backend)
+            self.kv_transfer_config = None
+            if connector:
+                self.kv_transfer_config = KVTransferConfig(
+                    kv_connector=connector, kv_role="kv_both", kv_buffer_device=device,
+                    kv_connector_extra_config=extra)
+
+        def _resolve_extensible_kv_cache(self):
+            return "native"
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    assert adapter.ExtensibleKVConfigPatch().apply(types.SimpleNamespace(VllmConfig=Config))
+    config = Config()
+    assert config._resolve_extensible_kv_cache() == "native"
+    assert config.cache_config.enable_extensible_kv_cache is False
+    if error:
+        with pytest.raises(adapter.KVCachedConfigError, match=error):
+            config._post_init_kv_transfer_config()
+    else:
+        config._post_init_kv_transfer_config()
+    if offload_backend == "lmcache":
+        assert config.kv_transfer_config is not None
+        assert config.kv_transfer_config.kv_connector == "LMCacheMPConnector"
 
 
 def test_profile_and_failed_initialization_do_not_leak_persistent_scope(monkeypatch):
