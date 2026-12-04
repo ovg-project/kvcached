@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.33, and 0.30–0.33 event support.
+"""Native hash semantics in vLLM 0.26 through 0.34, and 0.30–0.34 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -51,10 +51,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.33")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.34")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.33")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.34")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -72,8 +72,8 @@ def native_pool_factory(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0):
-        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.")):
-            pytest.skip("Elastic KV event checks target vLLM 0.30–0.33")
+        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30–0.34")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         target = types.ModuleType("_native_metadata_elastic_pool")
@@ -110,6 +110,19 @@ def cache_full(pool, block):
 
 def cache_partial(pool, block, num_tokens):
     return pool.cache_partial_block(request(), block, num_tokens, 0, 16)
+
+
+def test_deferred_free_returns_blocks_to_their_owner(native_pool_factory):
+    first, first_physical = native_pool_factory(enable_caching=False)
+    if not hasattr(first, "_weak_self"):
+        pytest.skip("Deferred release across pools was added in vLLM 0.34")
+    second, second_physical = native_pool_factory(enable_caching=False)
+    local, = first.get_new_blocks(1)
+    foreign, = second.get_new_blocks(1)
+    assert local.block_id == foreign.block_id
+    first.free_blocks([foreign, local], evict_first=True)
+    assert local.ref_cnt == foreign.ref_cnt == 0
+    assert not first_physical.allocated and not second_physical.allocated
 
 
 def test_native_alias_eviction_preserves_duplicate_and_reuses_clean_slot(native_pool_factory):
