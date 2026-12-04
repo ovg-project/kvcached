@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with native vLLM 0.29–0.32 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.33 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
@@ -14,14 +14,11 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.")):
-    pytest.skip("requires the vLLM 0.29–0.32 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.", "0.33.")):
+    pytest.skip("requires the vLLM 0.29–0.33 view contract", allow_module_level=True)
 
 import torch
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    get_kv_cache_config_from_groups,
-)
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.kv_cache_interface import (
     CrossAttentionSpec,
     FullAttentionSpec,
@@ -173,6 +170,21 @@ def test_mla_native_views_preserve_latent_vectors_and_neighboring_pages(monkeypa
             assert torch.all(caches[name][block, ..., 512:] == 100 + 10 * layer + block)
 
 
+def plan_three_blocks(layout_name, groups):
+    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
+        num_gpu_blocks_override=3,
+        prefix_cache_retention_interval=None,
+    ), attention_config=types.SimpleNamespace(hisparse_config=None))
+    if importlib.metadata.version("vllm").startswith("0.33."):
+        from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+
+        return DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 3)
+    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
+
+    return get_kv_cache_config_from_groups(config, groups, available_memory=384)
+
+
 def mixed_config(layout_name):
     small = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
     large = FullAttentionSpec(block_size=2, num_kv_heads=3, head_size=4, dtype=torch.bfloat16)
@@ -185,12 +197,7 @@ def mixed_config(layout_name):
         ),
         KVCacheGroupSpec(["c"], sliding),
     ]
-    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
-        num_gpu_blocks_override=3,
-        prefix_cache_retention_interval=None,
-    ), attention_config=types.SimpleNamespace(hisparse_config=None))  # read by 0.30
-    return get_kv_cache_config_from_groups(config, groups, available_memory=384)
+    return plan_three_blocks(layout_name, groups)
 
 
 @pytest.mark.parametrize("layout_name", ["BLNHC", "BLHNC", "LBNHC", "LBHNC"])
@@ -198,14 +205,7 @@ def mixed_config(layout_name):
 def test_native_borrowers_preserve_owner_geometry(monkeypatch, layout_name, borrower_count):
     config = uniform_config(layout_name.startswith("B"))
     # Use native allocation descriptors: discovery must not mutate their layers.
-    native_config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
-        num_gpu_blocks_override=3,
-        prefix_cache_retention_interval=None,
-    ), attention_config=types.SimpleNamespace(hisparse_config=None))  # read by 0.30
-    config = get_kv_cache_config_from_groups(
-        native_config, config.kv_cache_groups, available_memory=384,
-    )
+    config = plan_three_blocks(layout_name, config.kv_cache_groups)
     _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count)
 
 

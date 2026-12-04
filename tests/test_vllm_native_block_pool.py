@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.32, and 0.30–0.32 event support.
+"""Native hash semantics in vLLM 0.26 through 0.33, and 0.30–0.33 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -51,10 +51,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.32")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.33")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.32")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.33")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -71,9 +71,9 @@ def native_pool_factory(monkeypatch):
     package = importlib.import_module("kvcached.integration.vllm")
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
-    def make(size=8, cache_cap=-1, enable_caching=True, events=False):
-        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.")):
-            pytest.skip("Elastic KV event checks target vLLM 0.30–0.32")
+    def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0):
+        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30–0.33")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         target = types.ModuleType("_native_metadata_elastic_pool")
@@ -91,6 +91,7 @@ def native_pool_factory(monkeypatch):
             enable_kv_cache_events=events,
             max_cached_blocks=cache_cap,
             hash_block_size=4,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         assert pool.cache_partial_block.__func__ is native.BlockPool.cache_partial_block
         assert pool.move_block_hashes.__func__ is native.BlockPool.move_block_hashes
@@ -230,6 +231,25 @@ def test_native_event_store_reuse_and_wire_format(event_pool_factory):
     assert reused.session_id == "session-b" and reused.block_hashes == event.block_hashes
     assert block.ref_cnt == 1
     pool.free_blocks([block])
+
+
+def test_events_include_tokens_covered_by_lookahead_hash(event_pool_factory):
+    from vllm.distributed.kv_events import BlockStored
+
+    if "lookahead_token_ids" not in BlockStored.__struct_fields__:
+        pytest.skip("This vLLM does not publish hash lookahead in cache events")
+    pool = event_pool_factory(num_hash_lookahead_tokens=2)
+    req = event_request()
+    req.all_token_ids.extend([16, 17])
+    block, = pool.get_new_blocks(1)
+    pool.cache_full_blocks(req, [block], 0, 1, 16, 0)
+    stored, = pool.take_events()
+    pool.emit_cached_block_events(req, 1, 16, 0)
+    reused, = pool.take_events()
+    assert stored.lookahead_token_ids == reused.lookahead_token_ids == [[16, 17]]
+    pool.cache_partial_block(req, block, 8, 0, 16)
+    partial, = pool.take_events()
+    assert partial.lookahead_token_ids == [[8, 9]]
 
 
 def test_native_event_cap_eviction_removes_primary_and_alias(event_pool_factory):

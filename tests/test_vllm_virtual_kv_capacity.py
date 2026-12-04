@@ -521,23 +521,34 @@ def test_warmup_accounting_preserves_process_local_capacity(
     assert worker.non_torch_memory == 0
 
 
-def test_cudagraph_profile_respects_none_mode(patches):
+@pytest.mark.parametrize(("supported", "v2", "encoder", "eager", "expected"), [
+    (False, True, True, False, False),
+    (True, True, True, False, True),
+    (True, False, True, False, False),
+    (True, True, False, False, False),
+    (True, True, True, True, False),
+])
+def test_cudagraph_profile_respects_none_mode(monkeypatch, patches, supported, v2, encoder, eager, expected):
+    platforms = types.ModuleType("vllm.platforms")
+    setattr(platforms, "current_platform", types.SimpleNamespace(is_cuda=lambda: True, is_rocm=lambda: False))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
     worker = types.SimpleNamespace(
-        model_config=types.SimpleNamespace(enforce_eager=False),
+        use_v2_model_runner=v2,
+        model_config=types.SimpleNamespace(enforce_eager=eager),
         vllm_config=types.SimpleNamespace(
-            compilation_config=types.SimpleNamespace(cudagraph_mode="NONE")
+            compilation_config=types.SimpleNamespace(cudagraph_mode="NONE", cudagraph_mm_encoder=encoder)
         ),
         model_runner=types.SimpleNamespace(
             profile_cudagraph_memory=mock.Mock()
         ),
     )
 
-    assert patches._should_profile_cudagraph_memory(worker) is False
+    assert patches._should_profile_cudagraph_memory(worker, supported) is expected
 
 
 def test_cudagraph_failure_is_not_hidden(monkeypatch, patches):
     _install_memory_profiling(monkeypatch, torch_peak_increase=70)
-    monkeypatch.setattr(patches, "_should_profile_cudagraph_memory", lambda _: True)
+    monkeypatch.setattr(patches, "_should_profile_cudagraph_memory", lambda *_: True)
 
     class Worker:
         def __init__(self):

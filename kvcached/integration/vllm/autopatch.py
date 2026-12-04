@@ -75,7 +75,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
             (KVCacheManagerPatch(), VLLM_V8_RANGE),
             (KVCacheManagerAllocateSlotsPatch(), VLLM_ALL_RANGE),
             (SchedulerDemandPatch(), VLLM_V9_PLUS_RANGE),
-            (MambaPartialTailPatch(), ">=0.28.0,<0.33.0.dev0"),
+            (MambaPartialTailPatch(), ">=0.28.0,<0.34.0.dev0"),
             (TritonAttentionPatch(), ">=0.9.0,<0.29.0"),
         ]
     )
