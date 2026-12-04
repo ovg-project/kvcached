@@ -1449,14 +1449,18 @@ class KVCacheManager:
                         # cached value so available_size() re-reads the driver.
                         self._avail_physical_pages_cache = None
                         self.target_num_pages = None
+                        self._refused_shrink_target = None
                         control = getattr(self, "_runtime_control", None)
                         if control is not None:
                             control.acknowledge()
                     else:
-                        logger.warning(
-                            "shrink to %d pages refused by allocator "
-                            "(in-use pages above target); keeping shrink pending",
-                            self.target_num_pages)
+                        # A pending shrink may retry many times. Warn once per target.
+                        if getattr(self, "_refused_shrink_target", None) != self.target_num_pages:
+                            logger.warning(
+                                "shrink to %d pages refused by allocator "
+                                "(in-use pages above target); keeping shrink pending",
+                                self.target_num_pages)
+                        self._refused_shrink_target = self.target_num_pages
 
     @synchronized
     def capture_physical_release_marker(self) -> int:

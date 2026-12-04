@@ -4742,12 +4742,10 @@ def _sglang_lockstep_shrink_groups(scheduler: Any) -> List[Any]:
     A single rank needs none. The stages of a pipeline run the same
     micro-batch in each slot of ``event_loop_pp``, so they reach the idle
     hook on the same pass, like TP ranks do. The PD loops and DP attention do
-    not keep that order. With a write-through HiCache, whether a device
-    prefix can go depends on the rank's own host backups, so an agreed count
-    can still pick different victims; such a cache takes part only where its
-    ranks agree on the victims themselves (#641). A write-back HiCache backs
-    victims up as it evicts them, so an agreed count suffices. Either takes
-    part only without a pipeline.
+    not keep that order. With HiCache, whether a device prefix can go
+    depends on the rank's own host pool, so an agreed count can still pick
+    different victims; only a cache whose ranks agree on the victims
+    themselves (#641) takes part, and only without a pipeline.
     """
     if _sglang_parallel_size(scheduler) == 1:
         return []
@@ -4762,7 +4760,7 @@ def _sglang_lockstep_shrink_groups(scheduler: Any) -> List[Any]:
     elif hicache:
         from kvcached.integration.sglang.hicache_retention import shrink_trim_cache
 
-        # Write-back evicts natively; write-through needs victim agreement.
+        # Victim agreement needs its protocol installed.
         if shrink_trim_cache(scheduler) is None:
             return []
     return stage_cpu_groups()
@@ -4779,8 +4777,9 @@ def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
 
     Counts go by component, not by position: pipeline stages hold different
     layers and need not have the same pools. Every rank reduces, even one
-    without a reclaimer, so the collective always matches. With HiCache a
-    third entry is 1 when some rank's cache is write-through.
+    without a reclaimer, so the collective always matches. With HiCache
+    two flags follow: some rank is write-through, and some rank is
+    write-back.
     """
     counts = [0, 0]
     for reclaimer in reclaimers:
@@ -4789,8 +4788,28 @@ def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
     if hicache is not None:
         from kvcached.integration.sglang.hicache_retention import _write_through
 
-        counts.append(int(_write_through(hicache)))
+        through = _write_through(hicache)
+        counts += [int(through), int(not through)]
     return reduce_counts(counts, groups, "MAX")
+
+
+def _hold_hicache_shrink(scheduler: Any, agreed: Sequence[int]) -> bool:
+    """Whether the ranks hold HiCache shrinks: their write policies differ.
+
+    Ranks on different policies cannot agree on what a victim is. The flags
+    come from one reduce, so every rank decides alike. While they hold, the
+    pools report a lower max unsupported to kvctl and only cap growth.
+    """
+    hold = bool(agreed[2] and agreed[3])
+    if hold != getattr(scheduler, "_kvcached_hicache_shrink_held", False):
+        scheduler._kvcached_hicache_shrink_held = hold
+        if hold:
+            logger.warning("Holding KV pool shrinks: the ranks use different HiCache write policies")
+        for manager in getattr(scheduler, "_kvcached_control_managers", ()):
+            control = getattr(manager, "_runtime_control", None)
+            if control is not None:
+                control.hold_shrink(hold)
+    return hold
 
 
 def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
@@ -4804,21 +4823,24 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
     tokens the full and the SWA pool evict, and every rank evicts that many,
     once per component. Without HiCache this is native eviction: the trees
     are replicated, so the ranks drop the same prefixes even though each
-    frees its own pages. So is a write-back HiCache on every rank: its
-    eviction backs each victim up before it frees it. With a write-through
-    HiCache, whether a prefix can go depends on the rank's own host backups,
-    so the ranks agree on the victims themselves (#641) in bounded steps,
-    one per idle pass, until the trim reaches a verdict. Each of those
-    passes reduces the counts again and drops the trim once no rank needs
-    space. A rank whose own limit is not lower yet simply keeps those pages
-    mapped.
+    frees its own pages. With HiCache, whether a prefix can go depends on
+    the rank's own host backups, so the ranks agree on the victims
+    themselves (#641) in bounded steps, one per idle pass, until the trim
+    reaches a verdict. Each of those passes reduces the counts again and
+    drops the trim once no rank needs space. A rank whose own limit is not
+    lower yet simply keeps those pages mapped.
     """
     passes = getattr(scheduler, "_kvcached_lockstep_idle_passes", 0) + 1
     scheduler._kvcached_lockstep_idle_passes = passes
     from kvcached.integration.sglang import hicache_retention
 
     hicache = getattr(scheduler, "_kvcached_shrink_hicache", None)
-    if hicache is not None and hicache_retention.parallel_hicache_trim_pending(hicache):
+    pending = hicache is not None and hicache_retention.parallel_hicache_trim_pending(hicache)
+    if not pending and passes % _LOCKSTEP_SHRINK_INTERVAL:
+        return
+    agreed = _agreed_shrink_tokens(reclaimers, groups, hicache)
+    held = hicache is not None and _hold_hicache_shrink(scheduler, agreed)
+    if pending:
         # A HiCache trim does bounded work per pass. The ranks started it on
         # the same pass and its verdicts are group votes, so they continue
         # and finish it together. kvctl may have raised the limit since the
@@ -4826,24 +4848,20 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
         # A partial raise keeps the old target, since a new one would restart
         # the plan's index; the check on the next pass bounds the excess to
         # one poll.
-        if _agreed_shrink_tokens(reclaimers, groups)[0] > 0:
+        if agreed[0] > 0 and not held:
             hicache_retention.evict_parallel_hicache(hicache, 0)
         else:
             hicache_retention.cancel_parallel_hicache_trim(hicache)
-    elif passes % _LOCKSTEP_SHRINK_INTERVAL:
-        return
     else:
-        agreed = _agreed_shrink_tokens(reclaimers, groups, hicache)
-        # Only a write-through HiCache needs the ranks to agree on the victims.
-        vote = hicache is not None and bool(agreed[2])
         # Pipeline stages share the logical prefix tree even when a stage
         # has no local backing pool for the component that requested space.
         for slot, tokens in enumerate(agreed[:2]):
-            if tokens <= 0:
+            if tokens <= 0 or held:
                 continue
-            if not vote:
+            if hicache is None:
                 _evict_shrink_tokens(scheduler.tree_cache, tokens, swa=bool(slot))
-            elif slot == 0:  # victim agreement covers only the full component
+            elif slot == 0:
+                # HiCache victim agreement covers only the full component.
                 hicache_retention.evict_parallel_hicache(hicache, tokens)
     for reclaimer in reclaimers:
         if reclaimer.manager.in_shrink:
@@ -5053,8 +5071,7 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     # may shrink; others keep the native cap on growth.
                     shrinkable = (managed if ranks == 1 else
                                   [reclaimer.manager for reclaimer in reclaimers
-                                   # SWA under HiCache keeps the cap: write-through has no
-                                   # SWA victim protocol and write-back SWA is untested.
+                                   # HiCache victim agreement covers only the full component.
                                    if not (reclaimer.swa and sched_self._kvcached_shrink_hicache is not None)]
                                   if sched_self._kvcached_shrink_lockstep_groups else [])
                     sched_self._kvcached_control_managers = initialize_runtime_controls(

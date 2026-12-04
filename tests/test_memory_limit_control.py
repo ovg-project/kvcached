@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 import threading
 import types
@@ -318,6 +319,23 @@ def test_deferred_shrink_finishes_without_republishing(controls):
     manager._maybe_finish_shrink()
     assert not manager.in_shrink and native.acks == [1]
     assert native.states["gpu-a"]["revision"] == 1
+
+
+def test_refused_shrink_warns_once_per_target(controls, caplog):
+    manager, _, control = controls
+    bundle = manager._memory_limit_page_bundle_bytes()
+    manager.page_allocator.inuse_pages = 6
+    control.set_instance_memory_limit(bundle * 4)
+    manager.apply_resize_target()
+    manager.page_allocator.inuse_pages = 2
+    manager.page_allocator.resize = lambda size: False
+    with caplog.at_level(logging.WARNING, logger="kvcached"):
+        for _ in range(3):
+            manager._maybe_finish_shrink()
+        manager.target_num_pages = 3
+        manager._maybe_finish_shrink()
+    refused = [r.getMessage() for r in caplog.records if "refused by allocator" in r.getMessage()]
+    assert manager.in_shrink and len(refused) == 2 and "to 3 pages" in refused[-1]
 
 
 def test_unsupported_pool_does_not_execute_shrink(controls):
