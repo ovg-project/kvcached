@@ -23,6 +23,8 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
+from packaging.specifiers import Specifier
+
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
@@ -437,8 +439,8 @@ VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.17.0,<0.35.0.dev0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.35.0.dev0"  # MRV2/native-cache adapter compatibility window
+VLLM_ALL_RANGE = ">=0.17.0,<0.35.0.dev0 || 0.35.0rc0"
+VLLM_MRV2_RANGE = ">=0.29.0,<0.35.0.dev0 || 0.35.0rc0"  # MRV2/native-cache adapter compatibility window
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -530,6 +532,15 @@ def _max_cached_blocks_for_tokens(
         )
         max_cached_blocks = 1
     return max_cached_blocks * max(1, num_kv_cache_groups)
+
+
+def _count_prefix_cacheable_groups(groups: Iterable[Any]) -> int:
+    """Count groups that retain a computed prefix in the local block pool."""
+    return sum(
+        getattr(group.kv_cache_spec, "prefix_cacheable", True)
+        if hasattr(group, "kv_cache_spec") else group.prefix_cacheable
+        for group in groups
+    )
 
 
 def _get_max_cached_blocks(block_size: int, num_kv_cache_groups: int = 1) -> int:
@@ -1331,6 +1342,19 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
+        if detected_version and Specifier("==0.35.0rc0").contains(detected_version):
+            make_scheduler_config = engine_mod.generate_scheduler_kv_cache_config
+
+            @wraps(make_scheduler_config)
+            def checked_scheduler_config(kv_cache_configs):
+                if enable_kvcached() and len(kv_cache_configs) > 1:
+                    from kvcached.integration.vllm.model_runner_v2 import validate_stage_mappings
+
+                    validate_stage_mappings(kv_cache_configs)
+                return make_scheduler_config(kv_cache_configs)
+
+            setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
+
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
@@ -2085,6 +2109,8 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
             kv_cache_config = getattr(self, "kv_cache_config")
 
+            groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+            retention_groups = _count_prefix_cacheable_groups(groups)
             if use_mrv2_geometry:
                 from kvcached.integration.vllm.model_runner_v2 import cache_geometry
 
@@ -2152,11 +2178,10 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 enable_kv_cache_events=enable_kv_cache_events,
                 num_kv_buffers=num_kv_buffers,
                 max_cached_blocks=_get_max_cached_blocks(
-                    block_size, len(getattr(kv_cache_config, "kv_cache_groups", ()) or ())),
+                    block_size, retention_groups),
                 hash_block_size=hash_block_size,
                 num_hash_lookahead_tokens=getattr(native_pool, "num_hash_lookahead_tokens", 0),
-                num_kv_cache_groups=len(
-                    getattr(kv_cache_config, "kv_cache_groups", ()) or ()),
+                num_kv_cache_groups=retention_groups,
             )
             for manager in self.single_type_managers:
                 manager.block_pool = self.block_pool
@@ -3465,7 +3490,7 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.35.0.dev0").contains(self.detected_version or "0"):
+        if not VersionRange(">=0.28.0,<0.35.0.dev0 || 0.35.0rc0").contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
@@ -3811,7 +3836,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.35.0.dev0").contains(self.detected_version)
+            ">=0.28.0,<0.35.0.dev0 || 0.35.0rc0").contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
