@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -13,7 +14,12 @@ from math import prod
 from typing import Any
 
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
-from kvcached.kv_geometry import check_page_geometry
+from kvcached.kv_geometry import (
+    check_page_geometry,
+    has_zero_capacity_pages,
+    select_page_size,
+    whole_blocks_in_pages,
+)
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
     PAGE_SIZE,
@@ -65,10 +71,16 @@ class CacheGeometry:
     block_size: int
     page_bytes: int
     num_pools: int
+    physical_page_size: int
+    has_qsa_ring: bool = False
 
     @property
     def cell_size(self) -> int:
         return self.page_bytes // self.block_size
+
+    def usable_blocks(self, backing_blocks: int) -> int:
+        pages = backing_blocks * self.page_bytes // self.physical_page_size
+        return whole_blocks_in_pages(pages, self.page_bytes, self.physical_page_size)
 
 
 def _legacy_geometry_inputs(groups):
@@ -143,10 +155,9 @@ def cache_geometry(config: Any) -> CacheGeometry:
         raise KVCachedConfigError("kvcached MRV2 requires an attention group")
     if hasattr(groups[0], "manager_config"):
         specs, block_size, has_ring = _manager_geometry_inputs(groups)
-        if has_ring:
-            raise KVCachedConfigError("QSA rings require whole-block admission for elastic KV backing")
     else:
         specs, block_size = _legacy_geometry_inputs(groups)
+        has_ring = False
     # Attention discovery appends borrowers to groups without allocating storage.
     # Count only descriptor-backed owners, across all spec regions in each
     # group. Groups reuse the backing, so their counts must not be summed.
@@ -163,6 +174,10 @@ def cache_geometry(config: Any) -> CacheGeometry:
         packed_bytes, remainder = divmod(backing_size, config.num_blocks)
         if remainder:
             raise KVCachedConfigError("KV backing size must divide exactly into configured blocks")
+        if has_ring:
+            # Native descriptors already pack every local layer into one block.
+            # PP ranks may own different layer counts but share this byte stride.
+            num_pools = 1
         page_bytes, remainder = divmod(packed_bytes, num_pools)
         if remainder or page_bytes <= 0:
             raise KVCachedConfigError("Packed KV block bytes must divide exactly into native pool units")
@@ -185,10 +200,76 @@ def cache_geometry(config: Any) -> CacheGeometry:
     if page_bytes % block_size:
         raise KVCachedConfigError("KV allocation unit bytes must divide exactly by the attention block size")
     page_size = get_page_size_for_block(page_bytes, PAGE_SIZE)
+    # QSA packs the compressed index beside main K/V. Only the final
+    # descriptors give the size of a block in the elastic pool.
+    if (has_ring
+            and os.getenv("KVCACHED_PAGE_SIZE_MB") is None
+            and has_zero_capacity_pages(page_bytes, page_size)):
+        page_size = select_page_size(page_bytes)
     geometry_error = check_page_geometry(page_bytes, page_size, block_size)
     if geometry_error is not None:
         raise KVCachedConfigError(geometry_error)
-    return CacheGeometry(block_size, page_bytes, num_pools)
+    return CacheGeometry(block_size, page_bytes, num_pools, page_size, has_ring)
+
+
+def create_cache_manager(num_blocks, geometry):
+    from kvcached.integration.vllm.interfaces import _create_cache_manager
+
+    return _create_cache_manager(num_blocks, geometry.block_size, geometry.cell_size,
+                                 geometry.num_pools, 1, 0, "block_pool", geometry.physical_page_size)
+
+
+def patch_qsa_watermark(manager_cls) -> None:
+    from inspect import signature
+
+    original = manager_cls.__init__
+    parameters = signature(original)
+    if "watermark" not in parameters.parameters:
+        return
+
+    @wraps(original)
+    def initialize(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        capacity = getattr(self.block_pool, "_qsa_whole_blocks", None)
+        if capacity is not None and self.watermark_blocks:
+            watermark = parameters.bind(self, *args, **kwargs).arguments["watermark"]
+            self.watermark_blocks = int(watermark * capacity)
+
+    manager_cls.__init__ = initialize
+
+
+def has_request_local_ring(config):
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
+    return any(group.manager_cls is CircularBufferManager for group in config.kv_cache_groups)
+
+
+def validate_qsa_cache_plan(vllm_config, configs) -> None:
+    from vllm.v1.core import kv_cache_planning
+    from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+    # IPC translates physical strides per worker. A shared block ID must
+    # still belong to the same logical page on every pipeline stage.
+    geometries = [cache_geometry(config) for config in configs]
+    mappings = {(g.block_size, Fraction(g.page_bytes, g.physical_page_size)) for g in geometries}
+    if len(mappings) > 1:
+        raise KVCachedConfigError("QSA pipeline stages have different block-to-page mappings")
+
+    # Leave the worker descriptors at their full extent so that high IDs
+    # after a page boundary still address the original native views.
+    groups = [config.kv_cache_groups for config in configs]
+    budgets = [
+        (geometry.usable_blocks(config.num_blocks) - 1) * geometry.page_bytes * geometry.num_pools
+        for geometry, config in zip(geometries, configs)
+    ]
+    if min(budgets) <= 0:
+        raise KVCachedConfigError("QSA pool needs a whole block in addition to its reserved null block")
+    builder = get_kv_cache_config_builder(vllm_config)
+    if vllm_config.model_config.original_max_model_len == -1:
+        kv_cache_planning._auto_fit_max_model_len(builder, vllm_config, groups, budgets)
+    else:
+        for worker_groups, budget in zip(groups, budgets):
+            kv_cache_planning._check_enough_kv_cache_memory(builder, vllm_config, worker_groups, budget)
 
 
 def validate_stage_mappings(configs):
@@ -197,8 +278,7 @@ def validate_stage_mappings(configs):
     mappings = set()
     for config in configs:
         geometry = cache_geometry(config)
-        page = get_page_size_for_block(geometry.page_bytes, PAGE_SIZE)
-        mappings.add((geometry.block_size, Fraction(geometry.page_bytes, page)))
+        mappings.add((geometry.block_size, Fraction(geometry.page_bytes, geometry.physical_page_size)))
     if len(mappings) > 1:
         raise KVCachedConfigError("Pipeline stages map KV block IDs to different physical pages")
 
@@ -223,7 +303,7 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
 
     def reserve_backing():
         per_pool_bytes = torch.cuda.get_device_properties(device).total_memory // geometry.num_pools
-        page_size = get_page_size_for_block(geometry.page_bytes, PAGE_SIZE)
+        page_size = geometry.physical_page_size
         per_pool_bytes = per_pool_bytes // page_size * page_size
         if config.num_blocks * geometry.page_bytes > per_pool_bytes:
             raise KVCachedConfigError("Configured KV blocks exceed the native virtual reservation")
