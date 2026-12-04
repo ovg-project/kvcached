@@ -436,8 +436,8 @@ VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.17.0,<0.33.0.dev0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.33.0.dev0"  # MRV2/native-cache adapter compatibility window
+VLLM_ALL_RANGE = ">=0.17.0,<0.34.0.dev0"
+VLLM_MRV2_RANGE = ">=0.29.0,<0.34.0.dev0"  # MRV2/native-cache adapter compatibility window
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -710,7 +710,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         native_kv_events = bool(
             self.detected_version
-            and VersionRange(">=0.30.0,<0.33.0.dev0").contains(self.detected_version)
+            and VersionRange(">=0.30.0,<0.34.0.dev0").contains(self.detected_version)
         )
 
         class ElasticBlockPool(BlockPool):  # type: ignore
@@ -728,6 +728,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 max_cached_blocks: int = 1000,
                 hash_block_size: Optional[int] = None,
                 num_kv_cache_groups: int = 1,
+                num_hash_lookahead_tokens: int = 0,
             ) -> None:
                 assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
                 self.enable_prefix_cache = enable_caching
@@ -741,7 +742,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 if enable_kv_cache_events and not native_kv_events:
                     raise KVCachedConfigError(
-                        "Elastic KV cache events require vLLM 0.30.x through 0.32.x")
+                        "Elastic KV cache events require vLLM 0.30.x through 0.33.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
                 # Request.block_hashes are computed at hash_block_size, which
@@ -751,6 +752,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self.hash_block_size = (
                     block_size if hash_block_size is None else int(hash_block_size)
                 )
+                self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
                 self.enable_kv_cache_events = enable_kv_cache_events
                 self.kv_event_queue = []  # type: ignore[var-annotated]
                 self.kv_block_pool = [KVCacheBlockClass(i) for i in range(num_gpu_blocks)]
@@ -1257,7 +1259,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.33.0.dev0").contains(self.detected_version):
+        if self.detected_version and VersionRange(">=0.26.0,<0.34.0.dev0").contains(self.detected_version):
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
@@ -2139,6 +2141,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 max_cached_blocks=_get_max_cached_blocks(
                     block_size, len(getattr(kv_cache_config, "kv_cache_groups", ()) or ())),
                 hash_block_size=hash_block_size,
+                num_hash_lookahead_tokens=getattr(native_pool, "num_hash_lookahead_tokens", 0),
                 num_kv_cache_groups=len(
                     getattr(kv_cache_config, "kv_cache_groups", ()) or ()),
             )
@@ -2960,7 +2963,7 @@ def _get_worker_total_memory_bytes(worker: Any) -> int:
         return int(torch.cuda.mem_get_info()[1])
 
 
-def _should_profile_cudagraph_memory(worker: Any) -> bool:
+def _should_profile_cudagraph_memory(worker: Any, encoder_graphs_supported: bool) -> bool:
     profile_cudagraph = getattr(
         worker.model_runner, "profile_cudagraph_memory", None
     )
@@ -2979,7 +2982,10 @@ def _should_profile_cudagraph_memory(worker: Any) -> bool:
         mode_name = str(
             getattr(cudagraph_mode, "name", cudagraph_mode)
         ).upper()
-        if mode_name == "NONE":
+        if mode_name == "NONE" and not (
+            encoder_graphs_supported and getattr(worker, "use_v2_model_runner", False)
+            and getattr(compilation_config, "cudagraph_mm_encoder", False)
+        ):
             return False
 
     try:
@@ -3212,6 +3218,7 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
         use_dp_profile_inputs = hasattr(Worker, "randomize_dummy_inputs")
         profile_with_config = VersionRange(">=0.32.0.dev0").contains(self.detected_version or "0")
+        encoder_graphs_supported = VersionRange(">=0.33.0.dev0").contains(self.detected_version or "0")
 
         @torch.inference_mode()
         def _patched_determine_available_memory(
@@ -3288,7 +3295,7 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                     )
                 # Complete the normal profile before creating temporary graph
                 # caches. Keep graph initialization but exclude it from that peak.
-                if _should_profile_cudagraph_memory(self):
+                if _should_profile_cudagraph_memory(self, encoder_graphs_supported):
                     cudagraph_memory_estimate = int(
                         self.model_runner.profile_cudagraph_memory()
                     )
@@ -3439,7 +3446,7 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.33.0.dev0").contains(self.detected_version or "0"):
+        if not VersionRange(">=0.28.0,<0.34.0.dev0").contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
@@ -3785,7 +3792,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.33.0.dev0").contains(self.detected_version)
+            ">=0.28.0,<0.34.0.dev0").contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():

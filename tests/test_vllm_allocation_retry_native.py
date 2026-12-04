@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Run separately with real vLLM 0.28-0.32, not the CPU import stubs."""
+"""Run separately with real vLLM 0.28-0.33, not the CPU import stubs."""
 
 from types import SimpleNamespace
 
@@ -11,8 +11,8 @@ from test_vllm_native_block_pool import native_pool_factory  # noqa: F401
 @pytest.fixture(params=["native", "elastic"])
 def manager_factory(monkeypatch, request, native_pool_factory):  # noqa: F811
     vllm = pytest.importorskip("vllm")
-    if not isinstance(vllm.__version__, str) or not vllm.__version__.startswith(("0.28.", "0.29.", "0.30.", "0.31.", "0.32.")):
-        pytest.skip("Requires native vLLM 0.28 through 0.32")
+    if not isinstance(vllm.__version__, str) or not vllm.__version__.startswith(("0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.")):
+        pytest.skip("Requires native vLLM 0.28 through 0.33")
     import torch
     from vllm.v1.core import kv_cache_manager as native
     from vllm.v1.kv_cache_interface import (
@@ -156,7 +156,7 @@ def test_running_producer_hashes_and_handoff_restored(manager_factory, monkeypat
     group._partial_hit_reqs[req.request_id] = (0, source)
     # vLLM 0.30 records the producer tail as (block, tokens), 0.28/0.29 as tokens.
     import vllm
-    tail = (source, 8) if vllm.__version__.startswith(("0.30.", "0.31.", "0.32.")) else 8
+    tail = (source, 8) if vllm.__version__.startswith(("0.30.", "0.31.", "0.32.", "0.33.")) else 8
     group._producer_partial_tail_reqs[req.request_id] = tail
     original_aliases = set(pool.cached_block_hashes_by_block[source.block_id])
     refs = [b.ref_cnt for b in pool.blocks]
@@ -268,7 +268,7 @@ def test_block_aligned_prompt_end_follows_native_checkpoint_policy(manager_facto
     copies = group.take_pending_cow_copies()
     # From 0.32 the last prompt token is recomputed on replay. A complete
     # 8-token prefill does not publish a checkpoint at 8.
-    if vllm.__version__.startswith("0.32."):
+    if vllm.__version__.startswith(("0.32.", "0.33.")):
         assert copies == []
         assert manager.block_pool.get_cached_block(req.block_hashes[1], [0]) is None
     else:
