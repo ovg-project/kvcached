@@ -68,8 +68,8 @@ def test_patch_manager_rejects_unknown_version(monkeypatch):
     # A newer engine would get only the patches without an upper bound.
     ("vllm", "0.31.0.dev5", False),
     ("vllm", "0.31.0", False),
-    ("sglang", "0.5.10", False),
-    ("sglang", "0.5.11", True),
+    ("sglang", "0.5.12.post1", False),
+    ("sglang", "0.5.13", True),
     ("sglang", "0.5.20.post1", True),
     ("sglang", "0.5.21.dev3+gabc1234", False),
     ("sglang", "0.5.21", False),

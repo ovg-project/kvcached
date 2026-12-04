@@ -120,7 +120,6 @@ class FakeEvictParams:
     FakeEvictParams(num_tokens=8, swa_num_tokens=4),
     FakeEvictParams(num_tokens=8, mamba_num=2),
     FakeEvictParams(num_tokens=8, swa_num_tokens=4, mamba_num=2),
-    8,
 ])
 def test_evict_prefix_cache_preserves_native_component_request(
     monkeypatch, params, page_aware,
@@ -1482,35 +1481,9 @@ def test_radix_patch_uses_page_aware_order_for_cache_cap(monkeypatch):
     assert hicache.evicted[:4] == [4, 8, 5, 9]
 
 
-def test_radix_patch_uses_native_eviction_for_legacy_sglang(monkeypatch):
-    radix_module: Any = types.ModuleType("sglang.srt.mem_cache.radix_cache")
-    monkeypatch.setattr(
-        retention, "_policy", retention._PrefixCacheRetentionPolicy(4))
-
-    class FakeLegacyRadixCache:
-
-        def __init__(self):
-            self.evictable_size_ = 8
-            self.eviction_args = []
-
-        def cache_finished_req(self, *args, **kwargs):
-            pass
-
-        def evict(self, num_tokens):
-            self.eviction_args.append(num_tokens)
-
-    radix_module.RadixCache = FakeLegacyRadixCache
-    assert RadixCacheLimitPatch().patch_radix_cache_limit(radix_module)
-
-    cache = FakeLegacyRadixCache()
-    cache.cache_finished_req(None)
-
-    assert cache.eviction_args == [4]
-    assert not hasattr(cache, "_kvcached_radix_block_index")
-
-
 def test_radix_patch_enforces_limit_after_each_finished_request(monkeypatch):
     radix_module: Any = types.ModuleType("sglang.srt.mem_cache.radix_cache")
+    radix_module.EvictParams = FakeEvictParams
     monkeypatch.setattr(
         retention, "_policy", retention._PrefixCacheRetentionPolicy(4))
 
@@ -1523,7 +1496,11 @@ def test_radix_patch_enforces_limit_after_each_finished_request(monkeypatch):
         def cache_finished_req(self, *args, **kwargs):
             self.evictable_size_ += 1
 
-        def evict(self, num_tokens):
+        def reset(self):
+            self.evictable_size_ = 0
+
+        def evict(self, params):
+            num_tokens = params.num_tokens
             self.eviction_args.append(num_tokens)
             self.evictable_size_ -= num_tokens
 

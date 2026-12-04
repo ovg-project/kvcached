@@ -921,11 +921,12 @@ def test_coupled_partial_allocation_rollback_keeps_shared_allowance(manager_modu
 
 
 def test_sglang_partial_cache_page_is_not_offered_but_evicts_when_asked(manager_module, monkeypatch):
-    from test_prefix_cache_shrink import FakePage, _make_manager
+    from test_prefix_cache_shrink import FakeEvictParams, FakePage, _make_manager
 
     from kvcached import kv_cache_manager
     from kvcached.integration.sglang import patches
 
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
     _, posted, plan = manager_module
     monkeypatch.setattr(kv_cache_manager, "InternalPage", FakePage)
     manager = _make_manager(False)
