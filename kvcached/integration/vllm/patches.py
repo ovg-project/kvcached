@@ -434,8 +434,8 @@ VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.17.0,<0.31.0.dev0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.31.0"  # MRV2/native-cache adapter compatibility window
+VLLM_ALL_RANGE = ">=0.17.0,<0.32.0.dev0"
+VLLM_MRV2_RANGE = ">=0.29.0,<0.32.0.dev0"  # MRV2/native-cache adapter compatibility window
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -708,7 +708,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         native_kv_events = bool(
             self.detected_version
-            and VersionRange(">=0.30.0,<0.31.0").contains(self.detected_version)
+            and VersionRange(">=0.30.0,<0.32.0.dev0").contains(self.detected_version)
         )
 
         class ElasticBlockPool(BlockPool):  # type: ignore
@@ -739,7 +739,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 if enable_kv_cache_events and not native_kv_events:
                     raise KVCachedConfigError(
-                        "Elastic KV cache events require vLLM 0.30.x")
+                        "Elastic KV cache events require vLLM 0.30.x or 0.31.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
                 # Request.block_hashes are computed at hash_block_size, which
@@ -1255,7 +1255,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.31.0").contains(self.detected_version):
+        if self.detected_version and VersionRange(">=0.26.0,<0.32.0.dev0").contains(self.detected_version):
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
@@ -3202,6 +3202,7 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
         import torch
 
         logger = self.logger
+        use_dp_profile_inputs = hasattr(Worker, "randomize_dummy_inputs")
 
         @torch.inference_mode()
         def _patched_determine_available_memory(
@@ -3247,7 +3248,12 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                 with memory_profiling(
                     init_snapshot, weights_memory=weights_memory
                 ) as profile_result:
-                    self.model_runner.profile_run()
+                    if use_dp_profile_inputs:
+                        # Restore the allocator limit before sampling the peak.
+                        with self._scoped_allocator_max_split(max_split_size_mb=20):
+                            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+                    else:
+                        self.model_runner.profile_run()
 
                 torch_peak_increase = int(profile_result.torch_peak_increase)
                 before_allocated = getattr(
@@ -3420,7 +3426,7 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.31.0").contains(self.detected_version or "0"):
+        if not VersionRange(">=0.28.0,<0.32.0.dev0").contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
@@ -3766,7 +3772,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.31.0").contains(self.detected_version)
+            ">=0.28.0,<0.32.0.dev0").contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
