@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with native vLLM 0.29–0.31 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.32 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.")):
-    pytest.skip("requires the vLLM 0.29–0.31 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.")):
+    pytest.skip("requires the vLLM 0.29–0.32 view contract", allow_module_level=True)
 
 import torch
 from vllm.v1.core.kv_cache_utils import (
@@ -437,13 +437,7 @@ def test_rejects_unqualified_attention_types_before_native_allocation(monkeypatc
     assert not captured
 
 
-_HAS_030_FIELDS = (
-    "host_resident" in KVCacheTensor.__dataclass_fields__
-    and "storage_block_size" in MLAAttentionSpec.__dataclass_fields__
-)
-
-
-@pytest.mark.skipif(not _HAS_030_FIELDS, reason="vLLM 0.30 KV tensor and MLA fields")
+@pytest.mark.skipif("host_resident" not in KVCacheTensor.__dataclass_fields__, reason="no host-resident tensors")
 def test_host_resident_tensor_is_rejected(monkeypatch):
     mock_native_allocator(monkeypatch, True)
     config = uniform_config(True)
@@ -452,7 +446,7 @@ def test_host_resident_tensor_is_rejected(monkeypatch):
         adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2])
 
 
-@pytest.mark.skipif(not _HAS_030_FIELDS, reason="vLLM 0.30 KV tensor and MLA fields")
+@pytest.mark.skipif("storage_block_size" not in MLAAttentionSpec.__dataclass_fields__, reason="no MLA storage override")
 def test_mla_storage_block_size_overrides_kernel_block(monkeypatch):
     # Mirrors vLLM 0.30 worker/utils.allocate_kv_cache for storage-sized MLA views.
     mock_native_allocator(monkeypatch, False)
