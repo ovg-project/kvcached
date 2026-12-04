@@ -195,12 +195,12 @@ def _evict_host(cache: Any, nodes: List[Any]) -> None:
             cache.tree_core._evict_host_leaf(node, tracker, device_frees, host_frees)
         cache._free_values(device_frees, host_frees)
         return
-    from sglang.srt.disaggregation.kv_events import StorageMedium
-
-    # 0.5.18 records the event through a cache method.
+    # The medium enum native evict_host records; 0.5.18 records the event
+    # through a cache method.
+    medium = type(cache).evict_host.__globals__["StorageMedium"].CPU
     record = getattr(cache, "_record_remove_event", None) or cache.kv_events.record_remove
     for node in nodes:
-        record(node, medium=StorageMedium.CPU)
+        record(node, medium=medium)
         cache.cache_controller.evict_host(node.host_value)
         node.parent.children.pop(node.key.child_key(cache.page_size), None)
         cache.evictable_host_leaves.discard(node)

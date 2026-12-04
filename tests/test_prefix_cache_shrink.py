@@ -1051,7 +1051,7 @@ def _hicache_scheduler(sglang_scheduler, monkeypatch, write_policy):
 
 
 def test_sglang_tensor_parallel_hicache_holds_while_write_policies_differ(
-        sglang_scheduler, tp_lockstep, monkeypatch, caplog):
+        sglang_scheduler, tp_lockstep, monkeypatch):
     """Ranks on different write policies cannot agree on what a victim is.
     Every rank holds off: kvctl sees the lower max unsupported, a warning is
     logged once, and the shrink resumes once the policies agree again."""
@@ -1059,13 +1059,16 @@ def test_sglang_tensor_parallel_hicache_holds_while_write_policies_differ(
     manager = scheduler.tree_cache.manager
     tp_lockstep.peer.extend([0, 0, 1, 0])  # the peer switched to write-through
 
-    with caplog.at_level(logging.WARNING, logger="kvcached"):
-        _idle_round(scheduler)
-        _idle_round(scheduler)
+    warnings: List[str] = []
+    # The kvcached logger does not propagate to caplog.
+    monkeypatch.setattr(logging.getLogger("kvcached"), "warning",
+                        lambda message, *args: warnings.append(message % args))
+    _idle_round(scheduler)
+    _idle_round(scheduler)
 
     assert trims == [] and len(scheduler.tree_cache.cached) == 32
     assert manager.memory_limit_state()["status"] == "unsupported"
-    assert len([r for r in caplog.records if "Holding KV pool shrinks" in r.message]) == 1
+    assert len([message for message in warnings if "Holding KV pool shrinks" in message]) == 1
 
     tp_lockstep.peer[:] = [0, 0, 0, 1]
     for _ in range(4):
