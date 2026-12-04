@@ -153,7 +153,7 @@ def test_mla_native_views_preserve_latent_vectors_and_neighboring_pages(monkeypa
         )],
         kv_cache_groups=[KVCacheGroupSpec(["a", "b"], spec)],
     )
-    assert adapter.cache_geometry(config) == adapter.CacheGeometry(64, 73728, 2)
+    assert adapter.cache_geometry(config) == adapter.CacheGeometry(64, 73728, 2, 2 * 1024**2)
     caches = adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout[layout_name], [64])
     assert captured == [(2 * 1024**2, 1, "cpu", 2, {"num_kv_buffers": 1, "unified_pool": True, "page_size": 2 * 1024**2})]
     for layer, name in enumerate(("a", "b")):
@@ -223,7 +223,7 @@ def _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count):
     captured = mock_native_allocator(monkeypatch, layout_name.startswith("B"))
     scheduler = generate_scheduler_kv_cache_config([config])
     backing = copy.deepcopy(config.kv_cache_tensors)
-    expected = adapter.CacheGeometry(2, 64, 2)
+    expected = adapter.CacheGeometry(2, 64, 2, 64)
     assert adapter.cache_geometry(scheduler) == expected
     sharing = {f"borrower_{index}": "b" for index in range(borrower_count)}
     add_kv_sharing_layers_to_kv_cache_groups(sharing, config.kv_cache_groups)
