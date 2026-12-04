@@ -27,6 +27,9 @@ class SleepConfig:
     auto_sleep_enabled: bool = False  # Whether to automatically put models to sleep
     wakeup_on_request: bool = True  # Whether to automatically wake models on request
     min_sleep_duration: int = 60  # Minimum awake time before auto-sleep reconsiders
+    # How long request traffic must leave an operator-slept model alone.
+    # None means "reuse min_sleep_duration".
+    manual_sleep_hold_seconds: Optional[int] = None
     vllm_sleep_mode: str = "abort"
     vllm_sleep_timeout_seconds: float = 30
     vllm_models_config: Dict[str, Dict[
@@ -344,6 +347,24 @@ class SleepManager:
                 logger.error(f"Error in sleep monitor: {e}")
                 await asyncio.sleep(30)  # Wait before retrying
 
+    def manual_sleep_remaining(self, model_name: str) -> float:
+        """Seconds request traffic must still leave this model asleep.
+
+        Only operator-initiated sleeps are held; a model the idle monitor put
+        to sleep is woken immediately, otherwise the request that woke it sees
+        a 503. ``_wakeup_model`` deliberately does not consult this, so the
+        explicit wake-up endpoint keeps overriding the hold.
+        """
+        if model_name not in self.manual_sleep_models:
+            return 0.0
+        sleep_start_time = self.sleeping_models.get(model_name)
+        if sleep_start_time is None:
+            return 0.0
+        hold = self.config.manual_sleep_hold_seconds
+        if hold is None:
+            hold = self.config.min_sleep_duration
+        return max(0.0, hold - (time.time() - sleep_start_time))
+
     async def handle_model_wakeup_on_request(self, model_name: str) -> bool:
         """
         Handle wake-up request when a request comes for a sleeping model
@@ -355,6 +376,12 @@ class SleepManager:
             True if model was woken up or already awake, False if wake failed
         """
         if not self.config.wakeup_on_request:
+            return False
+
+        # An operator-initiated sleep is not undone by inference traffic.
+        if self.manual_sleep_remaining(model_name) > 0:
+            logger.info(f"Model {model_name} is in an operator-initiated sleep "
+                        f"window; refusing request-driven wake-up")
             return False
 
         logger.info(

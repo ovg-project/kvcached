@@ -394,3 +394,68 @@ async def test_manual_sleep_ignores_the_wakeup_cooldown(monkeypatch):
     clock["now"] = 10.0
     assert await sleep_manager.put_model_to_sleep("model", manual=False) is False
     assert await sleep_manager.put_model_to_sleep("model", manual=True) is True
+
+
+async def test_request_traffic_does_not_undo_an_operator_sleep(monkeypatch):
+    """A manual sleep holds against requests; the wake-up endpoint does not."""
+    clock, _monitor, sleep_manager = _monitor_and_manager(monkeypatch)
+    sleep_manager.config.manual_sleep_hold_seconds = 60
+    sleep_manager.config.vllm_models_config["model"] = {
+        "host": "127.0.0.1",
+        "port": "1",
+    }
+    wake_calls = []
+
+    async def fake_sleep(host, port, level=1):
+        return True
+
+    async def fake_wakeup(host, port):
+        wake_calls.append(1)
+        return True
+
+    monkeypatch.setattr(sleep_manager, "_call_vllm_sleep_api", fake_sleep)
+    monkeypatch.setattr(sleep_manager, "_call_vllm_wakeup_api", fake_wakeup)
+
+    clock["now"] = 10.0
+    assert await sleep_manager.put_model_to_sleep("model", manual=True) is True
+
+    # A request five seconds later must be answered with a 503, not a wake-up.
+    clock["now"] = 15.0
+    assert await sleep_manager.handle_model_wakeup_on_request("model") is False
+    assert wake_calls == []
+    assert sleep_manager.is_model_sleeping("model")
+
+    # The operator can still end their own sleep by hand.
+    assert await sleep_manager.wakeup_model("model") is True
+    assert wake_calls == [1]
+
+    # Once the hold has passed, request traffic wakes the model again.
+    clock["now"] = 20.0
+    assert await sleep_manager.put_model_to_sleep("model", manual=True) is True
+    clock["now"] = 81.0
+    assert await sleep_manager.handle_model_wakeup_on_request("model") is True
+    assert wake_calls == [1, 1]
+
+
+async def test_manual_sleep_hold_defaults_to_min_sleep_duration(monkeypatch):
+    """Unset ``manual_sleep_hold_seconds`` falls back to ``min_sleep_duration``."""
+    clock, _monitor, sleep_manager = _monitor_and_manager(monkeypatch)
+    sleep_manager.config.min_sleep_duration = 60
+    assert sleep_manager.config.manual_sleep_hold_seconds is None
+
+    sleep_manager.sleeping_models["model"] = 10.0
+    clock["now"] = 15.0
+
+    # Auto-slept models are never held.
+    assert sleep_manager.manual_sleep_remaining("model") == 0.0
+
+    sleep_manager.manual_sleep_models.add("model")
+    assert sleep_manager.manual_sleep_remaining("model") == pytest.approx(55.0)
+
+    clock["now"] = 70.0
+    assert sleep_manager.manual_sleep_remaining("model") == 0.0
+
+    # An explicit hold overrides the fallback.
+    sleep_manager.config.manual_sleep_hold_seconds = 120
+    clock["now"] = 15.0
+    assert sleep_manager.manual_sleep_remaining("model") == pytest.approx(115.0)
