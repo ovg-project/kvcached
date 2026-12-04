@@ -402,7 +402,8 @@ def test_coordinator_scales_cache_cap_by_kv_cache_groups(monkeypatch, vllm_modul
         def __init__(self, *args, **kwargs):
             self.enable_caching = True
             # e.g. one full-attention and two sliding-window groups
-            self.kv_cache_config = types.SimpleNamespace(num_blocks=8, kv_cache_groups=[object()] * 3)
+            group = types.SimpleNamespace(kv_cache_spec=types.SimpleNamespace(block_size=16))
+            self.kv_cache_config = types.SimpleNamespace(num_blocks=8, kv_cache_groups=[group] * 3)
             self.single_type_managers = [types.SimpleNamespace() for _ in range(3)]
             self.block_pool = types.SimpleNamespace(hash_block_size=16)
 

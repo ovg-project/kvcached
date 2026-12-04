@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from functools import wraps
 from math import prod
 from typing import Any
@@ -39,6 +40,9 @@ class _OwnerSpecLookup(dict):
 
 
 def _with_owner_spec_lookup(config, shared_layers):
+    if not config.kv_cache_groups or hasattr(config.kv_cache_groups[0], "manager_config"):
+        # Native discovery attaches borrowers to their owner's per-layer spec map.
+        return config
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
     groups = []
@@ -67,8 +71,7 @@ class CacheGeometry:
         return self.page_bytes // self.block_size
 
 
-def cache_geometry(config: Any) -> CacheGeometry:
-    """Derive the same physical block units in coordinator and worker."""
+def _legacy_geometry_inputs(groups):
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         FullAttentionSpec,
@@ -79,7 +82,7 @@ def cache_geometry(config: Any) -> CacheGeometry:
     )
 
     specs = []
-    for group in config.kv_cache_groups:
+    for group in groups:
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
             specs.extend(group.kv_cache_spec.kv_cache_specs.values())
         else:
@@ -95,7 +98,55 @@ def cache_geometry(config: Any) -> CacheGeometry:
     first_attention = next((spec for spec in specs if isinstance(spec, AttentionSpec)), None)
     if first_attention is None:
         raise KVCachedConfigError("kvcached MRV2 requires an attention group")
-    block_size = first_attention.block_size
+    return specs, first_attention.block_size
+
+
+def _manager_geometry_inputs(groups):
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
+
+    attention_managers = (FullAttentionManager, SlidingWindowManager)
+    layouts = {
+        FullAttentionManager: (AttentionSpec, MLAAttentionSpec),
+        SlidingWindowManager: (AttentionSpec, MLAAttentionSpec),
+        CircularBufferManager: (AttentionSpec,),
+        MambaManager: (MambaSpec,),
+    }
+    local_specs = []
+    token_block_sizes = set()
+    has_ring = False
+    for group in groups:
+        manager = group.manager_cls
+        allowed = layouts.get(manager, ())
+        if group.host_resident or not allowed or any(type(spec) not in allowed for spec in group.distinct_specs):
+            raise KVCachedConfigError(f"Unsupported KV cache group for elastic GPU backing: {manager.__name__}")
+        if manager in attention_managers:
+            token_block_sizes.add(group.block_size)
+        has_ring |= manager is CircularBufferManager
+        # A projected PP group retains the global policy even when this rank
+        # owns none of its layers. Only local specs consume worker storage.
+        local_specs.extend(group.kv_cache_specs.values())
+    if len(token_block_sizes) != 1 or not local_specs:
+        raise KVCachedConfigError("Elastic KV backing requires local storage and one attention block size")
+    return local_specs, token_block_sizes.pop(), has_ring
+
+
+def cache_geometry(config: Any) -> CacheGeometry:
+    """Derive the same physical block units in coordinator and worker."""
+    groups = config.kv_cache_groups
+    if not groups:
+        raise KVCachedConfigError("kvcached MRV2 requires an attention group")
+    if hasattr(groups[0], "manager_config"):
+        specs, block_size, has_ring = _manager_geometry_inputs(groups)
+        if has_ring:
+            raise KVCachedConfigError("QSA rings require whole-block admission for elastic KV backing")
+    else:
+        specs, block_size = _legacy_geometry_inputs(groups)
     # Attention discovery appends borrowers to groups without allocating storage.
     # Count only descriptor-backed owners, across all spec regions in each
     # group. Groups reuse the backing, so their counts must not be summed.
@@ -140,12 +191,23 @@ def cache_geometry(config: Any) -> CacheGeometry:
     return CacheGeometry(block_size, page_bytes, num_pools)
 
 
+def validate_stage_mappings(configs):
+    # IPC sends page indices to every worker. Pool counts and strides can
+    # differ, but the same logical block must live on the same page.
+    mappings = set()
+    for config in configs:
+        geometry = cache_geometry(config)
+        page = get_page_size_for_block(geometry.page_bytes, PAGE_SIZE)
+        mappings.add((geometry.block_size, Fraction(geometry.page_bytes, page)))
+    if len(mappings) > 1:
+        raise KVCachedConfigError("Pipeline stages map KV block IDs to different physical pages")
+
+
 def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None,
                       *, native_allocate=None):
     """Reserve raw native storage and let vLLM construct its configured views."""
     import torch
     from vllm.v1.kv_cache_interface import (
-        UniformTypeKVCacheSpecs,
         compute_layer_kv_cache_shape_bytes,
         create_kv_cache_views,
     )
@@ -177,22 +239,31 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
             for index, group in enumerate(config.kv_cache_groups)
             if tensor.layers[0] in group.layer_names
         )
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = spec.kv_cache_specs[tensor.layers[0]]
+        if hasattr(group, "manager_config"):
+            spec = group.kv_cache_specs[tensor.layers[0]]
+        else:
+            spec = group.kv_cache_spec
+            if hasattr(spec, "kv_cache_specs"):
+                spec = spec.kv_cache_specs[tensor.layers[0]]
         if getattr(tensor, "host_resident", False):
             raise KVCachedConfigError("kvcached does not support host-resident KV tensors")
         kernel_size = kernel_block_sizes[group_id] if kernel_block_sizes is not None else None
         if getattr(spec, "storage_block_size", None) is not None:
             # vLLM 0.30 MLA specs can fix the stored kernel block size.
             kernel_size = spec.storage_block_size
-        # Match create_kv_cache_views: splitting requires dense, unpadded
-        # manager blocks. page_size_bytes includes padding and is not the
-        # dense size. Layer-compact storage removes interleaving, not padding.
+        # rc0 distributes page padding across kernel blocks. Earlier native
+        # view helpers can only split an unpadded, non-interleaved page.
         shape_bytes = compute_layer_kv_cache_shape_bytes(spec, 1, kernel_size)
         dense_page_size = prod(compute_layer_kv_cache_shape_bytes(spec, 1)[1:])
         block_stride = tensor.block_stride if CONTIGUOUS_LAYOUT else geometry.page_bytes
-        if shape_bytes[0] > 1 and block_stride != dense_page_size:
+        if shape_bytes[0] > 1 and hasattr(group, "manager_config"):
+            page = getattr(spec, "page_size_padded", None) or dense_page_size
+            if block_stride != page or block_stride % shape_bytes[0]:
+                raise KVCachedConfigError(
+                    f"Cannot split a {page}-byte KV page with stride {block_stride} "
+                    f"into {shape_bytes[0]} equal kernel blocks in {layout.name}"
+                )
+        elif shape_bytes[0] > 1 and block_stride != dense_page_size:
             layout_advice = (
                 "For uniform, unpadded per-layer pages, "
                 "KVCACHED_CONTIGUOUS_LAYOUT=false can remove layer interleaving. "
