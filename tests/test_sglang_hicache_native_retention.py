@@ -385,7 +385,9 @@ def test_lockstep_trim_cancelled_when_write_policy_changes_mid_sweep(native, mon
         barrier.wait()
 
     monkeypatch.setattr(hicache_retention, "_reduce_victims", reduce)
-    # Index one edge per poll, so the sweep spans idle passes.
+    # Index one edge in the first poll, so the sweep spans idle passes, then
+    # restore the budget so the old plan could commit its ballot.
+    budget = hicache_retention._INDEX_PER_POLL
     monkeypatch.setattr(hicache_retention, "_INDEX_PER_POLL", 1)
     ranks = [_write_back_rank(native, 16, True) for _ in range(2)]
     results: List[List[Optional[bool]]] = [[], []]
@@ -395,6 +397,7 @@ def test_lockstep_trim_cancelled_when_write_policy_changes_mid_sweep(native, mon
         cache = ranks[rank][0]
         results[rank].append(hicache_retention.evict_parallel_hicache(cache, 8))
         barrier.wait()
+        hicache_retention._INDEX_PER_POLL = budget
         cache.cache_controller.write_policy = "write_through"
         results[rank].append(hicache_retention.evict_parallel_hicache(cache, 0))
         results[rank].append(hicache_retention.parallel_hicache_trim_pending(cache))
