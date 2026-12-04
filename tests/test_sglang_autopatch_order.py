@@ -90,7 +90,7 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
     )
     assert (
         patch_versions["SGLangLegacyVirtualKVCapacityPatch"]
-        == ">=0.5.11,<0.5.16"
+        == ">=0.5.13,<0.5.16"
     )
     assert patch_versions["SGLangVirtualKVCapacityPatch"] == ">=0.5.16"
 

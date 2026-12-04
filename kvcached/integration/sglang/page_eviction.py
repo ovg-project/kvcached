@@ -7,7 +7,6 @@ from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Dict,
     List,
     NamedTuple,
@@ -15,7 +14,6 @@ from typing import (
     Sequence,
     Set,
     Tuple,
-    Union,
     cast,
 )
 
@@ -104,17 +102,15 @@ def supports_page_aware_eviction(cache: Any) -> bool:
     return type(tree) is UnifiedTreeCore
 
 
-def evict_prefix_cache(cache: Any, params: Union["EvictParams", int]) -> Any:
+def evict_prefix_cache(cache: Any, params: "EvictParams") -> Any:
     """Evict KVCached prefix demands, preserving SGLang's result counters.
 
     Single-rank FULL demands use page-aware selection. SWA victim selection
     stays native after accounting for collateral frees from FULL victims.
     Parallel execution and unsupported caches keep native victim selection.
-    Integer requests retain native eviction for older SGLang versions.
     """
     if (
-        isinstance(params, int)
-        or params.num_tokens <= 0
+        params.num_tokens <= 0
         or (params.swa_num_tokens and len(getattr(cache, "tree_components", ()) or ()) < 2)
         or params.mamba_num
         or not supports_page_aware_eviction(cache)
@@ -438,13 +434,6 @@ def _split_eviction_suffixes(
         suffix_closures.add(current)
         stack.extend(current.children.values())
     return suffix_closures
-
-
-def _make_sglang_evict_arg(num_tokens: int, evict_params_cls: Optional[Callable[..., Any]]) -> Any:
-    """Build the eviction argument used by the installed SGLang version."""
-    if evict_params_cls is None:
-        return num_tokens
-    return evict_params_cls(num_tokens=num_tokens)
 
 
 def _sync_radix_block_index(radix_cache: Any) -> None:
