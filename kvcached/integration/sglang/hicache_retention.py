@@ -119,6 +119,12 @@ def _write_through(cache: Any) -> bool:
             cache.cache_controller.write_policy in ("write_through", "write_through_selective"))
 
 
+def _write_back(write_policy: str) -> bool:
+    # Only write-back backs a victim up before freeing it. The two write-through
+    # policies evict alike; they differ only in how many hits trigger a backup.
+    return write_policy == "write_back"
+
+
 def _excess(cache: Any, limit: int, include_write_back: bool = False) -> int:
     # The retention limit trims write-through caches only; a memory-limit
     # shrink trims write-back caches too.
@@ -310,8 +316,8 @@ def _ballot_signature(node: Any, paths: Dict[Any, Tuple[Any, Any]], ancestors: W
 
 
 def _evict(cache: Any, nodes: List[Any], write_back: bool = False) -> int:
-    # The policy of the sweep that chose the victims, which a runtime
-    # policy change does not alter.
+    # The policy of the sweep that chose the victims. A memory-limit trim is
+    # cancelled if the policy changes, since native eviction reads the current one.
     if write_back:
         return _evict_write_back(cache, nodes)
     if hasattr(cache, "tree_core"):
@@ -745,8 +751,8 @@ class _VictimPlan:
                     break
 
 
-def _group_demand(cache: Any, limit: int, changed: bool,
-                  include_write_back: bool = False) -> Tuple[int, bool, Optional[int]]:
+def _group_demand(cache: Any, limit: int, changed: bool, include_write_back: bool = False,
+                  stale: bool = False) -> Tuple[int, bool, Optional[int], bool]:
     import torch
     import torch.distributed as dist
 
@@ -755,11 +761,11 @@ def _group_demand(cache: Any, limit: int, changed: bool,
     # Stage zero relays whether to vote. An unlimited stage may still
     # release the same prefix to satisfy a peer's finite limit.
     election = -rank if include_write_back or _write_through(cache) else 1
-    status = torch.tensor([_excess(cache, limit, include_write_back), int(changed), election],
+    status = torch.tensor([_excess(cache, limit, include_write_back), int(changed), election, int(stale)],
                           dtype=torch.int64, device="cpu")
     _reduce_victims(status, dist.ReduceOp.MAX)
-    excess, changed_flag, election = status.tolist()
-    return excess, bool(changed_flag), -election if election <= 0 else None
+    excess, changed_flag, election, stale_flag = status.tolist()
+    return excess, bool(changed_flag), -election if election <= 0 else None, bool(stale_flag)
 
 
 def _prepare_pipeline_vote(scheduler: Any, cache: Any) -> Callable[[], None]:
@@ -862,8 +868,10 @@ def shrink_trim_cache(scheduler: Any) -> Optional[Any]:
 class _ShrinkTrim:
     """A memory-limit trim in progress, kept across idle passes."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, write_policy: str) -> None:
         self.limit = limit
+        # The HiCache write policy its victims were checked against.
+        self.write_policy = write_policy
         self.plan = _VictimPlan()
         self.stamp: Optional[Tuple[Any, ...]] = None
 
@@ -896,19 +904,29 @@ def evict_parallel_hicache(cache: Any, tokens: int) -> Optional[bool]:
     group votes, so every rank keeps or drops the trim on the same call.
     A cache whose device leaves are not tracked evicts nothing. A write-back
     trim evicts only victims every host can back up, first freeing the same
-    host leaves on every rank when some host is full.
+    host leaves on every rank when some host is full. If any rank's write
+    policy changed since the trim started, every rank cancels it (False).
     """
     if not isinstance(_device_leaves(cache), _DeviceLeaves):
         return False
     trim = getattr(cache, "_kvcached_shrink_trim", None)
+    write_policy = cache.cache_controller.write_policy
     if trim is None:
         if tokens <= 0:
             return True
         size = cache.full_evictable_size() if hasattr(cache, "tree_core") else cache.evictable_size_
-        trim = cache._kvcached_shrink_trim = _ShrinkTrim(max(0, size - tokens))
+        trim = cache._kvcached_shrink_trim = _ShrinkTrim(max(0, size - tokens), write_policy)
     start = time.perf_counter()
     state = _shrink_state(cache)
-    demand, changed, proposer = _group_demand(cache, trim.limit, state != trim.stamp, include_write_back=True)
+    stale = _write_back(write_policy) != _write_back(trim.write_policy)
+    demand, changed, proposer, stale = _group_demand(cache, trim.limit, state != trim.stamp,
+                                                     include_write_back=True, stale=stale)
+    if stale:
+        # Native eviction follows the current policy, so a write-back victim
+        # with a host-only child would now be deleted, orphaning the child.
+        # Every rank drops the plan; a later shrink round starts a fresh one.
+        cache._kvcached_shrink_trim = None
+        return False
     result = trim.plan.poll(cache, demand, proposer, changed, start) if demand else True
     trim.stamp = _shrink_state(cache)
     if result is not None:
@@ -982,7 +1000,7 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         limit = get_prefix_cache_retention_limit()
         state = cache_state(limit) if reusable else None
         changed = state is None or state != stamp
-        demand, any_changed, proposer = _group_demand(cache, limit, changed)
+        demand, any_changed, proposer, _ = _group_demand(cache, limit, changed)
         if not demand:
             forget_plan()
             return True

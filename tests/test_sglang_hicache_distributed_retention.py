@@ -73,12 +73,12 @@ def _priority_cache(parent_locked):
 def _poll_to_limit(cache, limit):
     """Drive the scheduler's bounded victim plan to a verdict for protocol tests."""
     plan = retention._VictimPlan()
-    demand, _, proposer = retention._group_demand(cache, limit, True)
+    demand, _, proposer, _ = retention._group_demand(cache, limit, True)
     while demand:
         result = plan.poll(cache, demand, proposer, False)
         if result is not None:
             return result
-        demand, _, proposer = retention._group_demand(cache, limit, False)
+        demand, _, proposer, _ = retention._group_demand(cache, limit, False)
     return True
 
 
@@ -1482,39 +1482,3 @@ def test_scheduler_installs_hook_after_cache_creation(monkeypatch, enabled):
     assert patch.apply(module)
     scheduler = Scheduler()
     assert caches == ([scheduler.tree_cache] if enabled else [])
-
-
-def test_policy_switch_mid_sweep_keeps_the_sweeps_eviction(monkeypatch):
-    """A runtime write-policy change lands while a write-back sweep still
-    indexes. Its victims passed write-back checks, so they are backed up
-    rather than dropped as write-through leaves."""
-    root = Leaf(0, None)
-    leaves = set()
-    for token in range(1, 2 * retention._VICTIMS_PER_BATCH):
-        leaf = Leaf(token, root)
-        leaf.backuped = False
-        leaves.add(leaf)
-    cache = SimpleNamespace(root_node=root, evictable_leaves=retention._DeviceLeaves(leaves),
-                            eviction_strategy=SimpleNamespace(get_priority=lambda node: node.key[0]),
-                            cache_controller=SimpleNamespace(write_policy="write_back"))
-    used = []
-
-    def evict(path):
-        def record(*_):
-            used.append(path)
-            return 1
-        return record
-
-    monkeypatch.setattr(retention, "_reduce_victims", lambda data, op: None)
-    monkeypatch.setattr(retention, "_host_room", lambda cache: 1024)
-    monkeypatch.setattr(retention, "_evict_write_back", evict("write_back"))
-    cache._evict_regular = evict("write_through")
-    plan = retention._VictimPlan()
-    plan.remaining = 1
-    search = plan._shared_victims(cache, 0)
-    assert next(search) is None  # The first page is indexed; no ballot yet.
-    cache.cache_controller.write_policy = "write_through"
-    result = None
-    while result is None:
-        result = next(search)
-    assert result and used == ["write_back"]

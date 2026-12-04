@@ -981,7 +981,7 @@ def test_sglang_tensor_parallel_hicache_trim_stops_once_no_rank_needs_space(
 
     def evict_agreed(cache, tokens):
         calls.append(tokens)
-        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0)
+        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0, cache.cache_controller.write_policy)
 
     monkeypatch.setattr(hicache_retention, "evict_parallel_hicache", evict_agreed)
     monkeypatch.setattr(sglang_scheduler, "enable_hierarchical_cache", True, raising=False)
@@ -1088,7 +1088,8 @@ def test_sglang_tensor_parallel_hicache_trim_stops_once_write_policies_differ(
 
     def evict_agreed(cache, tokens):
         trims.append(tokens)
-        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0)  # still pending
+        # Still pending.
+        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0, cache.cache_controller.write_policy)
 
     monkeypatch.setattr(hicache_retention, "evict_parallel_hicache", evict_agreed)
     _idle_round(scheduler)

@@ -360,3 +360,60 @@ def test_lockstep_write_back_evicts_only_victims_every_rank_can_back_up(
         assert sorted(name for name, node in nodes.items() if node.evicted) == evicted
         assert all(node.backuped for node in nodes.values() if node.evicted)
         assert len(nodes["A"].children) == int(pinned)
+
+
+def test_lockstep_trim_cancelled_when_write_policy_changes_mid_sweep(native, monkeypatch):
+    """Both ranks switch from write-back to write-through while a trim is
+    still indexing. Native eviction reads the current policy, so the old plan
+    could delete unbacked A and orphan its host-only child C. Every rank
+    cancels the trim instead; a fresh one picks B under write-through rules."""
+    import threading
+
+    import torch.distributed as dist
+
+    from kvcached.integration.sglang import hicache_retention
+
+    barrier = threading.Barrier(2)
+    slots = [None, None]
+    local = threading.local()
+
+    def reduce(data, op):
+        slots[local.rank] = data.clone()
+        barrier.wait()
+        combine = torch.minimum if op == dist.ReduceOp.MIN else torch.maximum
+        data.copy_(combine(slots[0], slots[1]))
+        barrier.wait()
+
+    monkeypatch.setattr(hicache_retention, "_reduce_victims", reduce)
+    # Index one edge per poll, so the sweep spans idle passes.
+    monkeypatch.setattr(hicache_retention, "_INDEX_PER_POLL", 1)
+    ranks = [_write_back_rank(native, 16, True) for _ in range(2)]
+    results: List[List[Optional[bool]]] = [[], []]
+
+    def run(rank):
+        local.rank = rank
+        cache = ranks[rank][0]
+        results[rank].append(hicache_retention.evict_parallel_hicache(cache, 8))
+        barrier.wait()
+        cache.cache_controller.write_policy = "write_through"
+        results[rank].append(hicache_retention.evict_parallel_hicache(cache, 0))
+        results[rank].append(hicache_retention.parallel_hicache_trim_pending(cache))
+        result = hicache_retention.evict_parallel_hicache(cache, 8)
+        for _ in range(16):
+            if result is not None:
+                break
+            result = hicache_retention.evict_parallel_hicache(cache, 0)
+        results[rank].append(result)
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert results == [[None, False, False, True]] * 2
+    for cache, nodes in ranks:
+        assert not cache.cache_controller.write.called
+        # Write-through deletes unbacked B; A keeps its device copy and C.
+        assert list(cache.root_node.children.values()) == [nodes["A"]]
+        assert nodes["A"].value is not None and len(nodes["A"].children) == 1
