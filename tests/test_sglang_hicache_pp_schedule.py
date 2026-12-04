@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import logging
 import os
 import sys
@@ -19,7 +20,7 @@ import torch
 import torch.distributed as dist
 from test_sglang_hicache_distributed_retention import Leaf, _use_groups
 
-from kvcached.integration.sglang import hicache_retention as retention
+from kvcached.integration.sglang import hicache_retention as retention, rank_groups
 
 
 def _native_loop(path, depth):
@@ -249,6 +250,7 @@ def _run_loop(path, depth, attention, pipeline, dp_stage=None, follower_pressure
 
 def _worker(rank, uri, path, dp_attention):
     timeout = timedelta(seconds=15) if dp_attention else timedelta(seconds=30)
+    original_parallel_state = rank_groups._parallel_state
     dist.init_process_group("gloo", init_method=uri, rank=rank, world_size=4, timeout=timeout)
     try:
         groups = {r: dist.new_group(list(r), timeout=timeout) for r in ((0, 1), (2, 3), (0, 2), (1, 3))}
@@ -265,6 +267,9 @@ def _worker(rank, uri, path, dp_attention):
         _run_loop(path, 1, None, dist.group.WORLD, follower_pressure=True)
         _run_loop(path, 1, tp_stage, pipeline, follower_pressure=True, disputed=True)
     finally:
+        # Drop the test group override and scheduler cycles before Gloo teardown.
+        rank_groups._parallel_state = original_parallel_state
+        gc.collect()
         dist.destroy_process_group()
 
 
