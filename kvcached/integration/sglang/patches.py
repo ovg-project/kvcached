@@ -1383,8 +1383,16 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
             kernels = _import_sglang_allocator_kernels()
             alloc_extend_kernel = kernels.alloc_extend_kernel
             alloc_decode_kernel = kernels.alloc_decode_kernel
+            # Fixed-width scans in newer SGLang kernels no longer take bs_upper.
+            extend_needs_bs = "bs_upper" in getattr(alloc_extend_kernel, "arg_names", ("bs_upper",))
+            decode_needs_bs = "bs_upper" in getattr(alloc_decode_kernel, "arg_names", ("bs_upper",))
 
-            from sglang.srt.utils import get_num_new_pages, next_power_of_2
+            from sglang.srt.utils import next_power_of_2
+
+            try:
+                from sglang.srt.mem_cache.utils import get_num_new_pages
+            except ImportError:
+                from sglang.srt.utils import get_num_new_pages
 
             class ElasticPagedTokenToKVPoolAllocator(
                 BaseTokenToKVPoolAllocator,  # type: ignore[misc, valid-type]
@@ -1508,8 +1516,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         last_loc_ptr=last_loc,
                         free_page_ptr=free_pages,
                         out_indices=out_indices,
-                        bs_upper=next_power_of_2(bs),
                         page_size=self.page_size,
+                        **({"bs_upper": next_power_of_2(bs)} if extend_needs_bs else {}),
                     )
                     return out_indices
 
@@ -1546,8 +1554,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         last_loc,
                         free_pages,
                         out_indices,
-                        next_power_of_2(bs),
-                        self.page_size,
+                        page_size=self.page_size,
+                        **({"bs_upper": next_power_of_2(bs)} if decode_needs_bs else {}),
                     )
                     return out_indices
 
