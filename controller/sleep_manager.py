@@ -188,22 +188,39 @@ class SleepManager:
         finally:
             self._sleep_transitions.discard(model_name)
 
-    async def wakeup_model(self, model_name: str) -> bool:
+    async def wakeup_model(self,
+                           model_name: str,
+                           *,
+                           respect_manual_hold: bool = False) -> bool:
         """
         Wake up a sleeping model
 
         Args:
             model_name: Name of the model to wake up
+            respect_manual_hold: Refuse while an operator-initiated sleep is
+                still inside its hold window. Only the request path sets this;
+                an explicit wake-up always overrides the hold.
 
         Returns:
             True if model was woken up, False if not sleeping or error
         """
         async with self._model_locks.setdefault(model_name, asyncio.Lock()):
-            return await self._wakeup_model(model_name)
+            return await self._wakeup_model(
+                model_name, respect_manual_hold=respect_manual_hold)
 
-    async def _wakeup_model(self, model_name: str) -> bool:
+    async def _wakeup_model(self,
+                            model_name: str,
+                            *,
+                            respect_manual_hold: bool) -> bool:
         if model_name not in self.sleeping_models:
             logger.info(f"Model {model_name} is not sleeping")
+            return False
+
+        # Under the lock, so a sleep that was still in flight when the request
+        # arrived has recorded whether the operator asked for it.
+        if respect_manual_hold and self.manual_sleep_remaining(model_name) > 0:
+            logger.info(f"Model {model_name} is in an operator-initiated sleep "
+                        f"window; refusing request-driven wake-up")
             return False
 
         try:
@@ -352,8 +369,8 @@ class SleepManager:
 
         Only operator-initiated sleeps are held; a model the idle monitor put
         to sleep is woken immediately, otherwise the request that woke it sees
-        a 503. ``_wakeup_model`` deliberately does not consult this, so the
-        explicit wake-up endpoint keeps overriding the hold.
+        a 503. Callers must hold the model's lock, because the flag this reads
+        is written at the end of a sleep transition.
         """
         if model_name not in self.manual_sleep_models:
             return 0.0
@@ -379,15 +396,12 @@ class SleepManager:
             return False
 
         # An operator-initiated sleep is not undone by inference traffic.
-        if self.manual_sleep_remaining(model_name) > 0:
-            logger.info(f"Model {model_name} is in an operator-initiated sleep "
-                        f"window; refusing request-driven wake-up")
-            return False
-
         logger.info(
             f"Incoming request for sleeping model {model_name}, attempting to wake up"
         )
-        success = await self.wakeup_model(model_name)
+        # The hold is enforced under the model lock, where an in-flight sleep
+        # has already recorded itself.
+        success = await self.wakeup_model(model_name, respect_manual_hold=True)
         return success or model_name not in self.sleeping_models
 
     def update_config(self, **kwargs):
