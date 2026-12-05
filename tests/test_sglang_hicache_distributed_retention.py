@@ -73,12 +73,12 @@ def _priority_cache(parent_locked):
 def _poll_to_limit(cache, limit):
     """Drive the scheduler's bounded victim plan to a verdict for protocol tests."""
     plan = retention._VictimPlan()
-    demand, _, proposer = retention._group_demand(cache, limit, True)
+    demand, _, proposer, _ = retention._group_demand(cache, limit, True)
     while demand:
         result = plan.poll(cache, demand, proposer, False)
         if result is not None:
             return result
-        demand, _, proposer = retention._group_demand(cache, limit, False)
+        demand, _, proposer, _ = retention._group_demand(cache, limit, False)
     return True
 
 
@@ -115,9 +115,9 @@ def test_limit_shrink_polls_once_per_call(monkeypatch):
     limits = []
     group_demand = retention._group_demand
 
-    def count_demand(cache, limit, changed):
+    def count_demand(cache, limit, changed, **kwargs):
         limits.append(limit)
-        return group_demand(cache, limit, changed)
+        return group_demand(cache, limit, changed, **kwargs)
 
     monkeypatch.setattr(retention, "_group_demand", count_demand)
     target = cache.evictable_size_ - 2
@@ -556,7 +556,7 @@ def test_locked_parents_allow_full_victim_pages(monkeypatch, unified):
     accepted = []
     def count(vote, op):
         if op == dist.ReduceOp.MIN:
-            accepted.append(vote.numel())
+            accepted.append(vote.numel() - 1)  # Minus the host room.
 
     monkeypatch.setattr(retention, "_reduce_victims", count)
     cache.evictable_leaves = leaves

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 import threading
 import types
+from typing import List
 
 import pytest
 
@@ -318,6 +320,26 @@ def test_deferred_shrink_finishes_without_republishing(controls):
     manager._maybe_finish_shrink()
     assert not manager.in_shrink and native.acks == [1]
     assert native.states["gpu-a"]["revision"] == 1
+
+
+def test_refused_shrink_warns_once_per_target(controls, monkeypatch):
+    manager, _, control = controls
+    warnings: List[str] = []
+    # The kvcached logger does not propagate to caplog.
+    monkeypatch.setattr(logging.getLogger("kvcached"), "warning",
+                        lambda message, *args: warnings.append(message % args))
+    bundle = manager._memory_limit_page_bundle_bytes()
+    manager.page_allocator.inuse_pages = 6
+    control.set_instance_memory_limit(bundle * 4)
+    manager.apply_resize_target()
+    manager.page_allocator.inuse_pages = 2
+    manager.page_allocator.resize = lambda size: False
+    for _ in range(3):
+        manager._maybe_finish_shrink()
+    manager.target_num_pages = 3
+    manager._maybe_finish_shrink()
+    refused = [message for message in warnings if "refused by allocator" in message]
+    assert manager.in_shrink and len(refused) == 2 and "to 3 pages" in refused[-1]
 
 
 def test_unsupported_pool_does_not_execute_shrink(controls):

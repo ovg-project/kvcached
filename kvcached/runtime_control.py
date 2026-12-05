@@ -19,6 +19,7 @@ class RuntimeControl:
 
         self.manager = manager
         self.worker_ipc = worker_ipc
+        self.can_shrink = can_shrink
         pins = getattr(manager, "permanent_block_ids", ())
         floor = {"minimum_pages": len(pins) + 1} if pins else {}
         if worker_ipc:
@@ -96,6 +97,19 @@ class RuntimeControl:
                 manager.free_reserved()
         if not manager.in_shrink and not getattr(manager, "_resize_rejected", False):
             self.acknowledge()
+
+    def hold_shrink(self, hold: bool) -> None:
+        """Report a lower max unsupported while the engine cannot evict for it.
+
+        The max then only caps growth, as for a pool that never could
+        shrink. Releasing the hold resumes the shrink. Only a pool configured
+        to shrink, in the engine process that owns it, is held.
+        """
+        from kvcached import _C  # type: ignore[attr-defined]
+
+        if self.can_shrink and not self.worker_ipc:
+            _C.set_instance_control_can_shrink(self.manager.group_id, not hold)
+            self.current = ()
 
     def fail(self) -> None:
         """Report the executing max, even if newer controls were published."""

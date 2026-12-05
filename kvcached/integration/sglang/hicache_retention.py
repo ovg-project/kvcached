@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Agree device eviction victims before trimming a distributed HiCache."""
+"""Agree eviction victims before trimming a distributed HiCache."""
 
 import functools
 import hashlib
@@ -10,7 +10,7 @@ import struct
 import time
 import types
 from array import array
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import MutableSet
 from dataclasses import replace
 from enum import Enum, auto
@@ -25,6 +25,9 @@ from kvcached.integration.sglang.hicache import HICACHE_RANGE
 from kvcached.integration.sglang.rank_groups import reduce_tensor, stage_cpu_groups
 from kvcached.integration.sglang.scheduler.rank_plan import request_slot
 from kvcached.integration.version_utils import VersionAwarePatch, version_range
+from kvcached.utils import get_kvcached_logger
+
+logger = get_kvcached_logger()
 
 # Limit synchronous scheduler work even when only part of a batch agrees.
 _VICTIMS_PER_BATCH = 64
@@ -34,7 +37,7 @@ _RECHECK_POLLS = 32
 
 
 class _DeviceLeaves(MutableSet):
-    """Device-leaf membership with a bounded cursor that survives scheduler mutations."""
+    """Leaf membership with a bounded cursor that survives scheduler mutations."""
 
     def __init__(self, nodes: Iterable[Any] = ()) -> None:
         self._nodes = OrderedDict.fromkeys(nodes)
@@ -84,18 +87,21 @@ def _track_device_leaves(cache: Any) -> None:
     tree = getattr(cache, "tree_core", None)
     owner = cache if tree is None else tree
     field = "evictable_leaves" if tree is None else "evictable_device_leaves"
-    leaves = getattr(owner, field, None)
-    if type(leaves) is not set:
+    if type(getattr(owner, field, None)) is not set:
         return
-    setattr(owner, field, _DeviceLeaves(leaves))
+    # Write-back shrinks also agree on host victims.
+    fields = [name for name in (field, "evictable_host_leaves") if type(getattr(owner, name, None)) is set]
+    for name in fields:
+        setattr(owner, name, _DeviceLeaves(getattr(owner, name)))
     reset = getattr(owner, "reset", None)
     if reset is not None:
         @functools.wraps(reset)
         def reset_leaves(*args: Any, **kwargs: Any) -> Any:
             result = reset(*args, **kwargs)
-            current = getattr(owner, field)
-            if type(current) is set:
-                setattr(owner, field, _DeviceLeaves(current))
+            for name in fields:
+                current = getattr(owner, name)
+                if type(current) is set:
+                    setattr(owner, name, _DeviceLeaves(current))
             return result
 
         owner.reset = reset_leaves
@@ -113,22 +119,31 @@ def _write_through(cache: Any) -> bool:
             cache.cache_controller.write_policy in ("write_through", "write_through_selective"))
 
 
-def _excess(cache: Any, limit: int) -> int:
-    if limit < 0 or not _write_through(cache):
+def _write_back(write_policy: str) -> bool:
+    # Only write-back backs a victim up before freeing it. The two write-through
+    # policies evict alike; they differ only in how many hits trigger a backup.
+    return write_policy == "write_back"
+
+
+def _excess(cache: Any, limit: int, include_write_back: bool = False) -> int:
+    # The retention limit trims write-through caches only; a memory-limit
+    # shrink trims write-back caches too.
+    if limit < 0 or not (include_write_back or _write_through(cache)):
         return 0
     size = cache.full_evictable_size() if hasattr(cache, "tree_core") else cache.evictable_size_
     return max(0, size - limit)
 
 
-def _eviction_order(cache: Any) -> Tuple[Any, Callable]:
+def _eviction_order(cache: Any, host: bool = False) -> Tuple[Any, Callable]:
     tree = getattr(cache, "tree_core", None)
     if tree is None:
-        return cache.evictable_leaves, cache.eviction_strategy.get_priority
+        leaves = cache.evictable_host_leaves if host else cache.evictable_leaves
+        return leaves, cache.eviction_strategy.get_priority
     from sglang.srt.mem_cache.unified_radix_cache import BASE_COMPONENT_TYPE
 
     full = cache.components[BASE_COMPONENT_TYPE]
     priority = getattr(full, "session_ref_eviction_strategy", None) or tree.eviction_strategy.get_priority
-    return tree.evictable_device_leaves, priority
+    return tree.evictable_host_leaves if host else tree.evictable_device_leaves, priority
 
 
 def _may_promote_parent(node: Any, candidates: Dict[Any, int]) -> bool:
@@ -142,6 +157,60 @@ def _may_promote_parent(node: Any, candidates: Dict[Any, int]) -> bool:
         from sglang.srt.mem_cache.unified_radix_cache import BASE_COMPONENT_TYPE
         return not parent.component_data[BASE_COMPONENT_TYPE].lock_ref
     return not parent.lock_ref
+
+
+def _releasable(node: Any, write_back: bool) -> bool:
+    # Write-through deletes an unbacked leaf, so one with host-only children
+    # must stay. Write-back backs every victim up first.
+    return write_back or node.backuped or not node.children
+
+
+def _host_room(cache: Any) -> Optional[int]:
+    """Free tokens of the one KV host pool write-back backups go to.
+
+    None when backups would also need side pools (SWA, Mamba, indexer), when
+    the pool rounds allocations up, or in buffer-only mode: only victims
+    already on host can then be released.
+    """
+    if getattr(cache, "buffer_pipeline", None) is not None:
+        return None
+    host = getattr(cache.cache_controller, "mem_pool_host", None)
+    entries = getattr(host, "entries", None)
+    if entries is not None:
+        if len(entries) != 1:
+            return None
+        host = entries[0].host_pool
+    if host is None or hasattr(host, "slot_page_size"):
+        return None
+    return int(host.available_size())
+
+
+def _host_evictable(node: Any) -> bool:
+    # HiRadixCache keeps pinned host leaves in its set; its evict_host skips them.
+    return node.evicted and getattr(node, "host_ref_counter", 0) == 0
+
+
+def _evict_host(cache: Any, nodes: List[Any]) -> None:
+    """Native host-leaf eviction of the agreed victims, without the native
+    rank-local choice of which leaves to drop."""
+    if hasattr(cache, "tree_core"):
+        tracker: Dict[Any, int] = defaultdict(int)
+        device_frees: Dict[Any, List[Any]] = defaultdict(list)
+        host_frees: Dict[Any, List[Any]] = defaultdict(list)
+        for node in nodes:
+            cache.tree_core._evict_host_leaf(node, tracker, device_frees, host_frees)
+        cache._free_values(device_frees, host_frees)
+        return
+    # The medium enum native evict_host records; 0.5.18 records the event
+    # through a cache method.
+    medium = type(cache).evict_host.__globals__["StorageMedium"].CPU
+    record = getattr(cache, "_record_remove_event", None) or cache.kv_events.record_remove
+    for node in nodes:
+        record(node, medium=medium)
+        cache.cache_controller.evict_host(node.host_value)
+        node.parent.children.pop(node.key.child_key(cache.page_size), None)
+        cache.evictable_host_leaves.discard(node)
+        cache._update_host_leaf_status(node.parent)
 
 
 def _victim_batches(cache: Any, excess: int) -> Iterator[Tuple[List[Any], bool]]:
@@ -246,7 +315,11 @@ def _ballot_signature(node: Any, paths: Dict[Any, Tuple[Any, Any]], ancestors: W
     return signature
 
 
-def _evict(cache: Any, nodes: List[Any]) -> int:
+def _evict(cache: Any, nodes: List[Any], write_back: bool = False) -> int:
+    # The policy of the sweep that chose the victims. A memory-limit trim is
+    # cancelled if the policy changes, since native eviction reads the current one.
+    if write_back:
+        return _evict_write_back(cache, nodes)
     if hasattr(cache, "tree_core"):
         from sglang.srt.mem_cache.unified_radix_cache import BASE_COMPONENT_TYPE
         tracker = {ct: 0 for ct in cache.tree_components}
@@ -259,7 +332,50 @@ def _evict(cache: Any, nodes: List[Any]) -> int:
     return freed
 
 
-def _signature_pages(leaves: Any, ancestors: WeakKeyDictionary) -> Iterator[Tuple[List[Any], bool, int]]:
+def _unbacked(node: Any) -> None:
+    # The group's smallest host room covered it, so this cannot happen. Keep
+    # the device copy rather than take the native drop, which depends on the rank.
+    logger.error("kvcached: write-back backup of agreed victim %s failed; keeping it on device", node.id)
+
+
+def _evict_write_back(cache: Any, nodes: List[Any]) -> int:
+    """Native write-back eviction of the agreed victims: back each up unless
+    it already is, then free its device pages once the copies complete."""
+    if hasattr(cache, "tree_core"):
+        from sglang.srt.mem_cache.unified_radix_cache import BASE_COMPONENT_TYPE
+        tracker = {ct: 0 for ct in cache.tree_components}
+        for node in nodes:
+            backup = cache._evict_device_leaf(node.id, tracker)
+            if backup is None:
+                continue
+            if cache._execute_and_commit_kv_backup(backup, write_back=True) <= 0:
+                _unbacked(node)
+                continue
+            cache.writing_check(write_back=True)
+            cache._demote(node.id, tracker)
+        return tracker[BASE_COMPONENT_TYPE]
+    freed = 0
+    staged = []
+    for node in nodes:
+        if node.backuped:
+            freed += cache._evict_backuped(node)
+        elif cache.write_backup(node, write_back=True) > 0:
+            node.protect_host()
+            staged.append((node, node.value))
+            freed += cache._detach_backuped(node)
+        else:
+            _unbacked(node)
+    if staged:
+        cache.writing_check(write_back=True)
+        for node, device_indices in staged:
+            cache.cache_controller.evict_device(device_indices)
+            node.release_host()
+    return freed
+
+
+def _signature_pages(leaves: Any, ancestors: WeakKeyDictionary,
+                     eligible: Callable[[Any], bool] = functools.partial(_releasable, write_back=False)
+                     ) -> Iterator[Tuple[List[Any], bool, int]]:
     """Index a leaf page across multiple polls if its radix paths are deep."""
     remaining = len(leaves)
     for page in _leaf_pages(leaves, _VICTIMS_PER_BATCH):
@@ -267,7 +383,7 @@ def _signature_pages(leaves: Any, ancestors: WeakKeyDictionary) -> Iterator[Tupl
         indexed: List[Any] = []
         steps = 0
         for leaf in page:
-            if leaf not in leaves or not (leaf.backuped or not leaf.children):
+            if leaf not in leaves or not eligible(leaf):
                 continue
             cursor = leaf
             chain = []
@@ -411,6 +527,10 @@ class _VictimPlan:
         if proposer is None:
             self.search = None
         rounds = _ROUNDS_PER_POLL - 1  # Group demand already used one round.
+        if self.search is None and proposer is not None and not _write_through(cache):
+            # Write-back victims follow the proposer's order; the ranks also
+            # share their host room for the backups.
+            self.search = self._shared_victims(cache, proposer)
         if self.search is None:
             if self.ordered is None:
                 self.ordered = _trim_batches(cache, demand)
@@ -434,23 +554,30 @@ class _VictimPlan:
             return result
         return None
 
-    def _shared_victims(self, cache: Any, proposer: int) -> Iterator[Optional[bool]]:
+    def _shared_victims(self, cache: Any, proposer: int, host: int = 0) -> Iterator[Optional[bool]]:
         """Scan in the proposer's best-effort native eviction order.
 
         An MRU hit between polls can move an indexed leaf ahead of the heap
         entry being considered. Continue the current sweep so the cap can
         be reached under load. Every proposed victim still requires a fresh
         eligibility and prefix-identity check on every participating rank.
+        A positive ``host`` frees that many host tokens from host leaves.
         """
         import torch
         import torch.distributed as dist
 
         proposing = not dist.is_initialized() or dist.get_rank() == proposer
         width = hashlib.sha256().digest_size
+        hosting = host > 0
         while True:
-            leaves, priority = _eviction_order(cache)
+            write_back = not _write_through(cache)
+
+            def eligible(node: Any, write_back: bool = write_back) -> bool:
+                return _host_evictable(node) if hosting else _releasable(node, write_back)
+
+            leaves, priority = _eviction_order(cache, hosting)
             ancestors: WeakKeyDictionary = WeakKeyDictionary()
-            pages = _signature_pages(leaves, ancestors)
+            pages = _signature_pages(leaves, ancestors, eligible)
             indexing = True
             by_signature: Dict[bytes, ReferenceType] = {}
             keys: List[Tuple[Any, bytes]] = []
@@ -461,12 +588,12 @@ class _VictimPlan:
             progressed = False
             reindex = False
             while True:
-                leaves, priority = _eviction_order(cache)
+                leaves, priority = _eviction_order(cache, hosting)
                 paths: Dict[Any, Tuple[Any, Any]] = {}
                 candidates, indexing, steps = next(pages, ([], False, 0)) if indexing else ([], False, 0)
                 ballot_budget = _INDEX_PER_POLL - steps
                 for candidate, signature in candidates:
-                    if candidate in leaves and (candidate.backuped or not candidate.children):
+                    if candidate in leaves and eligible(candidate):
                         if proposing and signature not in by_signature:
                             entry = priority(candidate), signature
                             heapq.heappush(keys, entry)
@@ -529,7 +656,7 @@ class _VictimPlan:
                     continue
                 # A prior slot may have split, locked, evicted, or replaced
                 # a node. Check the current tree and full signature afresh.
-                leaves, _ = _eviction_order(cache)
+                leaves, _ = _eviction_order(cache, hosting)
                 paths = {}
                 nodes = []
                 votes = []
@@ -540,7 +667,7 @@ class _VictimPlan:
                     reference = by_signature.get(signature)
                     node = reference() if reference is not None else None
                     vote = 0
-                    if node is not None and node in leaves and (node.backuped or not node.children):
+                    if node is not None and node in leaves and eligible(node):
                         proof = _ballot_signature(node, paths, ancestors, edge_limit)
                         # MIN rejects an absent or changed leaf (0), defers an
                         # incomplete proof (1), and accepts only unanimity (2).
@@ -548,28 +675,48 @@ class _VictimPlan:
                     votes.append(vote)
                     nodes.append(node)
                 paths.clear()
+                shortfall = 0
                 if count:
-                    accepted = torch.tensor(votes, dtype=torch.uint8, device="cpu")
+                    # The last entry carries the smallest host room, -1 if a
+                    # rank cannot count it. Agreed victims share a signature,
+                    # so their backup state and size match on every rank.
+                    free = _host_room(cache) if write_back and not hosting else 0
+                    accepted = torch.tensor(votes + [-1 if free is None else free],
+                                            dtype=torch.int64, device="cpu")
                     _reduce_victims(accepted, dist.ReduceOp.MIN)
-                    votes = accepted.tolist()
+                    *votes, room = accepted.tolist()
                     reindex |= 1 in votes
                     # An accepted final child can refill the proposer's heap.
                     # Vote on its parent before re-indexing discarded leaves.
                     more = more or (last_may_promote and votes[-1] == 2)
                     agreed = []
-                    for node, vote in zip(nodes, votes):
+                    for i, (node, vote) in enumerate(zip(nodes, votes)):
                         if vote == 2:
                             assert node is not None  # Local membership participated in MIN.
+                            if write_back and not hosting and not node.backuped:
+                                if len(node.key) > room:
+                                    # Every rank skips it alike; retry after a host phase.
+                                    votes[i] = 0
+                                    if room >= 0 and shortfall < self.remaining:
+                                        shortfall += len(node.key)
+                                    continue
+                                room -= len(node.key)
                             agreed.append(node)
-                            self.remaining -= len(node.key)
-                            if self.remaining <= 0:
+                            if hosting:
+                                host -= len(node.key)
+                            else:
+                                self.remaining -= len(node.key)
+                            if (host if hosting else self.remaining) <= 0:
                                 break
                     if agreed:
                         parents = {node.parent for node in agreed if node.parent.parent is not None}
-                        self.freed += _evict(cache, agreed)
+                        if hosting:
+                            _evict_host(cache, agreed)
+                        else:
+                            self.freed += _evict(cache, agreed, write_back)
                         progressed = True
                         for parent in parents:
-                            if parent in leaves and (parent.backuped or not parent.children):
+                            if parent in leaves and eligible(parent):
                                 parent_key = _ballot_signature(parent, paths, ancestors, edge_limit)
                                 if parent_key is None:
                                     continue
@@ -577,7 +724,22 @@ class _VictimPlan:
                                     heapq.heappush(keys, (priority(parent), parent_key))
                                 by_signature[parent_key] = ref(parent)
                         paths.clear()
-                if self.remaining <= 0:
+                    shortfall = max(0, shortfall - room) if room >= 0 else 0
+                    if shortfall > 0 and self.remaining > 0:
+                        # A rank's host cannot back up the rest of this page.
+                        # Free the same host leaves on every rank, then retry.
+                        freeing = self._shared_victims(cache, proposer, shortfall)
+                        yield None
+                        while (host_freed := next(freeing)) is None:
+                            yield None
+                        if not host_freed:
+                            yield False
+                            return
+                        for item, vote in zip(page, votes):
+                            if vote != 2:
+                                heapq.heappush(keys, item)
+                        more = True
+                if (host if hosting else self.remaining) <= 0:
                     yield True
                     return
                 if not more and not progressed and not reindex:
@@ -589,7 +751,8 @@ class _VictimPlan:
                     break
 
 
-def _group_demand(cache: Any, limit: int, changed: bool) -> Tuple[int, bool, Optional[int]]:
+def _group_demand(cache: Any, limit: int, changed: bool, include_write_back: bool = False,
+                  stale: bool = False) -> Tuple[int, bool, Optional[int], bool]:
     import torch
     import torch.distributed as dist
 
@@ -597,11 +760,12 @@ def _group_demand(cache: Any, limit: int, changed: bool) -> Tuple[int, bool, Opt
     # Each stage reports excess against its own configured token limit.
     # Stage zero relays whether to vote. An unlimited stage may still
     # release the same prefix to satisfy a peer's finite limit.
-    election = -rank if _write_through(cache) else 1
-    status = torch.tensor([_excess(cache, limit), int(changed), election], dtype=torch.int64, device="cpu")
+    election = -rank if include_write_back or _write_through(cache) else 1
+    status = torch.tensor([_excess(cache, limit, include_write_back), int(changed), election, int(stale)],
+                          dtype=torch.int64, device="cpu")
     _reduce_victims(status, dist.ReduceOp.MAX)
-    excess, changed_flag, election = status.tolist()
-    return excess, bool(changed_flag), -election if election <= 0 else None
+    excess, changed_flag, election, stale_flag = status.tolist()
+    return excess, bool(changed_flag), -election if election <= 0 else None, bool(stale_flag)
 
 
 def _prepare_pipeline_vote(scheduler: Any, cache: Any) -> Callable[[], None]:
@@ -689,14 +853,14 @@ def _device_leaves(cache: Any) -> Any:
 def shrink_trim_cache(scheduler: Any) -> Optional[Any]:
     """The HiCache a memory-limit shrink can trim with agreed victims, if any.
 
-    Requires the condition evict_parallel_hicache needs: a write-through
-    cache whose device leaves the victim protocol tracks. The protocol
+    Requires the condition evict_parallel_hicache needs: device leaves the
+    victim protocol tracks, under either write policy. The protocol
     (DistributedHiCacheRetentionPatch, HICACHE_RANGE only) wraps inside the
     scheduler's idle-limit init, so it is installed before this runs. Older
     SGLang keeps the native leaf set, and the pool keeps the growth cap.
     """
     cache = parallel_trim_cache(scheduler)
-    if cache is None or not _write_through(cache):
+    if cache is None:
         return None
     return cache if isinstance(_device_leaves(cache), _DeviceLeaves) else None
 
@@ -704,8 +868,10 @@ def shrink_trim_cache(scheduler: Any) -> Optional[Any]:
 class _ShrinkTrim:
     """A memory-limit trim in progress, kept across idle passes."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, write_policy: str) -> None:
         self.limit = limit
+        # The HiCache write policy its victims were checked against.
+        self.write_policy = write_policy
         self.plan = _VictimPlan()
         self.stamp: Optional[Tuple[Any, ...]] = None
 
@@ -736,19 +902,31 @@ def evict_parallel_hicache(cache: Any, tokens: int) -> Optional[bool]:
     the retention path does, and returns None until the plan reaches a
     verdict; call again (any ``tokens``) to continue. The verdict comes from
     group votes, so every rank keeps or drops the trim on the same call.
-    A cache whose device leaves are not tracked evicts nothing.
+    A cache whose device leaves are not tracked evicts nothing. A write-back
+    trim evicts only victims every host can back up, first freeing the same
+    host leaves on every rank when some host is full. If any rank's write
+    policy changed since the trim started, every rank cancels it (False).
     """
     if not isinstance(_device_leaves(cache), _DeviceLeaves):
         return False
     trim = getattr(cache, "_kvcached_shrink_trim", None)
+    write_policy = cache.cache_controller.write_policy
     if trim is None:
         if tokens <= 0:
             return True
         size = cache.full_evictable_size() if hasattr(cache, "tree_core") else cache.evictable_size_
-        trim = cache._kvcached_shrink_trim = _ShrinkTrim(max(0, size - tokens))
+        trim = cache._kvcached_shrink_trim = _ShrinkTrim(max(0, size - tokens), write_policy)
     start = time.perf_counter()
     state = _shrink_state(cache)
-    demand, changed, proposer = _group_demand(cache, trim.limit, state != trim.stamp)
+    stale = _write_back(write_policy) != _write_back(trim.write_policy)
+    demand, changed, proposer, stale = _group_demand(cache, trim.limit, state != trim.stamp,
+                                                     include_write_back=True, stale=stale)
+    if stale:
+        # Native eviction follows the current policy, so a write-back victim
+        # with a host-only child would now be deleted, orphaning the child.
+        # Every rank drops the plan; a later shrink round starts a fresh one.
+        cache._kvcached_shrink_trim = None
+        return False
     result = trim.plan.poll(cache, demand, proposer, changed, start) if demand else True
     trim.stamp = _shrink_state(cache)
     if result is not None:
@@ -822,7 +1000,7 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         limit = get_prefix_cache_retention_limit()
         state = cache_state(limit) if reusable else None
         changed = state is None or state != stamp
-        demand, any_changed, proposer = _group_demand(cache, limit, changed)
+        demand, any_changed, proposer, _ = _group_demand(cache, limit, changed)
         if not demand:
             forget_plan()
             return True
