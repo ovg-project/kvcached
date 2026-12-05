@@ -38,6 +38,7 @@ def bare_pool():
     pool.enable_kv_cache_events = False
     pool._evictable_blocks = OrderedDict()
     pool.kv_cache_manager = types.SimpleNamespace(free=Mock())
+    pool._free_block_ids = pool.kv_cache_manager.free
     pool._block_id_to_key = {}
     return pool
 

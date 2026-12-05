@@ -20,7 +20,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional
 
-from kvcached.errors import QuarantinedResizeError, StateConsistencyError
+from kvcached.errors import MapQuarantinedError, QuarantinedResizeError, StateConsistencyError
 from kvcached.kv_geometry import check_page_geometry
 from kvcached.lifecycle import LifecyclePhase, LifecycleState
 from kvcached.locks import NoOpLock
@@ -512,11 +512,6 @@ class KVCacheManager:
             # Possibly reserve the first block as null block for padding tokens
             self._reserve_null_block()
 
-            pins = getattr(self, "permanent_block_ids", ())
-            if pins and not self._shutdown_requested.is_set():
-                with self._lock:
-                    if self._alloc_exact_impl(sorted(pins), apply_resize=False) is None:
-                        raise RuntimeError("Cannot back permanent state pages during initialization")
             if not self._shutdown_requested.is_set():
                 self.page_allocator.start_prealloc_thread()
         except Exception as e:
@@ -661,6 +656,8 @@ class KVCacheManager:
         last_reason: Optional[str] = None
         loop_count = 0
         alloc_attempts = 0
+        pins = sorted(b for b in getattr(self, "permanent_block_ids", ()) if b not in self.full_pages)
+        required = [0, *pins]
 
         def _log_wait(reason: str, available_before: int) -> None:
             nonlocal last_log_at, last_reason
@@ -705,13 +702,27 @@ class KVCacheManager:
         while not self._shutdown_requested.is_set():
             loop_count += 1
             available_before = self.available_size()
-            if available_before < 1:
+            if available_before < len(required):
                 _log_wait("no_effective_capacity", available_before)
                 time.sleep(0.01)
                 continue
 
             alloc_attempts += 1
-            null_block = self._alloc(1, _skip_wait=True)
+            if pins:
+                # Every plane's sentinel must survive a cold-start race. Claim
+                # them together so waiting instances do not hold partial grants.
+                with self._lock:
+                    null_block = self._alloc_exact_impl(required, apply_resize=False, initializing_null=True)
+                    if null_block is None:
+                        # Rollback may have retained this attempt's pages in the
+                        # private preallocation reserve. Return them before waiting.
+                        self.page_allocator.trim_selected(required)
+                        self._avail_physical_pages_cache = None
+                        state = self.page_allocator.get_transaction_state()
+                        if not set(required).isdisjoint(state["quarantined_page_ids"]):
+                            raise MapQuarantinedError("Required null page was quarantined during initialization")
+            else:
+                null_block = self._alloc(1, _skip_wait=True)
             if null_block is None:
                 # Another colocated engine may consume the last physical page
                 # between available_size() and alloc_page(), or alloc_page()
@@ -721,11 +732,11 @@ class KVCacheManager:
                           available_before)
                 time.sleep(0.01)
                 continue
-            if null_block != [0]:
+            if null_block != required:
                 logger.error(f"Failed to reserve null block, got {null_block}")
                 raise RuntimeError("Failed to reserve null block at index 0")
 
-            self.null_block = null_block
+            self.null_block = [0]
             elapsed = time.monotonic() - wait_started
             if loop_count > 1:
                 logger.info(
@@ -812,7 +823,8 @@ class KVCacheManager:
         self._avail_physical_pages_cache = None
 
     def _exact_claim_preflight(
-        self, block_ids: Iterable[int], *, apply_resize: bool, shared_budget: bool = False
+        self, block_ids: Iterable[int], *, apply_resize: bool, shared_budget: bool = False,
+        initializing_null: bool = False,
     ) -> Optional[tuple[List[int], Dict[int, List[int]], set[int]]]:
         requested: List[int] = []
         for value in block_ids:
@@ -828,7 +840,7 @@ class KVCacheManager:
             bound = getattr(self, "max_block_id", None)
             if bound is not None and block_id >= bound:
                 raise ValueError("Exact block ID exceeds the pool's logical ID bound")
-            if self.reserve_null_block and block_id == 0:
+            if self.reserve_null_block and block_id == 0 and not initializing_null:
                 raise ValueError("The null block cannot be allocated explicitly")
             page_id = block_id * self.block_mem_size // self.page_size
             start, end = InternalPage.get_block_range(
@@ -879,8 +891,9 @@ class KVCacheManager:
             return None
         return requested, grouped, reserved
 
-    def _alloc_exact_impl(self, block_ids: Iterable[int], *, apply_resize: bool = True) -> Optional[List[int]]:
-        claim = self._exact_claim_preflight(block_ids, apply_resize=apply_resize)
+    def _alloc_exact_impl(self, block_ids: Iterable[int], *, apply_resize: bool = True,
+                          initializing_null: bool = False) -> Optional[List[int]]:
+        claim = self._exact_claim_preflight(block_ids, apply_resize=apply_resize, initializing_null=initializing_null)
         if claim is None:
             return None
         requested, grouped, reserved = claim
