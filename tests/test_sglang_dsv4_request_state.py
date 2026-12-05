@@ -824,7 +824,8 @@ def test_scheduler_registers_state_shrink_and_shared_allowance(request_module, m
         def on_idle(self):
             pass
 
-    assert patches.SchedulerIdleLimitPatch().patch_idle_hook(SimpleNamespace(Scheduler=Scheduler))
+    scheduler_module = SimpleNamespace(Scheduler=Scheduler, SchedulerRequestReceiver=type("Receiver", (), {}))
+    assert patches.SchedulerIdleLimitPatch().patch_idle_hook(scheduler_module)
     scheduler: Any = Scheduler()
     assert scheduler._kvcached_control_managers == tuple(managers)
     assert groups == [(tuple(managers), False)]
