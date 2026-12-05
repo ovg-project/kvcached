@@ -115,13 +115,10 @@ class CoordinationTests(ContextTestCase):
         self.context.enter_context(mock.patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist}))
         self.context.enter_context(
             mock.patch.dict(
-                os.environ, {"KVCACHED_RANK_COORDINATION_ENABLE": "true", "ENABLE_KVCACHED": "true"}
+                os.environ, {"ENABLE_KVCACHED": "true"}
             )
         )
         self.context.enter_context(mock.patch.object(coord, "_PATCHED", False))
-        self.context.enter_context(
-            mock.patch.object(coord.importlib.metadata, "version", return_value="0.5.20")
-        )
 
         class Result(Enum):
             CONTINUE = auto()
@@ -223,7 +220,7 @@ class CoordinationTests(ContextTestCase):
                 return []
 
         class Scheduler:
-            _kvcached_native_pipeline: bool
+            _kvcached_coordinate_ranks: bool
             token_to_kv_pool_allocator: Any
             req_to_token_pool: Any
             available_slots: int
@@ -312,7 +309,9 @@ class CoordinationTests(ContextTestCase):
             return {"p": p if scheduler.available >= 16384 else None, "d": d}
 
         self.context.enter_context(mock.patch.object(coord, "preview", side_effect=preview))
-        self.assertEqual(coord.patch_rank_coordination(), ["rank-coordination"])
+        pipeline = importlib.import_module(package.__name__ + ".pipeline")
+        self.context.enter_context(mock.patch.object(pipeline, "select_rank_coordination", return_value=True))
+        self.assertTrue(coord.patch_rank_coordination(sys.modules["sglang.srt.managers.scheduler"]))
 
     def execute(
         self, capacities, actual=None, bypass=None, decode=None, configure=None, before_forward=None
@@ -356,7 +355,7 @@ class CoordinationTests(ContextTestCase):
     def test_native_pipeline_selects_and_runs_without_managed_collectives(self):
         scheduler = self.Scheduler(0, 65536, bypass=True)
         scheduler.ps.pp_size = 2
-        scheduler._kvcached_native_pipeline = True
+        scheduler._kvcached_coordinate_ranks = False
         running = self.Batch([Req("decode")])
         self.assertIs(scheduler.get_next_batch_to_run(running, None).batch_to_run, running)
         scheduler.run_batch(running)
@@ -412,7 +411,7 @@ class CoordinationTests(ContextTestCase):
         next_batch = self.Scheduler.get_next_batch_to_run
         run_batch = self.Scheduler.run_batch
         budget = self.Adder.rem_total_tokens
-        self.assertEqual(coord.patch_rank_coordination(), [])
+        self.assertTrue(coord.patch_rank_coordination(sys.modules["sglang.srt.managers.scheduler"]))
         self.assertIs(self.Scheduler.get_next_batch_to_run, next_batch)
         self.assertIs(self.Scheduler.run_batch, run_batch)
         self.assertIs(self.Adder.rem_total_tokens, budget)
@@ -601,33 +600,17 @@ class PurePlanTests(unittest.TestCase):
 
     def test_disabled_registration_is_noop(self):
         with (
-            mock.patch.dict(os.environ, {"KVCACHED_RANK_COORDINATION_ENABLE": "0"}),
+            mock.patch.dict(os.environ, {"ENABLE_KVCACHED": "0"}),
             mock.patch.object(coord, "_PATCHED", False),
         ):
-            self.assertEqual(coord.patch_rank_coordination(), [])
+            self.assertFalse(coord.patch_rank_coordination(None))
 
     def test_library_defaults_to_disabled_without_importing_sglang(self):
         with (
             mock.patch.dict(os.environ, {}, clear=True),
             mock.patch.object(coord, "_PATCHED", False),
-            mock.patch.object(coord.importlib.metadata, "version") as version,
         ):
-            self.assertEqual(coord.patch_rank_coordination(), [])
-            version.assert_not_called()
-
-    def test_unsupported_sglang_version_fails_before_registration(self):
-        for version in ("0.5.17", "0.5.19", "0.5.21"):
-            with (
-                self.subTest(version=version),
-                mock.patch.dict(
-                    os.environ, {"KVCACHED_RANK_COORDINATION_ENABLE": "1", "ENABLE_KVCACHED": "1"}
-                ),
-                mock.patch.object(coord, "_PATCHED", False),
-                mock.patch.object(coord.importlib.metadata, "version", return_value=version),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "requires SGLang 0.5.20"):
-                    coord.patch_rank_coordination()
-                self.assertFalse(coord._PATCHED)
+            self.assertFalse(coord.patch_rank_coordination(None))
 
 
 SOURCE = Path(os.environ.get("SGLANG_SOURCE", "__sglang_source_unavailable__"))
@@ -836,16 +819,11 @@ class NativeAdmissionTests(ContextTestCase):
         self.context.enter_context(mock.patch.dict(sys.modules, modules))
         self.context.enter_context(
             mock.patch.dict(
-                os.environ, {"KVCACHED_RANK_COORDINATION_ENABLE": "1", "ENABLE_KVCACHED": "1"}
+                os.environ, {"ENABLE_KVCACHED": "1"}
             )
         )
         self.context.enter_context(mock.patch.object(coord, "_PATCHED", False))
-        self.context.enter_context(
-            mock.patch.object(
-                coord.importlib.metadata, "version", return_value=getattr(self, "version", "0.5.20")
-            )
-        )
-        coord.patch_rank_coordination()
+        coord.patch_rank_coordination(sys.modules["sglang.srt.managers.scheduler"])
         self.native.PrefillAdder._account_prefill_cache_admission = noop
 
     def execute(

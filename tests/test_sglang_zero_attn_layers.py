@@ -387,8 +387,9 @@ def _make_allocator_module(monkeypatch, with_native=True):
     def _kernel(*args, **kwargs):
         pass
 
-    alloc_mod.alloc_extend_kernel = _kernel
-    alloc_mod.alloc_decode_kernel = _kernel
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_kernel, alloc_decode_kernel=_kernel)
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
     return alloc_mod
 
 

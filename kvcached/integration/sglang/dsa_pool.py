@@ -10,7 +10,10 @@ from itertools import count
 
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.version_utils import VersionAwarePatch, version_range
-from kvcached.utils import KVCachedConfigError
+
+
+def is_glm_dsa(model_config):
+    return getattr(getattr(model_config, "hf_config", None), "model_type", None) == "glm_moe_dsa"
 
 
 class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
@@ -33,16 +36,17 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
         native_buffers = native_pool._create_buffers
         native_index = native_pool._create_index_key_cache
 
-        def is_glm_dsa(owner):
-            config = getattr(owner, "model_config", None)
-            return getattr(getattr(config, "hf_config", None), "model_type", None) == "glm_moe_dsa"
-
         def use_native_dsa(owner):
-            if not is_glm_dsa(owner):
+            if not is_glm_dsa(getattr(owner, "model_config", None)):
                 return False
             import torch
 
             from kvcached.integration.sglang import interfaces
+            from kvcached.integration.sglang.scheduler.config import (
+                rank_coordination_fallback_reason,
+            )
+            from kvcached.integration.sglang.scheduler.rank_coordination import installed
+
             parallel = module.get_parallel()
             return (not str(owner.device).startswith("cuda") or bool(torch.version.hip)
                     or owner.is_draft_worker or not owner.spec_algorithm.is_none()
@@ -54,27 +58,18 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
                     or module.get_memory().enable_unified_cache_external_linker
                     or module.get_disagg().disaggregation_mode != "null"
                     or parallel.pp_size != 1 or parallel.attn_cp_size != 1
-                    or parallel.attn_dcp_size != 1 or parallel.attn_dp_size != 1)
+                    or parallel.attn_dcp_size != 1 or parallel.attn_dp_size != 1
+                    or (parallel.tp_size > 1 and (not installed() or rank_coordination_fallback_reason() is not None)))
 
         @wraps(build)
         def build_pool(owner, **kwargs):
-            if not enable_kvcached() or not is_glm_dsa(owner):
+            if not enable_kvcached() or not is_glm_dsa(getattr(owner, "model_config", None)):
                 return build(owner, **kwargs)
             if use_native_dsa(owner):
                 pool = build(owner, **kwargs)
                 if type(pool) is native_pool:
                     pool._kvcached_dsa_native_allocator = True
                 return pool
-            if module.get_parallel().tp_size > 1:
-                from kvcached.integration.sglang.scheduler.config import (
-                    enabled,
-                    validate_runtime_config,
-                )
-
-                if not enabled():
-                    raise KVCachedConfigError("Multi-rank resident DSA requires "
-                                              "KVCACHED_RANK_COORDINATION_ENABLE=1")
-                validate_runtime_config()
             with ExitStack() as cleanup:
                 token = active.set(cleanup)
                 try:
