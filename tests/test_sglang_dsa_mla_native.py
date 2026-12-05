@@ -5,9 +5,28 @@
 
 import gc
 import importlib.metadata
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from test_vmm_transaction import _compiled_vmm_ops
+
+
+def test_resident_dsa_native_builder():
+    _compiled_vmm_ops()
+    import torch
+
+    pytest.importorskip("sglang")
+    if torch.version.hip or importlib.metadata.version("sglang") != "0.5.20":
+        pytest.skip("Requires the released SGLang 0.5.20 CUDA DSA builder")
+    env = dict(os.environ, ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="true",
+               KVCACHED_PAGE_SIZE_MB="2",
+               KVCACHED_PAGE_PREALLOC_ENABLED="false", KVCACHED_IPC_NAME=f"dsa_native_{os.getpid()}")
+    env.pop("KVCACHED_CONTIGUOUS_LAYOUT", None)
+    subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_dsa_pool.py")],
+                   env=env, check=True, timeout=120)
 
 
 @pytest.mark.parametrize("elastic", [False, True], ids=["native", "elastic-mla"])
@@ -29,6 +48,7 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
 
     from kvcached import kv_cache_manager
     from kvcached.integration.sglang import interfaces
+    from kvcached.integration.sglang.dsa_allocator import DSAPagedTokenToKVPoolAllocator
     from kvcached.integration.sglang.dsa_backing import create_dsa_mla_backing
 
     args = ServerArgs(model_path="unused-native-pool-fixture")
@@ -79,7 +99,9 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
             enable_memory_saver=False, kv_cache_dim=cache_dim, skip_topk_layers=skip,
         )
         assert (backing is not None) == elastic
-        allocator = PagedTokenToKVPoolAllocator(size, page_size, dtype, device, pool, False)
+        allocator_args = (size, page_size, dtype, device, pool, shared)
+        allocator = (DSAPagedTokenToKVPoolAllocator(*allocator_args, backing=backing)
+                     if elastic else PagedTokenToKVPoolAllocator(*allocator_args))
         idle = free_hbm()
         pointers = [buf.data_ptr() for buf in pool.kv_buffer]
         for buf in pool.kv_buffer:
@@ -93,7 +115,7 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
         pages = loc[::page_size] // page_size
         ids = set(pages.tolist())
         if backing:
-            assert backing.acquire(ids)
+            assert backing.live == ids
         for i, (mla, index) in enumerate(zip(pool.kv_buffer, pool.index_key_cache.buffer)):
             mla[loc] = 11 + i
             if not skip[i]:
@@ -110,9 +132,11 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
             assert torch.all(mla[loc] == 11 + i).item()
             if not skip[i]:
                 assert torch.all(index[pages] == 33 + i).item()
-        allocator.free(loc[page_size:])
+        allocator.free_group_begin()
+        allocator.free_page_ids(pages[1:])
         if backing:
-            backing.release(ids - {pages[0].item()})
+            assert backing.live == ids
+        allocator.free_group_end()
         for i, mla in enumerate(pool.kv_buffer):
             assert torch.all(mla[loc[:page_size]] == 11 + i).item()
         retired_prefix = free_hbm()
@@ -120,16 +144,51 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
             # The manager's real quota leaves only the physical page holding
             # padding and the first prefix page. Retry the same native IDs.
             assert backing.manager.resize(backing.physical_page_bytes)
-            assert not backing.acquire(ids)
+            free_before = allocator.get_all_free_pages().sort().values
+            assert allocator.alloc(size // 4) is None
+            capacity, = allocator._kvcached_budget_counts()
+            assert 0 <= capacity < size // 4
+            assert allocator.available_size() == capacity
+            assert not allocator.check_decode_capacity(num_tokens=size // 4, tree_cache=None)
+            assert torch.equal(allocator.get_all_free_pages().sort().values, free_before)
             assert backing.live == {pages[0].item()}
             for i, mla in enumerate(pool.kv_buffer):
                 assert torch.all(mla[loc[:page_size]] == 11 + i).item()
             assert backing.manager.resize(backing.manager.mem_size)
-            assert backing.acquire(ids)
-            backing.release(ids - {pages[0].item()})
+            assert allocator.available_size() >= size // 4
+            # A rejected preparation may have borrowed the retained prefix's
+            # tail as well as allocating one new page. Roll back only the latter.
+            prefix = torch.tensor([1])
+            seq = prefix + page_size
+            with allocator._kvcached_budget_context((3 * page_size,)):
+                with allocator._kvcached_prepare_transaction() as prepared:
+                    tentative = allocator.alloc_extend(
+                        prefix.to(device), prefix, seq.to(device), seq, loc[:1], page_size)
+                    assert tentative is not None and len(prepared.pages) == 1
+                    assert allocator.available_size() == 2 * page_size
+                prepared.rollback()
+                assert allocator.available_size() == 3 * page_size
+            assert backing.live == {pages[0].item()}
+            assert not allocator.staged_pages
+            assert torch.equal(allocator.free_pages, free_before)
+            # Extend across one native page boundary. Decode once into the
+            # existing tail, then into a new page after filling that tail.
+            prefix = torch.tensor([page_size])
+            seq = prefix + page_size - 1
+            extension = allocator.alloc_extend(prefix.to(device), prefix, seq.to(device), seq,
+                                               loc[page_size - 1:page_size], page_size - 1)
+            assert extension is not None and len(backing.live) == 2
+            seq += 1
+            assert allocator.check_decode_capacity(num_tokens=page_size, tree_cache=None)
+            tail = allocator.alloc_decode(seq.to(device), seq, extension[-1:])
+            assert tail is not None and len(backing.live) == 2
+            seq += 1
+            assert allocator.check_decode_capacity(num_tokens=page_size, tree_cache=None)
+            new_page = allocator.alloc_decode(seq.to(device), seq, tail)
+            assert new_page is not None and len(backing.live) == 3
+            allocator.free(torch.cat((extension, tail, new_page)))
         allocator.free(loc[:page_size])
         if backing:
-            backing.release({pages[0].item()})
             assert not backing.live and not backing.refs
         if backing:
             backing.manager.trim()

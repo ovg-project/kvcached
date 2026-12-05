@@ -153,7 +153,8 @@ class _ElasticAllocatorMeta(ABCMeta):
             return True
         native_cls = getattr(cls, "_native_allocator_cls", None)
         return (native_cls is not None and isinstance(instance, native_cls)
-                and getattr(instance, "_kvcached_zero_attention", False) is True)
+                and (getattr(instance, "_kvcached_zero_attention", False) is True
+                     or getattr(instance, "_kvcached_native_dsa", False) is True))
 
 
 _SGLANG_BATCH_ALLOCATION = threading.local()
@@ -1046,6 +1047,11 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
         def _patched_profile_available_bytes(owner, pre_model_load_memory: int) -> int:
             if not enable_kvcached() or not _is_supported_gpu_device(owner.device):
                 return original_profile(owner, pre_model_load_memory)
+            # The resident DSA builder can delegate back to eager native
+            # storage. Size that pool against the memory actually free.
+            native_dsa = getattr(owner, "_kvcached_use_native_dsa", None)
+            if native_dsa is not None and native_dsa():
+                return original_profile(owner, pre_model_load_memory)
 
             if getattr(owner, "post_capture_kv_active", False):
                 raise RuntimeError(
@@ -1394,6 +1400,18 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
 
                 def __new__(cls, size=None, page_size=None, dtype=None,
                             device=None, kvcache=None, *args, **kwargs):
+                    if (cls._native_allocator_cls is not None
+                            and getattr(kvcache, "_kvcached_dsa_native_allocator", False) is True):
+                        return cls._native_allocator_cls(
+                            size, page_size, dtype, device, kvcache, *args, **kwargs)
+                    backing = getattr(kvcache, "_kvcached_dsa_mla_backing", None)
+                    if backing is not None:
+                        from kvcached.integration.sglang.dsa_allocator import (
+                            DSAPagedTokenToKVPoolAllocator,
+                        )
+
+                        return DSAPagedTokenToKVPoolAllocator(
+                            size, page_size, dtype, device, kvcache, *args, backing=backing, **kwargs)
                     if (cls._native_allocator_cls is not None
                             and _sglang_pool_has_zero_attention_layers(kvcache)):
                         # Zero-layer attention pool (e.g. pure Mamba2):
@@ -4563,7 +4581,9 @@ class _PrefixCacheShrinkReclaimer:
         full = _token_kv_managers(allocator, component="full")
         self.swa = any(manager is item for item in swa) and not any(manager is item for item in full)
         native = getattr(allocator, "logical_attn_allocator", allocator)
-        backings = [getattr(native, "_kvcached_dsv4_backing", None)]
+        self.dsa = getattr(native, "_kvcached_native_dsa", False) is True
+        backings = [getattr(native, "_kvcached_dsv4_backing", None),
+                    getattr(native, "_kvcached_dsa_mla_backing", None)]
         for name in ("_kvcached_dsv4_full_backings", "_kvcached_dsv4_swa_backings"):
             backings.extend(getattr(native, name, ()))
         self.native_backing = next((item for item in backings
@@ -4575,8 +4595,12 @@ class _PrefixCacheShrinkReclaimer:
 
     def _cache(self) -> Tuple[Any, Any, int]:
         cache = getattr(self._scheduler(), "tree_cache", None)
-        evictable = (getattr(cache, "swa_evictable_size", None) if self.swa else
-                     getattr(cache, "full_evictable_size", None) or getattr(cache, "evictable_size", None))
+        if self.dsa:
+            evictable = getattr(cache, "evictable_size", None)
+        elif self.swa:
+            evictable = getattr(cache, "swa_evictable_size", None)
+        else:
+            evictable = getattr(cache, "full_evictable_size", None) or getattr(cache, "evictable_size", None)
         manager = self.manager
         tokens_per_page = (manager.page_size // manager.block_mem_size
                            * max(1, int(getattr(cache, "page_size", 1) or 1)))
@@ -4673,6 +4697,7 @@ def _token_kv_managers(allocator: Any, *, component: Optional[str] = None) -> Li
     backings = [
         (getattr(allocator, "_kvcached_dsv4_backing", None), "swa"),
         (getattr(allocator, "_kvcached_dsv4_full_backing", None), "full"),
+        (getattr(allocator, "_kvcached_dsa_mla_backing", None), "full"),
     ]
     backings.extend((backing, "full") for backing in
                     getattr(allocator, "_kvcached_dsv4_full_backings", ()))
