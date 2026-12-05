@@ -160,6 +160,44 @@ def _exact_recovery_plan(pools: tuple[SWABacking, ...], pages: set[int],
     return [(manager, idle[:count]) for (manager, idle, _, _), count in zip(reclaim, counts) if count]
 
 
+def reclaim_for_exact_retry(pools: tuple[SWABacking, ...], pages: set[int]) -> bool:
+    room = pools[0].manager.page_allocator.get_avail_physical_bytes()
+    plan = _exact_recovery_plan(pools, pages, room)
+    if plan is None:
+        return False
+    for manager, idle in plan:
+        manager.trim_selected_reserves(idle)
+    # A first claim may already have released enough reserves. In that
+    # case the empty plan still requires refreshed receiver capacity.
+    for item in pools:
+        item.manager.invalidate_physical_capacity()
+    return True
+
+
+def shared_prefix_capacity(backings: tuple[SWABacking, ...], census: Any, native: int,
+                           capacity: int, missed: int, page_size: int) -> tuple[int, bool]:
+    # Idle reserves from any sibling can fund an exact retry, even
+    # when the indexer alone reports zero physical capacity.
+    reserves = any(item.manager.page_allocator.get_num_reserved_pages() for item in backings)
+    limit = min(len(census), (native if reserves else capacity) // page_size)
+    if not limit:
+        return 0, False
+    room = backings[0].manager.page_allocator.get_avail_physical_bytes()
+    sampled: dict[int, Any] = {}
+
+    def quote(length: int):
+        if length not in sampled:
+            sampled[length] = _exact_recovery_plan(backings, set(census[:length].tolist()), room)
+        return sampled[length]
+
+    # With selective reclamation smaller prefixes need at most as many
+    # new mappings and protect at most as many reserves. Probe a parked
+    # singleton once; expand the search only while requests can grow.
+    low = _largest_fitting_prefix(limit, lambda n: quote(n) is not None)
+    # Keep the miss until the request can map without an explicit trim.
+    return low, missed <= low and low == min(len(census), capacity // page_size) and quote(low) == []
+
+
 class _BackingMiss(Exception):
     pass
 
@@ -240,13 +278,7 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
         if id(child) not in placement_misses or len(pools) < 2:
             return
         if any(item.manager.page_allocator.get_num_reserved_pages() for item in pools):
-            room = pools[0].manager.page_allocator.get_avail_physical_bytes()
-            plan = _exact_recovery_plan(pools, pages, room)
-            if plan:
-                for manager, idle in plan:
-                    manager.trim_selected_reserves(idle)
-                for item in pools:
-                    item.manager.invalidate_physical_capacity()
+            reclaim_for_exact_retry(pools, pages)
 
     def remember_miss(child: Any, choices: tuple[int, ...]) -> None:
         placement_misses[id(child)] = choices
@@ -566,34 +598,13 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
                 failed = True
                 raise
 
-        def shared_prefix_capacity(census: Any, capacity: int, missed: int) -> tuple[int, bool]:
-            # Idle reserves from any sibling can fund an exact retry, even
-            # when the indexer alone reports zero physical capacity.
-            reserves = any(item.manager.page_allocator.get_num_reserved_pages() for item in child_backings)
-            limit = min(len(census), (native_available[id(child)]() if reserves else capacity) // page_size)
-            if not limit:
-                return 0, False
-            room = child_backings[0].manager.page_allocator.get_avail_physical_bytes()
-            sampled: dict[int, Any] = {}
-
-            def quote(length: int):
-                if length not in sampled:
-                    sampled[length] = _exact_recovery_plan(child_backings, set(census[:length].tolist()), room)
-                return sampled[length]
-
-            # With selective reclamation smaller prefixes need at most as many
-            # new mappings and protect at most as many reserves. Probe a parked
-            # singleton once; expand the search only while requests can grow.
-            low = _largest_fitting_prefix(limit, lambda n: quote(n) is not None)
-            # Keep the miss until the request can map without an explicit trim.
-            return low, missed <= low and low == min(len(census), capacity // page_size) and quote(low) == []
-
         def available_size() -> int:
             require_healthy()
             counts = budget.get()
             if counts is not None:
                 return max(0, min(native_available[id(child)](), counts[id(child)]))
-            capacity = min([native_available[id(child)](),
+            native = native_available[id(child)]()
+            capacity = min([native,
                             *((item.available_pages() + len(decode_reserved[id(child)])) * page_size
                               for item in child_backings)])
             missed = placement_misses.get(id(child))
@@ -602,7 +613,8 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
                     return 0
                 census = child.get_all_free_pages()
                 if len(child_backings) > 1:
-                    largest, recovered = shared_prefix_capacity(census, capacity, len(missed))
+                    largest, recovered = shared_prefix_capacity(
+                        child_backings, census, native, capacity, len(missed), page_size)
                     if recovered:
                         placement_misses.pop(id(child), None)
                     return largest * page_size

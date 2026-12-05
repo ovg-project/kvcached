@@ -3,6 +3,7 @@
 
 """Select MLA backing inside the native SGLang 0.5.20 resident DSA builder."""
 
+from contextlib import ExitStack
 from contextvars import ContextVar
 from functools import wraps
 from itertools import count
@@ -30,9 +31,10 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
         build = configurator._build_dsa_kv_pool
         if self._is_already_patched(build, "resident_dsa_mla"):
             return True
-        active = ContextVar("kvcached_resident_dsa_builder", default=False)
+        active: ContextVar[ExitStack | None] = ContextVar("kvcached_resident_dsa_builder", default=None)
         groups = count(30_000)
         native_buffers = native_pool._create_buffers
+        native_index = native_pool._create_index_key_cache
 
         def use_native_dsa(owner):
             if not is_glm_dsa(getattr(owner, "model_config", None)):
@@ -68,15 +70,36 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
                 if type(pool) is native_pool:
                     pool._kvcached_dsa_native_allocator = True
                 return pool
-            token = active.set(True)
-            try:
-                return build(owner, **kwargs)
-            finally:
-                active.reset(token)
+            with ExitStack() as cleanup:
+                token = active.set(cleanup)
+                try:
+                    pool = build(owner, **kwargs)
+                    backing = getattr(pool, "_kvcached_dsa_mla_backing", None)
+                    if backing is not None:
+                        backing.manager.page_allocator.start_prealloc_thread()
+                    cleanup.pop_all()
+                    return pool
+                finally:
+                    active.reset(token)
+
+        @wraps(native_index)
+        def create_index(pool):
+            cleanup = active.get()
+            if (cleanup is None or type(pool) is not native_pool
+                    or pool.index_kpool != 1 or pool.index_buf_size != pool.size):
+                return native_index(pool)
+            from kvcached.integration.sglang.dsa_backing import create_dsa_index_cache
+
+            cache, backing = create_dsa_index_cache(pool, next(groups))
+            pool._kvcached_dsa_index_backing = backing
+            if backing is not None:
+                cleanup.callback(backing.manager.shutdown)
+            return cache
 
         @wraps(native_buffers)
         def create(pool):
-            if not active.get() or type(pool) is not native_pool:
+            cleanup = active.get()
+            if cleanup is None or type(pool) is not native_pool:
                 return native_buffers(pool)
             from kvcached.integration.sglang import interfaces
             from kvcached.integration.sglang.dsa_backing import create_dsa_mla_backing
@@ -87,11 +110,13 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
             pool.kv_buffer, pool._kvcached_dsa_mla_backing = create_dsa_mla_backing(
                 size=pool.size, page_size=pool.page_size, cache_dim=pool.kv_cache_dim,
                 store_dtype=pool.store_dtype, layers=pool.layer_num, device=pool.device,
-                group_id=next(groups),
+                group_id=next(groups), defer_initial_preallocation=True,
             )
+            cleanup.callback(pool._kvcached_dsa_mla_backing.manager.shutdown)
 
         self._mark_as_patched(build_pool, "resident_dsa_mla")
         configurator._kvcached_use_native_dsa = use_native_dsa
         native_pool._create_buffers = create
+        native_pool._create_index_key_cache = create_index
         configurator._build_dsa_kv_pool = build_pool
         return True

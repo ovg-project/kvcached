@@ -23,7 +23,7 @@ from .prefill_transaction import (
     PrefillPrepareDeferred,
     PrefillScheduleSnapshot,
 )
-from .rank_plan import batch_signature, common_plan, preview, request_slot
+from .rank_plan import batch_signature, common_funded_rows, common_plan, preview, request_slot
 
 LOG = logging.getLogger(__name__)
 _ACTIVE: ContextVar[Any] = ContextVar("kvcached_rank_coordination", default=None)
@@ -248,6 +248,7 @@ class RankCoordinator:
             except Exception as exc:
                 release_error = f"{type(exc).__name__}: {exc}"
             self.exchange("pipeline_release", None, error=release_error)
+        self.start_state = value
         self.token_budget = None
         if counts is not None:
             local, count_error = None, None
@@ -438,13 +439,22 @@ class RankCoordinator:
         decision, decision_error = (None, None)
         if self.rank == 0:
             try:
-                decision = {"p": common_plan([s["p"] for s in states], "P")}
+                selected = common_plan([s["p"] for s in states], "P")
+                if selected is not None and "funding" in states[0]:
+                    rows = selected["rows"]
+                    count = common_funded_rows(len(rows), [s["funding"] for s in states])
+                    selected = dict(selected, rows=rows[:count]) if count else None
+                decision = {"p": selected}
             except Exception as exc:
                 decision_error = f"{type(exc).__name__}: {exc}"
         self.prefill_plan = self.exchange("decision", decision, error=decision_error)[0]["p"]
         self.planned = True
-        if any((s != states[0] for s in states[1:])):
+        if any(s["p"] != states[0]["p"] for s in states[1:]):
             self.report_restriction("preview", states, self.prefill_plan)
+        # A parked prefill may fit after native DSA frees are sorted. Only
+        # reorder at this shared boundary, with no pending decode reservation.
+        return (self.prefill_plan is None and any(s.get("free_order") == "changed" for s in states)
+                and all(s.get("free_order") in ("ready", "changed") for s in states))
 
     def selected(self, batch, *, error=None, stage="selected"):
         signature = None
@@ -696,7 +706,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
             getattr(self, "req_to_token_pool", None), "_kvcached_dsv4_request_state", None
         )
         try:
-            candidates, error = (None, None)
+            candidates: dict[str, Any] | None = None
+            error = None
             try:
                 if self.grammar_manager.has_waiting_grammars():
                     for req in self.grammar_manager.get_ready_grammar_requests():
@@ -750,15 +761,48 @@ def patch_rank_coordination(scheduler_module) -> bool:
                     demand_preview=shadow if allocator is not None or runtime.pp_size > 1 else None,
                     matches=preview_matches,
                 )
-                candidates = shadow(
-                    runtime.slot_budget,
-                    **{"new_slots": runtime.new_slot_budget} if runtime.new_slot_budget is not None else {},
-                )
+                def preview_slots() -> dict[str, Any]:
+                    return shadow(runtime.slot_budget,
+                                  **{"new_slots": runtime.new_slot_budget} if runtime.new_slot_budget is not None else {})
+
+                candidates = preview_slots()
+                backing: Any = getattr(self, "token_to_kv_pool_allocator", None)
+                order = getattr(backing, "_kvcached_prefill_order", None)
+                if order is not None and runtime.slot_budget and (self.waiting_queue or self.chunked_req is not None):
+                    first = self.chunked_req if self.chunked_req is not None else self.waiting_queue[0]
+                    admission = (runtime.start_state, str(first.rid), runtime.slot_budget, runtime.token_budget)
+                    candidates["free_order"] = order(admission)
             except RankConsensusError:
                 raise
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-            runtime.prepare(candidates, error=error)
+            restore = None
+            if runtime.prepare(candidates, error=error):
+                previous_budget = runtime.token_budget
+                improved = True
+                try:
+                    try:
+                        restore = backing._kvcached_stage_prefill_order(admission)
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                    # Use the same capacity policy as an actual sorted
+                    # allocation, including its allowance for future tokens.
+                    runtime.refresh_token_budget("prefill_sorted_capacity", error)
+                    improved = runtime.token_budget[0] > previous_budget[0]
+                    if improved:
+                        try:
+                            candidates = preview_slots()
+                            candidates["funding"] = backing._kvcached_prefill_funding(candidates["p"], self.tree_cache)
+                        except Exception as exc:
+                            error = f"{type(exc).__name__}: {exc}"
+                        runtime.prepare(candidates, error=error)
+                finally:
+                    if runtime.prefill_plan is None:
+                        if restore is not None:
+                            restore(no_gain=not improved)
+                            restore = None
+                        runtime.token_budget = previous_budget
+                        backing._kvcached_update_budget(previous_budget)
             if allocator is not None:
                 # If the row leases left too little room for even one token
                 # prefix, retry a smaller window when the next round starts.
@@ -770,7 +814,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
             attempt = PrefillScheduleSnapshot(self)
             runtime.prefill_attempt = attempt
             try:
-                return original_new(self, running_batch)
+                result = original_new(self, running_batch)
             except PrefillPrepareDeferred:
                 rollback_error = None
                 try:
@@ -778,9 +822,22 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 except Exception as exc:
                     rollback_error = f"{type(exc).__name__}: {exc}"
                 runtime.exchange("prepare_extend.schedule_rollback", True, error=rollback_error)
-                return empty_prefill(running_batch)
+                result = empty_prefill(running_batch)
             finally:
                 runtime.prefill_attempt = None
+            if restore is not None:
+                committed = getattr(result, "batch_to_run", result) is not None
+                runtime.agree("prefill_order.committed", committed)
+                if not committed:
+                    restore_error = None
+                    prior_quote = None
+                    try:
+                        prior_quote = restore(after_native=True)
+                    except Exception as exc:
+                        restore_error = f"{type(exc).__name__}: {exc}"
+                    runtime.refresh_token_budget("prefill_restored_capacity", restore_error)
+                    backing._kvcached_keep_prefill_rejection(prior_quote, admission, runtime.token_budget)
+            return result
         except RankConsensusError:
             try:
                 runtime.release_slots()
