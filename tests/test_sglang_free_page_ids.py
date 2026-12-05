@@ -206,8 +206,9 @@ def alloc_mod(monkeypatch, request):
     base = FakeLegacyBase if request.param == "legacy" else FakeModernBase
     module: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     module.BaseTokenToKVPoolAllocator = base
-    module.alloc_extend_kernel = _FakeKernel()
-    module.alloc_decode_kernel = _FakeKernel()
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_FakeKernel(), alloc_decode_kernel=_FakeKernel())
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
 
     patch = ElasticAllocatorPatch()
     assert patch.inject_elastic_allocator(module) is True
@@ -337,8 +338,9 @@ def test_modern_group_defers_a_copy_of_the_tensor(monkeypatch):
 
     module: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     module.BaseTokenToKVPoolAllocator = FakeModernBase
-    module.alloc_extend_kernel = _FakeKernel()
-    module.alloc_decode_kernel = _FakeKernel()
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_FakeKernel(), alloc_decode_kernel=_FakeKernel())
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
     patch = ElasticAllocatorPatch()
     assert patch.inject_elastic_paged_allocator(module) is True
 

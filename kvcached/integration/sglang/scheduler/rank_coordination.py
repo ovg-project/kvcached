@@ -10,7 +10,6 @@ before model forward, rather than pretending a preview reserved physical KV.
 from __future__ import annotations
 
 import functools
-import importlib.metadata
 import logging
 import os
 import time
@@ -548,21 +547,29 @@ def _runtime(scheduler):
     return runtime
 
 
-def patch_rank_coordination():
+def installed() -> bool:
+    return _PATCHED
+
+
+def patch_rank_coordination(scheduler_module) -> bool:
     global _PATCHED
-    if (
-        _PATCHED
-        or not _enabled("KVCACHED_RANK_COORDINATION_ENABLE")
-        or not _enabled("ENABLE_KVCACHED")
-    ):
-        return []
-    version = importlib.metadata.version("sglang")
-    if version not in {"0.5.20"}:
-        raise RuntimeError("rank coordination requires SGLang 0.5.20")
+    if _PATCHED:
+        return True
+    if not _enabled("ENABLE_KVCACHED"):
+        return False
     from sglang.srt.constrained.grammar_manager import GrammarManager
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
-    from sglang.srt.managers.scheduler import Scheduler
+
+    from .pipeline import patch_pipeline_progress, select_rank_coordination
+
+    Scheduler = scheduler_module.Scheduler
+    original_init = Scheduler.__init__
+
+    @functools.wraps(original_init)
+    def initialize(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        self._kvcached_coordinate_ranks = select_rank_coordination(self)
 
     original_next = Scheduler.get_next_batch_to_run
     original_new = Scheduler.get_new_batch_prefill
@@ -640,7 +647,7 @@ def patch_rank_coordination():
 
     @functools.wraps(original_next)
     def next_batch(self, running_batch, last_batch):
-        if getattr(self, "_kvcached_native_pipeline", False):
+        if not getattr(self, "_kvcached_coordinate_ranks", False):
             return original_next(self, running_batch, last_batch)
         progress = getattr(self, "_kvcached_pipeline_progress", None)
         if progress is not None:
@@ -1119,7 +1126,7 @@ def patch_rank_coordination():
 
     @functools.wraps(original_run)
     def run(self, batch, *args, **kwargs):
-        if getattr(self, "_kvcached_native_pipeline", False):
+        if not getattr(self, "_kvcached_coordinate_ranks", False):
             return original_run(self, batch, *args, **kwargs)
         runtime = _runtime(self)
         if runtime.size > 1:
@@ -1143,8 +1150,7 @@ def patch_rank_coordination():
         ScheduleBatch.prepare_for_decode, "prepare_decode"
     )
     Scheduler.run_batch = run
-    from .pipeline import patch_pipeline_progress
-
     patch_pipeline_progress(Scheduler)
+    Scheduler.__init__ = initialize
     _PATCHED = True
-    return ["rank-coordination"]
+    return True
