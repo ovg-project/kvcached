@@ -2168,6 +2168,9 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     enable_memory_saver: bool,
                     start_layer: Union[int, None] = None,
                     end_layer: Union[int, None] = None,
+                    use_dsa: bool = False,
+                    override_kv_cache_dim: Optional[int] = None,
+                    dcp_replicated: bool = False,
                     *args,
                     **kwargs,
                 ) -> None:
@@ -2192,19 +2195,14 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # MLA-specific attributes (mirroring MLATokenToKVPool).
                     self.kv_lora_rank = kv_lora_rank
                     self.qk_rope_head_dim = qk_rope_head_dim
-                    use_dsa = kwargs.get("use_dsa", False)
-                    override_kv_cache_dim = kwargs.get("override_kv_cache_dim", None)
                     self.use_dsa = use_dsa
-                    self.dsa_kv_cache_store_fp8 = (
-                        use_dsa
-                        and dtype == torch.float8_e4m3fn
-                        and override_kv_cache_dim is not None
-                    )
-                    self.kv_cache_dim = (
-                        override_kv_cache_dim
-                        if self.dsa_kv_cache_store_fp8
-                        else (kv_lora_rank + qk_rope_head_dim)
-                    )
+                    self.dcp_replicated = dcp_replicated
+                    if use_dsa and dtype == torch.float8_e4m3fn and override_kv_cache_dim is not None:
+                        self.dsa_kv_cache_store_fp8 = True
+                        self.kv_cache_dim = override_kv_cache_dim
+                    else:
+                        self.dsa_kv_cache_store_fp8 = False
+                        self.kv_cache_dim = kv_lora_rank + qk_rope_head_dim
                     # Attributes from parent that we skip but inherited methods may need
                     self.custom_mem_pool = None
 
