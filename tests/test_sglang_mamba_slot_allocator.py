@@ -114,6 +114,18 @@ def test_alloc_and_free_delegate_to_kvcached(allocator_cls):
     assert allocator.available_size() == 4
 
 
+def test_native_state_storage_slot_operations(allocator_cls):
+    pool = FakePool(4)
+    allocator = allocator_cls(4, "cpu", pool)
+    slots = allocator.alloc(3)
+    assert allocator.translate(slots) is slots
+    assert allocator.slots_fit(1)
+    assert not allocator.slots_fit(2)
+    allocator.free(slots, owned=True)
+    assert allocator.slots_fit(4)
+    assert_free_slot_ownership(allocator, pool)
+
+
 def test_group_allocation_returns_unused_slots(allocator_cls):
     pool = FakePool(4)
     manager = pool.kvcached_allocator

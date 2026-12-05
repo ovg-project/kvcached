@@ -160,7 +160,7 @@ _SGLANG_BATCH_ALLOCATION = threading.local()
 
 
 @contextlib.contextmanager
-def _sglang_batch_allocation_zone():
+def _sglang_batch_allocation_zone(session_handoffs: Optional[List[Callable[[], None]]] = None):
     """Mark the window in which an allocation miss is fatal to SGLang.
 
     SGLang's allocators report a miss by returning None, and every caller
@@ -181,14 +181,17 @@ def _sglang_batch_allocation_zone():
     """
     previous = getattr(_SGLANG_BATCH_ALLOCATION, "active", False)
     previous_journal = getattr(_SGLANG_BATCH_ALLOCATION, "journal", None)
+    previous_handoffs = getattr(_SGLANG_BATCH_ALLOCATION, "session_handoffs", None)
     journal: List[Tuple[Any, List[int]]] = []
     _SGLANG_BATCH_ALLOCATION.active = True
     _SGLANG_BATCH_ALLOCATION.journal = journal
+    _SGLANG_BATCH_ALLOCATION.session_handoffs = session_handoffs
     try:
         yield journal
     finally:
         _SGLANG_BATCH_ALLOCATION.active = previous
         _SGLANG_BATCH_ALLOCATION.journal = previous_journal
+        _SGLANG_BATCH_ALLOCATION.session_handoffs = previous_handoffs
 
 
 def _sglang_journal_blocks(manager: Any, block_ids: Any) -> None:
@@ -748,7 +751,9 @@ def _sglang_prefill_input_blocks(adder: Any, page_size: int) -> int:
     blocks = 0
     for req in getattr(adder, "can_run_list", ()):
         extend_range = getattr(req, "extend_range", None)
-        if extend_range is not None:
+        if getattr(req, "extend_end", None) is not None:
+            start, end = req.prefix_len, req.extend_end
+        elif extend_range is not None:
             start, end = extend_range.start, extend_range.end
         else:
             start = len(getattr(req, "prefix_indices", ()))
@@ -764,7 +769,10 @@ def _sglang_request_need_tokens(req: Any) -> int:
     fill = getattr(req, "full_untruncated_fill_ids", None)
     if fill is None:
         fill = getattr(req, "fill_ids", None) or getattr(req, "origin_input_ids", ()) or ()
-    prefix = getattr(req, "prefix_indices", None)
+    prefix_len = getattr(req, "prefix_len", None)
+    if prefix_len is None:
+        prefix = getattr(req, "prefix_indices", None)
+        prefix_len = len(prefix) if prefix is not None else 0
     params = getattr(req, "sampling_params", None)
     max_new = max(0, int(getattr(params, "max_new_tokens", 0) or 0)
                   - len(getattr(req, "output_ids", ()) or ()))
@@ -772,7 +780,7 @@ def _sglang_request_need_tokens(req: Any) -> int:
         from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
     except Exception:
         CLIP_MAX_NEW_TOKENS = 4096
-    return max(0, len(fill) - (len(prefix) if prefix is not None else 0)) + min(
+    return max(0, len(fill) - prefix_len) + min(
         max_new, int(CLIP_MAX_NEW_TOKENS))
 
 
@@ -884,6 +892,8 @@ def _release_prefill_allocations(
                 and mamba_allocator is not None):
             mamba_allocator.free(buffer[buffer != -1])
             kv.mamba_ping_pong_track_buffer = None
+            if hasattr(kv, "mamba_ping_pong_empty"):
+                kv.mamba_ping_pong_empty = None
             kv.mamba_next_track_idx = None
             kv.mamba_last_track_idx = None
         if not had_mamba and kv.holds_mamba and mamba_allocator is not None:
@@ -919,15 +929,23 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
     requeue: List[Any] = []
     for req in batch.reqs:
         if req is chunked_before:
-            prefix_len = len(req.prefix_indices)
-            req.set_extend_range(prefix_len, prefix_len)
+            if hasattr(req, "extend_end"):
+                req.extend_end = req.prefix_len
+            else:
+                prefix_len = len(req.prefix_indices)
+                req.set_extend_range(prefix_len, prefix_len)
             continue
-        receipt = getattr(req, "lock_receipt", None)
-        if receipt is None:
-            tree_cache.dec_lock_ref(req.last_node)
+        if hasattr(req, "lock"):
+            # 0.5.22+ binds the locked node and component receipts together.
+            tree_cache.unlock(req.lock)
+            req.lock = None
         else:
-            tree_cache.dec_lock_ref(req.last_node, receipt)
-            req.lock_receipt = type(receipt)()
+            receipt = getattr(req, "lock_receipt", None)
+            if receipt is None:
+                tree_cache.dec_lock_ref(req.last_node)
+            else:
+                tree_cache.dec_lock_ref(req.last_node, receipt)
+                req.lock_receipt = type(receipt)()
         kv = req.kv
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
@@ -936,10 +954,19 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
             mamba_allocator.free(kv.mamba_pool_idx.unsqueeze(-1))
             kv.mamba_pool_idx = None
         requeue.append(req)
-    if chunked_after is not None:
-        chunked_after.inflight_middle_chunks -= 1
-    scheduler.chunked_req = chunked_before
-    scheduler.waiting_queue[0:0] = requeue
+    if hasattr(scheduler, "chunked_reqs"):
+        from sglang.srt.managers.scheduler_components.request_list import move
+
+        # Since 1.0.0, each request has one owner (waiting, launched or
+        # chunked). Move it through the same lists native admission used.
+        move(requeue, scheduler.waiting_queue, at=0)
+        if chunked_before is not None and chunked_before not in scheduler.chunked_reqs:
+            move([chunked_before], scheduler.chunked_reqs)
+    else:
+        if chunked_after is not None:
+            chunked_after.inflight_middle_chunks -= 1
+        scheduler.chunked_req = chunked_before
+        scheduler.waiting_queue[0:0] = requeue
     if running_batch is not None:
         running_batch.batch_is_full = False
     return requeue
@@ -2489,6 +2516,8 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     envelope_layout: bool = False,
                     enable_gdn_replayssm_spec: bool = False,
                     enable_linear_replayssm_spec: bool = False,
+                    replayssm_request_ring: bool = False,
+                    allocate_intermediate_ssm: bool = True,
                 ) -> None:
                     import kvcached.integration.sglang.interfaces as kvi
 
@@ -2548,9 +2577,12 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     self.size = size
                     self.device = device
                     self.enable_linear_replayssm = False
+                    # The native pool enables the request ring only with ReplaySSM.
+                    self.replayssm_request_ring = False
                     self.linear_replayssm_cache_len = linear_replayssm_cache_len
                     self.replayssm_is_kda = False
                     self.replayssm_write_pos = None
+                    self.replayssm_spec_write_pos = None
                     # The native init leaves the spec-verify ring as None when
                     # the feature is off, and HybridReqToTokenPool.alloc on
                     # 0.5.16-0.5.19 reads it for every new request.
@@ -2616,18 +2648,14 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         if speculative_num_draft_tokens is not None:
                             conv_state_shape = cache_params.shape.conv
                             temporal_state_shape = cache_params.shape.temporal
-                            intermediate_ssm_state_cache = torch.zeros(
-                                size=(
-                                    num_mamba_layers,
-                                    spec_state_size + 1,
-                                    speculative_num_draft_tokens,
-                                    temporal_state_shape[0],
-                                    temporal_state_shape[1],
-                                    temporal_state_shape[2],
-                                ),
-                                dtype=cache_params.dtype.temporal,
-                                device="cuda",
-                            )
+                            intermediate_ssm_state_cache = None
+                            if allocate_intermediate_ssm:
+                                intermediate_ssm_state_cache = torch.zeros(
+                                    (num_mamba_layers, spec_state_size + 1,
+                                     speculative_num_draft_tokens, *temporal_state_shape),
+                                    dtype=cache_params.dtype.temporal,
+                                    device=device,
+                                )
                             intermediate_conv_window_cache = [
                                 torch.zeros(
                                     size=(
@@ -2638,7 +2666,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                                         conv_shape[1],
                                     ),
                                     dtype=cache_params.dtype.conv,
-                                    device="cuda",
+                                    device=device,
                                 )
                                 for conv_shape in conv_state_shape
                             ]
@@ -3018,6 +3046,13 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
             def schedulable_available_size(self) -> int:
                 return self.available_size()
 
+            def slots_fit(self, count: int) -> bool:
+                return self.schedulable_available_size() >= count
+
+            def translate(self, slot_ids):
+                # The elastic pool maps backing at these logical slot IDs.
+                return slot_ids
+
             def _do_alloc(self, need_size: int):
                 slots = self.mamba_pool.alloc(need_size)
                 if slots is None:
@@ -3037,7 +3072,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     _sglang_budget_move(self._budget_manager, -need_size)
                 return slots
 
-            def free(self, free_index) -> None:
+            def free(self, free_index, *, owned: bool = False) -> None:
                 if free_index.numel() == 0:
                     return
                 block_ids = free_index.tolist()
@@ -4036,7 +4071,31 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
             return False
         if self.patch_alloc_for_extend not in self.applicable_methods:
             return True
+        if self.defer_session_handoff in self.applicable_methods:
+            from wrapt.importer import when_imported
+
+            when_imported("sglang.srt.session.streaming_session")(self.defer_session_handoff)
         return self.patch_alloc_for_extend(batch_mod)
+
+    @version_range(">=0.5.22")
+    def defer_session_handoff(self, session_mod: types.ModuleType) -> None:
+        session = session_mod.StreamingSession
+        original = session.take
+        marker = "__kvcached_defer_session_take__"
+        if self._is_already_patched(original, marker):
+            return
+
+        @functools.wraps(original)
+        def take(owner, req):
+            pending = getattr(_SGLANG_BATCH_ALLOCATION, "session_handoffs", None)
+            if pending is None or not getattr(getattr(req, "session", None), "streaming", False):
+                return original(owner, req)
+            # A successful peer can still have its row rolled back. Keep the
+            # lock with this request until all ranks can publish the batch.
+            pending.append(functools.partial(original, owner, req))
+
+        self._mark_as_patched(take, marker)
+        session.take = take
 
     @version_range(">=0.5.20")
     def patch_alloc_for_extend(self, batch_mod: types.ModuleType) -> bool:
@@ -4060,7 +4119,8 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
             held = [_prefill_entry_state(req) for req in batch.reqs]
             local_miss: Optional[KVCachePoolExhausted] = None
             result = None
-            with _sglang_batch_allocation_zone() as journal:
+            handoffs: List[Callable[[], None]] = []
+            with _sglang_batch_allocation_zone(handoffs) as journal:
                 try:
                     result = original(batch)
                 except KVCachePoolExhausted as miss:
@@ -4075,6 +4135,8 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
                         _sglang_return_journaled_blocks(journal)
                         _release_prefill_allocations(pool, held)
                     raise SGLangPrefillCapacityMiss(batch, local_miss) from local_miss
+            for handoff in handoffs:
+                handoff()
             return result
 
         self._mark_as_patched(_patched_alloc_for_extend, marker)
