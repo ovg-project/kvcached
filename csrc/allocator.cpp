@@ -418,6 +418,18 @@ BudgetSnapshot FTensorAllocator::physical_budget_state() {
   return budget_ ? budget_->snapshot(budget_slot_) : BudgetSnapshot{};
 }
 
+std::optional<BudgetSnapshot>
+FTensorAllocator::startup_physical_budget_state() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_budget_locked_();
+  BudgetSnapshot state;
+  if (budget_ &&
+      budget_->recalibrate([this] { return sample_budget_capacity_(); },
+                           budget_slot_, &state))
+    return state;
+  return std::nullopt;
+}
+
 int64_t FTensorAllocator::available_physical_bytes() {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_budget_locked_();
@@ -726,8 +738,10 @@ void FTensorAllocator::reserve_targets_(
             receipt->release();
           throw;
         }
-        if (receipt)
+        if (receipt) {
+          grant->materialized(ftensor->page_size_);
           page->attach_budget(std::move(receipt));
+        }
         reserved.push_back(ReservedMapping{ftensor, offset, std::move(page)});
       }
     }

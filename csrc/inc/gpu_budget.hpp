@@ -126,6 +126,8 @@ struct BudgetSnapshot {
   uint64_t sync_acquire_ns = 0;
   uint64_t sync_wait_ns = 0;
   uint64_t sync_dead_owner_recoveries = 0;
+  // Bytes excluded from the budget published by a startup sample.
+  uint64_t unreflected_bytes = 0;
 };
 
 class GpuBudget;
@@ -155,6 +157,7 @@ public:
   BudgetGrant(const BudgetGrant &) = delete;
   BudgetGrant &operator=(const BudgetGrant &) = delete;
   std::unique_ptr<BudgetReceipt> take(uint64_t bytes);
+  void materialized(uint64_t bytes);
   void finish();
 
 private:
@@ -162,6 +165,7 @@ private:
   std::shared_ptr<GpuBudget> budget_;
   size_t slot_;
   uint64_t unused_;
+  uint64_t pending_ = 0;
   bool active_ = true;
 };
 
@@ -255,7 +259,8 @@ public:
   // ledger, so all pick the same victims. Nothing is stored: once that fits,
   // the plan asks for nothing.
   ReclaimPlan reclaim_plan(size_t slot);
-  bool recalibrate(const Sampler &sampler);
+  bool recalibrate(const Sampler &sampler, size_t slot = SIZE_MAX,
+                   BudgetSnapshot *startup = nullptr);
   void begin_mutation();
   void end_mutation();
   void refund(size_t slot, uint64_t bytes);
@@ -269,6 +274,7 @@ public:
 private:
   friend class BudgetGrant;
   struct Shared;
+  struct GrantLedger;
   struct Locked;
   struct LocalMutation {
     size_t depth = 0;
@@ -294,9 +300,12 @@ private:
   ReclaimPlan reclaim_locked(size_t instance, const Shared *data) const;
   void return_locked(size_t slot, uint64_t bytes);
   void flush_refunds(LocalMutation &local);
+  void attach_grant_ledger();
+  uint64_t pending_grants_locked(bool opaque) const;
   void accounting_test_hook(int stage);
   int fd_ = -1;
   Shared *shared_ = nullptr;
+  GrantLedger *grants_ = nullptr;
   std::string path_;
   int64_t pid_ = 0;
   uint64_t owner_ = 0;

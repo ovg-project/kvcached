@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <csignal>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -59,7 +60,7 @@ struct ExitBudgetCleanup {
     receipt.reset();
     budget.reset();
     unlink(path.c_str());
-    rmdir(directory.c_str());
+    std::filesystem::remove_all(directory);
   }
 };
 static ExitBudgetCleanup exit_cleanup;
@@ -397,12 +398,115 @@ static void check_retirement_crash(const std::string &path) {
                "conservative credit\n";
 }
 
+static void check_startup_grants(const std::string &path) {
+  constexpr uint64_t mib = 1024 * 1024;
+  auto worker = GpuBudget::connect(path, [] { return 4096 * mib; });
+  auto peer = GpuBudget::connect(path, [] { return 0; });
+  const auto a = worker->register_pool("startup", 0);
+  const auto b = peer->register_pool("neighbor", 0);
+  BudgetSnapshot state;
+  auto room = [&] { return state.budget_bytes - state.charged_bytes; };
+  auto resident = peer->grant(b, 2032 * mib);
+  auto pages = resident->take(2032 * mib);
+  resident->materialized(2032 * mib);
+  resident->finish();
+  assert(worker->recalibrate([] { return 2048 * mib; }, a, &state));
+  assert(room() == 2048 * mib);
+  pages->release();
+
+  auto mixed = peer->grant(b, 64 * mib);
+  auto mapped = mixed->take(16 * mib);
+  mixed->materialized(16 * mib);
+  assert(worker->recalibrate(
+      [&] {
+        peer->snapshot(
+            b); // read-only polling cannot invalidate the observation
+        return 64 * mib;
+      },
+      a, &state));
+  assert(room() == 16 * mib);
+  rejected([&] { peer->grant(b, 32 * mib); });
+  assert(worker->recalibrate([] { return 2048 * mib; }, a, &state));
+  assert(room() == 2000 * mib);
+  mixed->finish(); // unused credits never needed a CUDA allocation
+  std::unique_ptr<BudgetReceipt> raced;
+  unsigned samples = 0;
+  assert(worker->recalibrate(
+      [&] {
+        if (++samples > 1)
+          return 16 * mib;
+        mapped->release();
+        auto fresh = peer->grant(b, 16 * mib);
+        raced = fresh->take(16 * mib);
+        fresh->materialized(16 * mib);
+        fresh->finish();
+        return 32 * mib;
+      },
+      a, &state));
+  assert(room() ==
+         16 * mib); // same charge before/after, new pages during sample
+  raced->release();
+  assert(samples == 2);
+  assert(worker->recalibrate([] { return 2048 * mib; }));
+  auto in_flight = peer->grant(b, 64 * mib);
+  auto becoming_resident = in_flight->take(64 * mib);
+  samples = 0;
+  assert(worker->recalibrate(
+      [&] {
+        if (!samples++) {
+          in_flight->materialized(64 * mib);
+          in_flight->finish();
+        }
+        return 80 * mib;
+      },
+      a, &state));
+  assert(samples == 2 && room() == 80 * mib);
+  becoming_resident->release();
+
+  assert(worker->recalibrate([] { return 208 * mib; }));
+  auto overlapping = peer->grant(b, 128 * mib);
+  auto two_pages = overlapping->take(128 * mib);
+  const auto before = peer->snapshot(b).budget_bytes;
+  samples = 0;
+  assert(!worker->recalibrate(
+      [&] {
+        overlapping->materialized(64 * mib);
+        return ++samples == 1 ? 208 * mib : 80 * mib;
+      },
+      a, &state));
+  assert(samples == 2 && peer->snapshot(b).budget_bytes == before);
+  overlapping->finish();
+  assert(worker->recalibrate([] { return 80 * mib; }, a, &state));
+  assert(room() == 80 * mib);
+  two_pages->release();
+  // A participant without records in this extension is still admitted by
+  // the same v2 ledger. Use another link to isolate its auxiliary mapping.
+  const auto alias = path + "-legacy";
+  std::filesystem::create_hard_link(path, alias);
+  auto legacy = GpuBudget::connect(alias, [] { return 0; });
+  auto opaque = legacy->grant(legacy->register_pool("opaque", 0), 48 * mib);
+  assert(worker->recalibrate([] { return 64 * mib; }, a, &state));
+  assert(room() == 16 * mib);
+  opaque->finish();
+  const auto child = fork();
+  assert(child >= 0);
+  if (!child) {
+    auto dying = GpuBudget::connect(path, [] { return 0; });
+    auto abandoned = dying->grant(dying->register_pool("dying", 0), 16 * mib);
+    _exit(0);
+  }
+  child_ok(child);
+  assert(worker->recalibrate([] { return 80 * mib; }, a, &state));
+  assert(state.charged_bytes == 16 * mib && room() == 80 * mib);
+}
+
 int main() {
   const char *temp = std::getenv("TMPDIR");
   std::string dir =
       std::string(temp ? temp : "/tmp") + "/kvcached-budget-test-XXXXXX";
   assert(mkdtemp(dir.data()));
   const std::string path = dir + "/budget";
+  check_startup_grants(path);
   {
     auto budget = GpuBudget::connect(path, [] { return 6 * page; });
     auto same_gpu = GpuBudget::connect(path, []() -> uint64_t {
