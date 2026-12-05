@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with actual vLLM 0.29/0.30 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.31 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.")):
-    pytest.skip("requires the vLLM 0.29/0.30 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.")):
+    pytest.skip("requires the vLLM 0.29–0.31 view contract", allow_module_level=True)
 
 import torch
 from vllm.v1.core.kv_cache_utils import (

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.30, and 0.30 event support.
+"""Native hash semantics in vLLM 0.26 through 0.31, and 0.30/0.31 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -51,10 +51,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.30")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.31")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.30")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.31")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -72,8 +72,8 @@ def native_pool_factory(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False):
-        if events and not installed_version.startswith("0.30."):
-            pytest.skip("Elastic KV event checks target vLLM 0.30")
+        if events and not installed_version.startswith(("0.30.", "0.31.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30/0.31")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         target = types.ModuleType("_native_metadata_elastic_pool")
