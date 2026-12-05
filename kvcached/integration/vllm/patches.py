@@ -1362,21 +1362,6 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
-        generate = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
-        if generate is not None and detected_version and VersionRange(VLLM_DENSE_DSA_RANGE).contains(detected_version):
-            @wraps(generate)
-            def generate_with_dense_layout(kv_cache_configs):
-                config = generate(kv_cache_configs)
-                if enable_kvcached():
-                    from kvcached.integration.vllm.dense_dsa import scheduler_layout
-
-                    layout = scheduler_layout(kv_cache_configs)
-                    if layout is not None:
-                        config._kvcached_dense_layout = layout
-                return config
-
-            setattr(engine_mod, "generate_scheduler_kv_cache_config", generate_with_dense_layout)
-
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
@@ -1608,6 +1593,21 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
             thread = threading.Thread(target=watch, name="kvcached-limit-watch", daemon=True)
             self._kvcached_limit_watch = (stop, thread)
             thread.start()
+
+        generate = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
+        if generate is not None and detected_version and VersionRange(VLLM_DENSE_DSA_RANGE).contains(detected_version):
+            @wraps(generate)
+            def generate_with_dense_layout(kv_cache_configs):
+                config = generate(kv_cache_configs)
+                if enable_kvcached():
+                    from kvcached.integration.vllm.dense_dsa import scheduler_layout
+
+                    layout = scheduler_layout(kv_cache_configs)
+                    if layout is not None:
+                        config._kvcached_dense_layout = layout
+                return config
+
+            setattr(engine_mod, "generate_scheduler_kv_cache_config", generate_with_dense_layout)
 
         self._mark_as_patched(_patched_engine_init, "init")
         EngineCore.__init__ = _patched_engine_init  # type: ignore[assignment]
