@@ -501,3 +501,65 @@ def test_multiple_data_lines_are_joined_before_parsing():
         b'data: "abort"}]}\n\n')
     assert frontend_module._events_aborted(buffer)
     assert not buffer
+
+
+# --- Stream timeout ----------------------------------------------------------
+#
+# aiohttp's total timeout also covers reading the body, so the router's
+# 5-minute total cut off any stream that was still generating at 5 minutes.
+# A stream now times out only when the engine stops sending.
+
+import router as router_module  # noqa: E402
+
+
+@asynccontextmanager
+async def _engine_stream(gaps):
+    """A real engine that sends one event after each gap, in seconds."""
+
+    async def generate(request):
+        response = web.StreamResponse(
+            headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for i, gap in enumerate(gaps):
+            await asyncio.sleep(gap)
+            await response.write(f"data: {i}\n\n".encode())
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    app = web.Application()
+    app.router.add_post("/v1/completions", generate)
+    server = TestServer(app)
+    await server.start_server()
+    router = LLMRouter(
+        {"models": {"m": {"endpoint": {"host": "127.0.0.1",
+                                       "port": server.port}}}},
+        sleep_manager=SleepManager(SleepConfig(),
+                                   traffic_monitor=TrafficMonitor()),
+        traffic_monitor=TrafficMonitor(),
+    )
+    try:
+        yield router
+    finally:
+        await router.close()
+        await server.close()
+
+
+async def test_a_stream_may_outlast_the_request_timeout(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    # 0.9 s in all, but never quiet for 0.3 s.
+    async with _engine_stream([0.03] * 30) as router:
+        stream = await router.route_request("m", {"model": "m", "stream": True})
+        body = b"".join([c async for c in stream.content.iter_chunked(1024)])
+        await stream.aclose()
+
+    assert body.endswith(b"data: 29\n\ndata: [DONE]\n\n")
+
+
+async def test_a_quiet_stream_still_times_out(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    async with _engine_stream([0, 1.0]) as router:
+        stream = await router.route_request("m", {"model": "m", "stream": True})
+        with pytest.raises(asyncio.TimeoutError):
+            async for _ in stream.content.iter_chunked(1024):
+                pass
+        await stream.aclose(success=False)

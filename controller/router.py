@@ -13,6 +13,10 @@ from kvcached.utils import get_kvcached_logger
 
 logger = get_kvcached_logger()
 
+# How long the router waits on an engine: for the whole request, or for each
+# read of a streaming response.
+REQUEST_TIMEOUT_SECONDS = 300
+
 
 @dataclass
 class Endpoint:
@@ -277,13 +281,15 @@ class LLMRouter:
         try:
             url = f"{endpoint.base_url}{endpoint_path}"
 
-            # Add timeout configuration
-            timeout = aiohttp.ClientTimeout(total=300)  # 5 minutes
-
             # Check if this is a streaming request
             is_streaming = request_data.get('stream', False)
 
             if is_streaming:
+                # A total timeout also covers the body and would cut off a
+                # stream that is still generating. Stop only when it goes quiet.
+                timeout = aiohttp.ClientTimeout(
+                    sock_connect=REQUEST_TIMEOUT_SECONDS,
+                    sock_read=REQUEST_TIMEOUT_SECONDS)
                 # For streaming requests, return the response object directly
                 response = await self.session.post(url,
                                                    json=request_data,
@@ -310,6 +316,7 @@ class LLMRouter:
                 raise UpstreamError(response.status, body, content_type)
 
             # For non-streaming requests, handle as before
+            timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
             async with self.session.post(url,
                                          json=request_data,
                                          timeout=timeout) as response:
