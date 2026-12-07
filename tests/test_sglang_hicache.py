@@ -365,6 +365,37 @@ def test_host_pools_that_would_assume_dense_rows_are_rejected(monkeypatch, kerne
         own_backup(InterleavedKVPool())
 
 
+@pytest.mark.parametrize("patch_cls, version", [
+    (hicache.HiCacheLegacyMLARefusalPatch, "0.5.13"),
+    (hicache.HiCacheLegacyMLARefusalPatch, "0.5.15"),
+    (hicache.HiCacheMLARefusalPatch, "0.5.17"),
+])
+def test_interleaved_mla_is_refused_without_the_strided_backup(monkeypatch, patch_cls,
+                                                                version):
+    created = []
+
+    class MLATokenToKVPoolHost:
+        def __init__(self, device_pool, host_to_device_ratio):
+            created.append(device_pool)
+
+    module: Any = types.ModuleType(patch_cls.target_module)
+    module.MLATokenToKVPoolHost = MLATokenToKVPoolHost
+    patch = patch_cls()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda library: version)
+    monkeypatch.setattr(hicache, "enable_kvcached", lambda: True)
+    assert patch.apply(module)
+
+    base = torch.randn(TOKENS, LAYERS, 1, DIM)
+    interleaved = types.SimpleNamespace(kv_buffer=[base[:, layer] for layer in range(LAYERS)],
+                                        kvcached_allocator=object())
+    with pytest.raises(KVCachedConfigError, match="SGLang >= 0.5.18"):
+        MLATokenToKVPoolHost(interleaved, 2.0)
+    dense = types.SimpleNamespace(kv_buffer=[base[:, layer].clone() for layer in range(LAYERS)],
+                                  kvcached_allocator=object())
+    MLATokenToKVPoolHost(dense, host_to_device_ratio=2.0)
+    assert created == [dense]
+
+
 @pytest.mark.parametrize("buffer_name", ["k_buffer", "kv_buffer"])
 @pytest.mark.parametrize("capacity, expected", [(100, 100), (1000, 1000), (2000, 1000)])
 def test_host_memory_is_split_by_logical_pool_size(buffer_name, capacity, expected):
