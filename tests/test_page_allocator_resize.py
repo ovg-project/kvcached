@@ -183,11 +183,14 @@ def test_real_policy_preserves_resize_execution(pools, phase):
     counters = dict(manager._operation_counters)
     manager._avail_physical_pages_cache = 321
     policies: tuple[dict[str, Any], ...] = (
-        {"priority": 9}, {"min_bytes": PAGE}, {"headroom_bytes": PAGE})
+        {"priority": 9}, {"min_bytes": PAGE}, {"headroom_bytes": PAGE},
+        {"allow_running_reclaim": False})
     for policy in policies:
         assert control.set_instance_controls(**policy)["accepted"]
         apply(manager)
         after = control.get_instance_memory_limit()["gpus"][0]
+        if "allow_running_reclaim" in policy:
+            assert after["allow_running_reclaim"] is False
         assert after["limit_revision"] == before["limit_revision"]
         assert after["convergence"] == before["convergence"]
         assert after["published"] == before["published"]
