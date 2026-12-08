@@ -18,7 +18,6 @@ from kvcached.kv_geometry import (
     check_page_geometry,
     has_zero_capacity_pages,
     select_page_size,
-    whole_blocks_in_pages,
 )
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
@@ -78,7 +77,7 @@ class CacheGeometry:
     def allocatable_blocks(self, backing_blocks: int) -> int:
         """Whole blocks available to requests after reserving the null block."""
         pages = backing_blocks * self.page_bytes // self.physical_page_size
-        whole = whole_blocks_in_pages(pages, self.page_bytes, self.physical_page_size)
+        whole = pages * self.physical_page_size // self.page_bytes
         return max(0, whole - 1)
 
 

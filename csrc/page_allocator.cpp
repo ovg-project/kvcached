@@ -565,6 +565,23 @@ int64_t PageAllocator::get_num_free_pages() const {
   return num_free_pages_.load(std::memory_order_relaxed);
 }
 
+std::vector<page_id_t>
+PageAllocator::allocatable_page_ids(int64_t limit) const {
+  std::lock_guard<std::mutex> guard(lock_);
+  if (transaction_failed_.load(std::memory_order_acquire)) {
+    throw StateConsistencyError(transaction_error_);
+  }
+  std::vector<page_id_t> ids;
+  for (const auto *list :
+       {&reserved_page_list_, &free_page_list_, &reclaimed_page_list_}) {
+    auto count = list->size();
+    if (limit >= 0)
+      count = std::min(count, static_cast<size_t>(limit) - ids.size());
+    ids.insert(ids.end(), list->begin(), list->begin() + count);
+  }
+  return ids;
+}
+
 int64_t
 PageAllocator::get_allocatable_block_capacity(int64_t block_mem_size,
                                               int64_t new_page_limit,

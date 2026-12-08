@@ -43,7 +43,7 @@ def _brute_zero_capacity(unit, page_size):
 
 @pytest.mark.parametrize("logical,unit,expected", [
     (0, 64 * 1152, 0), (17, 64 * 1152, 29),
-    (129, 64 * 1152, 143), (256, 64 * 1152, 285),
+    (129, 64 * 1152, 143), (256, 64 * 1152, 256),
     (257, 32 * 1152, 285), (33, 65536, 64),
 ])
 def test_backing_blocks_cover_physical_rounding_and_packing(logical, unit, expected):
@@ -56,10 +56,8 @@ def test_backing_capacity_matches_native_page_ranges():
             for logical in (1, 2, 7, 31):
                 backing = backing_blocks_for_capacity(logical, unit, page)
                 pages = backing * unit // page
-                capacities = [end - start for start, end in
-                              (_block_range(pid, page, unit) for pid in range(pages))]
-                assert sum(capacities) >= logical
-                assert sum(capacities[:-1]) < logical
+                assert pages * page // unit >= logical
+                assert (pages - 1) * page // unit < logical
                 assert (backing - 1) * unit // page < pages
 
 
@@ -125,15 +123,13 @@ def test_check_page_geometry_messages():
     assert check_page_geometry(4 * MIB, 6 * MIB, 1024) is None
     assert check_page_geometry(6 * MIB, 10 * MIB, 1536) is None
 
-    msg = check_page_geometry(3211264, 4 * MIB, 784)
-    assert msg is not None
-    assert "does not tile" in msg and "--block-size 1024" in msg
+    assert check_page_geometry(3211264, 4 * MIB, 784) is None
     msg = check_page_geometry(3211264, 2 * MIB, 784)
     assert msg is not None
     assert "larger than the page" in msg
     assert "KVCACHED_PAGE_SIZE_MB=4 with --block-size 1024" in msg
     # Without the token count the advice falls back to a page size.
-    msg = check_page_geometry(3211264, 4 * MIB)
+    msg = check_page_geometry(3211264, 2 * MIB)
     assert msg is not None and "KVCACHED_PAGE_SIZE_MB=" in msg
 
 
@@ -148,12 +144,12 @@ def _stub_extension(monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
 
-def test_manager_rejects_zero_capacity_geometry(monkeypatch):
+def test_manager_rejects_block_larger_than_page(monkeypatch):
     _stub_extension(monkeypatch)
     import kvcached.kv_cache_manager as kcm
     from kvcached.utils import KVCachedConfigError
 
-    monkeypatch.setattr(kcm, "PAGE_SIZE", 4 * MIB)
+    monkeypatch.setattr(kcm, "PAGE_SIZE", 2 * MIB)
     allocator = mock.Mock()
     monkeypatch.setattr(kcm, "PageAllocator", allocator)
     with pytest.raises(KVCachedConfigError, match="--block-size 1024"):
@@ -187,7 +183,7 @@ def test_manager_rejects_logical_capacity_beyond_block_id_bound(monkeypatch):
 
 @pytest.mark.parametrize("block_bytes,page_bytes,backing,bound,expected_bytes", [
     (73728, 2 * MIB, 285, 256, 18 * MIB),  # MLA exhaustion geometry
-    (73728, 2 * MIB, 57, 29, 2 * MIB),  # last ID straddles the boundary
+    (73728, 2 * MIB, 57, 29, 4 * MIB),  # last ID straddles the boundary
     (73728, 2 * MIB, 57, 30, 4 * MIB),  # next page has one usable block
     (65536, 2 * MIB, 96, 32, 2 * MIB),  # exact page boundary
     (3 * MIB, 12 * MIB, 8, 2, 12 * MIB),  # padded Mamba slots

@@ -102,6 +102,8 @@ public:
 
   // Status queries
   int64_t get_num_free_pages() const;
+  std::vector<page_id_t> allocatable_page_ids(int64_t limit = -1) const;
+  void trigger_preallocation();
   // Capacity of reserved pages, then the next new_page_limit free pages in
   // alloc_page() order, clipped to max_block_id when nonnegative. This is a
   // snapshot, not a physical-memory grant.
@@ -172,7 +174,6 @@ private:
   int64_t trim_impl(int64_t max_pages, const std::vector<page_id_t> *eligible);
   PageState get_page_state_unlocked() const;
   void update_memory_usage_unlocked();
-  void trigger_preallocation();
   void start_prealloc_thread_internal();
   void stop_prealloc_thread_internal();
   bool should_use_worker_ipc() const;

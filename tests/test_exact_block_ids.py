@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+from kvcached.cross_page import CrossPageLayout, block_pages
+
 
 class UnsafeMapping(RuntimeError):
     pass
@@ -114,8 +116,10 @@ def make_manager():
                  'functools': functools, 'nullcontext': nullcontext}
     exec(compile(ast.fix_missing_locations(module), str(source), 'exec'), namespace)
     manager = namespace['KVCacheManager']()
+    namespace['block_pages'] = block_pages
     manager._lock = RLock()
     manager._virtual_num_blocks = 32
+    manager._logical_allocated_blocks = 0
     manager.reserve_null_block = True
     manager.block_mem_size = 4
     manager.page_size = 16
@@ -269,12 +273,98 @@ def test_invalid_request_is_rejected_before_mapping(ids, error):
     assert not manager.avail_pages
 
 
-def test_geometry_rejects_a_boundary_crossing_block_before_mapping():
+def test_cross_page_claim_maps_both_pages_and_rolls_back_a_partial_miss():
     manager = make_manager()
     manager.block_mem_size = 6
-    with pytest.raises(ValueError, match='boundary'):
-        manager.alloc_exact([2])  # bytes 12..17 cross a 16-byte page.
-    assert manager.page_allocator.calls == []
+    manager._cross_page = CrossPageLayout(6, 16, 32)
+    manager.page_allocator.fail_page = 1
+    assert manager.alloc_exact([2]) is None  # bytes 12..17
+    assert manager.page_allocator.released == [0]
+    assert not manager.avail_pages and not manager._cross_page.live
+    manager.page_allocator.fail_page = None
+    assert manager.alloc_exact([2]) == [2]
+    assert not manager.can_alloc_exact([2])
+    assert manager._cross_page.pins(0) == manager._cross_page.pins(1) == 1
+
+
+def test_cross_page_placement_skips_an_unusable_page_under_one_grant():
+    manager = make_manager()
+    layout = CrossPageLayout(3, 4, 12)
+    manager.full_pages[0] = Page(0)
+    manager.page_allocator.allocatable_page_ids = lambda limit=None: [4, 5][:limit]
+    assert layout.choose(manager, 1, 1) == [7]
+    assert sum(map(len, layout.growth(manager, 1))) == 1
+    manager.page_allocator.allocatable_page_ids = lambda limit=None: [1, 2][:limit]
+    assert layout.demand(manager, 3, 0) == 2
+    assert layout.demand(manager, 3, 1) == 1
+
+
+def test_cross_page_prefill_fits_on_one_partial_page():
+    manager = make_manager()
+    layout = CrossPageLayout(3, 16, 24)
+    for pid, free in ((0, [1]), (1, [6]), (2, [11, 12, 13])):
+        page_for(manager, pid, free)
+    assert layout.choose(manager, 3, 0) == [11, 12, 13]
+    assert layout.choose(manager, 3, 0, packed=True) == [1, 6, 11]
+
+
+def test_cross_page_capacity_prices_adjacent_grants_together():
+    manager = make_manager()
+    layout = CrossPageLayout(5, 8, 20)
+    manager.full_pages = dict.fromkeys([0, 1, 10, 11])
+    layout.live.update([1, 17])
+    free = [12, 2, 3, 4, 5, 6, 7, 8, 9]
+    manager.page_allocator.allocatable_page_ids = lambda limit=None: free[:limit]
+    assert sum(map(len, layout.growth(manager, 2))) >= 3
+    assert len(layout.choose(manager, 3, 2)) == 3
+    assert layout.demand(manager, 3, 0) == 2
+
+
+def test_cross_page_spends_one_grant_even_with_more_headroom():
+    manager = make_manager()
+    layout = CrossPageLayout(3, 4, 13_336)
+    manager.full_pages = dict.fromkeys([0, 1])
+    layout.live.add(1)
+    free = [5, 6, 2, 3, 4, *range(7, 10_002)]
+    limits = []
+
+    def snapshot(limit=None):
+        limits.append(limit)
+        return free[:limit]
+
+    manager.page_allocator.allocatable_page_ids = snapshot
+    assert sum(map(len, layout.growth(manager, 1))) == 2
+    assert layout.choose(manager, 2, 7) == [3, 2]
+    assert layout.demand(manager, 2, 0) == 1
+    assert None not in limits and max(limits) <= 16
+    free[:] = [4, 2]
+    manager.page_allocator.reserved_pages = 1
+    assert layout.choose(manager, 1, 1) == [3]
+    assert layout.demand(manager, 1, 1) == 0
+
+
+def test_cross_page_fragmented_capacity_attains_the_shared_edge_bound():
+    manager = make_manager()
+    layout = CrossPageLayout(3, 4, 4_000)
+    manager.full_pages = dict.fromkeys(range(0, 3_000, 3))
+    free = [p for p in range(3_000) if p not in manager.full_pages]
+    manager.page_allocator.allocatable_page_ids = lambda limit=None: free[:limit]
+    assert sum(map(len, layout.growth(manager, 200))) == 300
+    assert layout._last_search is None
+
+
+def test_cross_page_reserve_and_whole_slot_are_used_first():
+    manager = make_manager()
+    layout = CrossPageLayout(3, 4, 12)
+    manager.full_pages = dict.fromkeys([0, 1])
+    layout.live.add(1)
+    manager.page_allocator.allocatable_page_ids = lambda limit=None: [5, 2][:limit]
+    manager.page_allocator.reserved_pages = 1
+    assert layout.choose(manager, 1, 2) == [7]
+    assert layout.demand(manager, 1, 1) == 0
+    manager.page_allocator.allocatable_page_ids = lambda limit=None: [2][:limit]
+    manager.page_allocator.reserved_pages = 0
+    assert layout.choose(manager, 1, 1) == [3]
 
 
 def test_claim_preserves_requested_order_and_other_allocations():

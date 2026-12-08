@@ -586,7 +586,7 @@ def test_non_qsa_plan_keeps_native_capacity_despite_model_hint(monkeypatch):
     assert hooks.update_kv_cache_capacity(engine, config) is config
 
 
-def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
+def test_qsa_admission_and_auto_fit_include_spanning_blocks(monkeypatch):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
@@ -606,13 +606,12 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     assert patch.patch_engine_init(hooks)
     geometry = adapter.cache_geometry(config)
     assert geometry.page_bytes == 1_081_344
-    assert geometry.allocatable_blocks(128) == 95
+    assert geometry.allocatable_blocks(128) == 127
 
-    # One null and one request-private ring leave 94 token blocks.
-    limit = 94 * 1024
+    # One null and one request-private ring leave 126 token blocks.
+    limit = 126 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
     args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    assert kv_cache_utils.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
     engine.model_config.original_max_model_len = -1
@@ -622,11 +621,11 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     scheduler = generate_scheduler_kv_cache_config(configs)
     hooks.update_kv_cache_capacity(engine, scheduler)
     assert scheduler.num_blocks == 128
-    expected = dataclasses.replace(scheduler, num_blocks=95)
+    expected = dataclasses.replace(scheduler, num_blocks=127)
     assert engine.cache_config.kv_cache_size_tokens == kv_cache_utils.get_kv_cache_capacity(engine, expected)[0]
     engine.model_config.max_model_len = 1024
     hooks.update_kv_cache_capacity(engine, scheduler)
-    assert engine.cache_config.kv_cache_max_concurrency == 47.5
+    assert engine.cache_config.kv_cache_max_concurrency == 63.5
     engine.model_config.max_model_len = limit
     engine.model_config.original_max_model_len = limit
     assert hooks.get_kv_cache_configs(*args)[0].num_blocks == 128

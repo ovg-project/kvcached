@@ -755,6 +755,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("reset_free_page_order",
            &kvcached::page_allocator_reset_free_page_order)
       .def("get_num_free_pages", &kvcached::page_allocator_get_num_free_pages)
+      .def("allocatable_page_ids",
+           &kvcached::PageAllocator::allocatable_page_ids,
+           py::arg("limit") = -1)
+      .def("request_preallocation",
+           &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",
            &kvcached::PageAllocator::get_allocatable_block_capacity,
            py::arg("block_mem_size"), py::arg("new_page_limit"),

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
+from kvcached.cross_page import block_pages
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
@@ -1081,9 +1082,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     return 0
                 victims = self._page_eviction.victims(
                     len(self._evictable_blocks), max_pages=pages)
-                evicted = len({self._page_eviction.page_id(bid) for bid in victims})
+                touched = {p for bid in victims for p in self._page_eviction.pages_for(bid)}
                 self._evict_block_ids(victims)
-                return evicted
+                return sum(n == 0 for n in self.kv_cache_manager.get_page_occupancy(list(touched)).values())
 
             def get_new_blocks(
                 self, num_blocks: int
@@ -3544,12 +3545,12 @@ def _kvcached_target_pages(scheduler: Any, kv: Any, running: list) -> list:
             for block_id in group:
                 if block_id <= 0:
                     continue  # the null block
-                page = block_id * kv.block_mem_size // kv.page_size
-                blocks.setdefault(page, set()).add(block_id)
                 references[block_id] = references.get(block_id, 0) + 1
-                page_owners = owners.setdefault(page, [])
-                if not page_owners or page_owners[-1] is not request:
-                    page_owners.append(request)
+                for page in block_pages(block_id, kv.block_mem_size, kv.page_size):
+                    blocks.setdefault(page, set()).add(block_id)
+                    page_owners = owners.setdefault(page, [])
+                    if not page_owners or page_owners[-1] is not request:
+                        page_owners.append(request)
     occupancy = occupancy_of(list(blocks))
     # Waiting remote loads and deferred frees can hold additional references
     # to a running request's blocks. Occupancy alone cannot prove they empty.

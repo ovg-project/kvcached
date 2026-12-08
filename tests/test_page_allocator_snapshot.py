@@ -14,6 +14,39 @@ if not torch.cuda.is_available():
 from kvcached.vmm_ops import PageAllocator  # noqa: E402
 
 
+def test_manager_keeps_both_pages_until_last_cross_page_block_is_freed(monkeypatch):
+    from kvcached import kv_cache_manager as kcm, vmm_ops
+
+    mib = 1024 * 1024
+    page = 2 * mib
+    block = 3 * page // 4
+    name = f"cross-page-{os.getpid()}"
+    monkeypatch.setattr(kcm, "DEFAULT_IPC_NAME", name)
+    monkeypatch.setattr(kcm, "CONTIGUOUS_LAYOUT", True)
+    vmm_ops.init_kvcached("cuda:0", page, True, name)
+    try:
+        data = vmm_ops.create_kv_tensors(3 * page, 1, "cuda:0", 1, 1, 0, True, page)[0].view(torch.uint8).reshape(-1)
+        manager = kcm.KVCacheManager(4, 1, block, 1, page_size=page, num_kv_buffers=1,
+                                     reserve_null_block=True, enable_page_prealloc=False)
+        try:
+            manager.wait_ready(timeout=10)
+            ids = manager.alloc(3)
+            assert ids is not None and set(ids) == {1, 2, 3}
+            data[block] = 11
+            data[2 * block - 1] = 22
+            manager.free([2, 3])
+            assert manager.get_page_occupancy([0, 1, 2]) == {0: 2, 1: 1, 2: 0}
+            assert data[block].item() == 11 and data[2 * block - 1].item() == 22
+            manager.free([1])
+            assert manager.page_allocator.get_num_inuse_pages() == 1
+            assert manager.alloc_exact([1]) == [1]
+            manager.free([1])
+        finally:
+            manager.shutdown()
+    finally:
+        vmm_ops.shutdown_kvcached()
+
+
 def test_allocatable_block_capacity_uses_actual_page_ids(tmp_path):
     mib = 1024 * 1024
     allocator = PageAllocator(
