@@ -82,9 +82,9 @@ def _start():
             # the captured native worker bootstrap, which would load model weights.
             initializer = Scheduler.__init__
             closure = dict(zip(initializer.__code__.co_freevars, initializer.__closure__ or ()))
-            with patch.object(closure["original_init"], "cell_contents", start_worker), patch.object(
-                pipeline, "sum_pipeline_counts", side_effect=lambda _, local, **kw: 2 * local
-            ):
+            with pytest.MonkeyPatch.context() as worker:
+                worker.setattr(closure["original_init"], "cell_contents", start_worker)
+                worker.setattr(pipeline, "sum_pipeline_counts", lambda _, local, **kw: 2 * local)
                 scheduler = Scheduler(NS(hf_config=model), pages)
             assert not hasattr(scheduler, "ps")
             assert scheduler._kvcached_coordinate_ranks
