@@ -95,7 +95,7 @@ def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
     def physical_ids(page):
         rows = list(storage.flat.view(layers, pages, -1)[:, page].unbind())
         rows.extend(plane[page * page_size:(page + 1) * page_size] for plane in planes)
-        physical = set()
+        physical: set[int] = set()
         for row in rows:
             start = row.data_ptr() - storage.raw_pages.data_ptr()
             physical.update(range(start // storage.physical, (start + row.nbytes - 1) // storage.physical + 1))
