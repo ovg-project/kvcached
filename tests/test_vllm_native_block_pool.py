@@ -132,7 +132,7 @@ def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_fac
     monkeypatch.setattr(kv_cache_manager, "get_kv_cache_coordinator", lambda **kw: coordinator)
     config = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[])
     manager = Manager(config, max_model_len=4096, scheduler_block_size=1024, hash_block_size=1024, watermark=0.5)
-    assert manager.watermark_blocks == 48
+    assert manager.watermark_blocks == 47  # floor(0.5 * 95 allocatable blocks)
 
 
 def test_qsa_ring_keeps_one_private_block_until_request_free(native_pool_factory):

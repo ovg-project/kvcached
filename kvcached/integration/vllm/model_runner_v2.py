@@ -75,9 +75,28 @@ class CacheGeometry:
     def cell_size(self) -> int:
         return self.page_bytes // self.block_size
 
-    def usable_blocks(self, backing_blocks: int) -> int:
+    def allocatable_blocks(self, backing_blocks: int) -> int:
+        """Whole blocks available to requests after reserving the null block."""
         pages = backing_blocks * self.page_bytes // self.physical_page_size
-        return whole_blocks_in_pages(pages, self.page_bytes, self.physical_page_size)
+        whole = whole_blocks_in_pages(pages, self.page_bytes, self.physical_page_size)
+        return max(0, whole - 1)
+
+
+def _cache_specs(config):
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    for group in config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            yield from spec.kv_cache_specs.values()
+        else:
+            yield spec
+
+
+def has_qsa_ring(config) -> bool:
+    from vllm.v1.kv_cache_interface import CircularBufferSpec
+
+    return any(type(spec) is CircularBufferSpec for spec in _cache_specs(config))
 
 
 def cache_geometry(config: Any) -> CacheGeometry:
@@ -88,15 +107,9 @@ def cache_geometry(config: Any) -> CacheGeometry:
         MambaSpec,
         MLAAttentionSpec,
         SlidingWindowSpec,
-        UniformTypeKVCacheSpecs,
     )
 
-    specs = []
-    for group in config.kv_cache_groups:
-        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-            specs.extend(group.kv_cache_spec.kv_cache_specs.values())
-        else:
-            specs.append(group.kv_cache_spec)
+    specs = list(_cache_specs(config))
     # Specialized subclasses can have different manager ownership semantics;
     # inheritance alone does not qualify them for the elastic block pool.
     token_attention_specs = (FullAttentionSpec, SlidingWindowSpec, MLAAttentionSpec)
@@ -152,15 +165,15 @@ def cache_geometry(config: Any) -> CacheGeometry:
     page_size = get_page_size_for_block(page_bytes, PAGE_SIZE)
     # QSA packs the compressed index beside main K/V. Only the final
     # descriptors give the size of a block in the elastic pool.
-    has_qsa_ring = CircularBufferSpec in {type(spec) for spec in specs}
-    if (has_qsa_ring
+    qsa_ring = has_qsa_ring(config)
+    if (qsa_ring
             and os.getenv("KVCACHED_PAGE_SIZE_MB") is None
             and has_zero_capacity_pages(page_bytes, page_size)):
         page_size = select_page_size(page_bytes)
     geometry_error = check_page_geometry(page_bytes, page_size, block_size)
     if geometry_error is not None:
         raise KVCachedConfigError(geometry_error)
-    return CacheGeometry(block_size, page_bytes, num_pools, page_size, has_qsa_ring)
+    return CacheGeometry(block_size, page_bytes, num_pools, page_size, qsa_ring)
 
 
 def create_cache_manager(num_blocks, geometry):
@@ -181,7 +194,7 @@ def patch_qsa_watermark(manager_cls) -> None:
     @wraps(original)
     def initialize(self, *args, **kwargs):
         original(self, *args, **kwargs)
-        capacity = getattr(self.block_pool, "_qsa_whole_blocks", None)
+        capacity = getattr(self.block_pool, "_qsa_allocatable_blocks", None)
         if capacity is not None and self.watermark_blocks:
             watermark = parameters.bind(self, *args, **kwargs).arguments["watermark"]
             self.watermark_blocks = int(watermark * capacity)
@@ -203,7 +216,7 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
     # after a page boundary still address the original native views.
     groups = [config.kv_cache_groups for config in configs]
     budgets = [
-        (geometry.usable_blocks(config.num_blocks) - 1) * geometry.page_bytes * geometry.num_pools
+        geometry.allocatable_blocks(config.num_blocks) * geometry.page_bytes * geometry.num_pools
         for geometry, config in zip(geometries, configs)
     ]
     if min(budgets) <= 0:

@@ -426,6 +426,7 @@ def test_engine_checks_qsa_worker_plans(monkeypatch, vllm_modules, version, pp, 
         model_config=types.SimpleNamespace(hf_text_config=types.SimpleNamespace(indexer_compress_ratio=4)),
         parallel_config=types.SimpleNamespace(pipeline_parallel_size=pp),
     )
+    monkeypatch.setattr(model_runner_v2, "has_qsa_ring", lambda config: config is configs[1])
     validate = mock.Mock()
     monkeypatch.setattr(model_runner_v2, "validate_qsa_cache_plan", validate)
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)

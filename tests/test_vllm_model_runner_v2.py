@@ -567,6 +567,25 @@ def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens
     assert torch.all(index.kv_cache[1] == 2)
 
 
+def test_non_qsa_plan_keeps_native_capacity_despite_model_hint(monkeypatch):
+    from kvcached.integration.vllm import patches
+
+    config = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[])
+    engine = types.SimpleNamespace(model_config=types.SimpleNamespace(
+        hf_text_config=types.SimpleNamespace(indexer_compress_ratio=4)))
+    hooks = types.SimpleNamespace(
+        EngineCore=type("EngineCore", (), {}),
+        get_kv_cache_configs=lambda *args: [config],
+        update_kv_cache_capacity=lambda engine, plan: plan,
+    )
+    patch = patches.EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patch.patch_engine_init(hooks)
+    assert hooks.get_kv_cache_configs(engine, [], []) == [config]
+    assert hooks.update_kv_cache_capacity(engine, config) is config
+
+
 def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
@@ -576,7 +595,6 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     from kvcached.integration.vllm import patches
 
     engine, specs, config, _, _ = make_qsa_plan(KVCacheLayout.BLNHC, 1024, 0, 128)
-    engine.model_config.hf_text_config = types.SimpleNamespace(indexer_compress_ratio=4)
     hooks = types.SimpleNamespace(
         EngineCore=type("EngineCore", (), {}),
         get_kv_cache_configs=kv_cache_utils.get_kv_cache_configs,
@@ -588,7 +606,7 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     assert patch.patch_engine_init(hooks)
     geometry = adapter.cache_geometry(config)
     assert geometry.page_bytes == 1_081_344
-    assert geometry.usable_blocks(128) == 96
+    assert geometry.allocatable_blocks(128) == 95
 
     # One null and one request-private ring leave 94 token blocks.
     limit = 94 * 1024

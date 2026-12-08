@@ -52,11 +52,6 @@ if TYPE_CHECKING:
 logger = get_kvcached_logger()
 
 
-def _uses_qsa(config: Any) -> bool:
-    text = getattr(getattr(config, "model_config", None), "hf_text_config", None)
-    return bool(getattr(text, "indexer_compress_ratio", None))
-
-
 def _worker_physical_release_barrier(worker: Any) -> bool:
     """Finish earlier worker RPCs and their CUDA work before retiring pages."""
     import torch
@@ -748,8 +743,8 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         "Elastic KV cache events require vLLM 0.30.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
-                self._qsa_whole_blocks = (
-                    mrv2_geometry.usable_blocks(num_gpu_blocks)
+                self._qsa_allocatable_blocks = (
+                    mrv2_geometry.allocatable_blocks(num_gpu_blocks)
                     if mrv2_geometry is not None and mrv2_geometry.has_qsa_ring else None
                 )
                 # Request.block_hashes are computed at hash_block_size, which
@@ -1261,7 +1256,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 manager.post_demand(manager.demand_pages(need))
 
             def get_usage(self) -> float:
-                capacity = self.num_gpu_blocks if self._qsa_whole_blocks is None else self._qsa_whole_blocks - 1
+                capacity = self.num_gpu_blocks if self._qsa_allocatable_blocks is None else self._qsa_allocatable_blocks
                 return 1.0 - (self.get_num_free_blocks() / capacity)
 
             def take_events(
@@ -1332,12 +1327,16 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         planner = getattr(engine_mod, "get_kv_cache_configs", None)
         if planner is not None and VersionRange(VLLM_MRV2_RANGE).contains(detected_version or "0"):
+            from kvcached.integration.vllm.model_runner_v2 import (
+                cache_geometry,
+                has_qsa_ring,
+                validate_qsa_cache_plan,
+            )
+
             @wraps(planner)
             def plan_caches(vllm_config, *args, **kwargs):
                 configs = planner(vllm_config, *args, **kwargs)
-                if enable_kvcached() and _uses_qsa(vllm_config):
-                    from kvcached.integration.vllm.model_runner_v2 import validate_qsa_cache_plan
-
+                if enable_kvcached() and any(has_qsa_ring(config) for config in configs):
                     validate_qsa_cache_plan(vllm_config, configs)
                 return configs
 
@@ -1347,13 +1346,11 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
             if report is not None:
                 @wraps(report)
                 def report_capacity(vllm_config, kv_cache_config):
-                    if enable_kvcached() and _uses_qsa(vllm_config):
+                    if enable_kvcached() and has_qsa_ring(kv_cache_config):
                         from dataclasses import replace
 
-                        from kvcached.integration.vllm.model_runner_v2 import cache_geometry
-
-                        usable = cache_geometry(kv_cache_config).usable_blocks(kv_cache_config.num_blocks)
-                        kv_cache_config = replace(kv_cache_config, num_blocks=usable - 1)
+                        capacity = cache_geometry(kv_cache_config).allocatable_blocks(kv_cache_config.num_blocks)
+                        kv_cache_config = replace(kv_cache_config, num_blocks=capacity)
                     return report(vllm_config, kv_cache_config)
 
                 setattr(engine_mod, "update_kv_cache_capacity", report_capacity)
@@ -3441,7 +3438,9 @@ class HybridBlockSizeAlignPatch(VersionAwarePatch, BasePatch):
             if enable_kvcached():
                 # QSA packs more than main K/V and constrains the token block
                 # by its raw-key ring. Preserve the block chosen by vLLM.
-                if not _uses_qsa(vllm_config):
+                # Cache descriptors do not exist yet at this stage.
+                text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+                if not getattr(text, "indexer_compress_ratio", None):
                     _align_block_size_to_kvcached_page(vllm_config.cache_config, logger)
             return result
 
