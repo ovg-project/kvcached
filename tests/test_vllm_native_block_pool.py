@@ -107,9 +107,9 @@ def request():
 
 
 def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_factory, monkeypatch):
-    from packaging.specifiers import Specifier
+    from kvcached.integration.vllm.patches import VLLM_MANAGER_GROUP_VERSION
 
-    if not Specifier("==0.35.0rc0").contains(distribution_version("vllm")):
+    if not VLLM_MANAGER_GROUP_VERSION.contains(distribution_version("vllm")):
         pytest.skip("requires QSA Model Runner V2")
     from vllm.v1.core import kv_cache_manager
     from vllm.v1.kv_cache_interface import KVCacheConfig
