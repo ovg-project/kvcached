@@ -431,9 +431,8 @@ def qsa_initializer(cls):
             raise KVCachedConfigError("QSA capacity must contain whole full-KV pages")
         if options.get("full_kv_pool_class") not in (None, ElasticMHATokenToKVPool):
             raise KVCachedConfigError("QSA index backing requires the elastic MHA full-KV pool")
-        method = options.get("quant_method")
-        options["full_kv_pool_class"] = (_fp4_qsa_pool(QSAFullKVPool, options)
-                                         if getattr(method, "name", None) == "fp4_e4m3_block16" else QSAFullKVPool)
+        fp4 = getattr(options.get("quant_method"), "name", None) == "fp4_e4m3_block16"
+        options["full_kv_pool_class"] = _fp4_qsa_pool(QSAFullKVPool, options) if fp4 else QSAFullKVPool
         with _CompressedAllocation(pool, options) as allocation:
             original(pool, **options)
         backing = allocation.backing
@@ -441,6 +440,10 @@ def qsa_initializer(cls):
             raise KVCachedConfigError("SGLang did not bind the expected QSA compressed index")
         pool.full_kv_pool.kvcached_allocator.bind_block_backing(backing)
         pool._kvcached_qsa_index = backing
+        if fp4:
+            # HybridLinearKVPool otherwise reads and dequantizes the entire V
+            # plane to size Triton scratch, including rows without physical KV.
+            pool.get_v_head_dim = pool.full_kv_pool.get_v_head_dim
         # HybridLinearKVPool copies only full KV and Mamba. RDMA buffer
         # registration also assumes the entire advertised VA is mapped.
         for name in ("get_cpu_copy", "load_cpu_copy", "move_kv_cache", "get_qsa_compressed_state_buf_infos"):
