@@ -4628,7 +4628,12 @@ def _frees_are_deferred(allocator: Any) -> bool:
 
 def _evict_shrink_tokens(cache: Any, tokens: int, *, swa: bool) -> None:
     params = _sglang_evict_params_cls()
-    if swa:
+    if swa and hasattr(cache, "window_evictable_size"):
+        from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+
+        window = window_sub_pool_of(cache.token_to_kv_pool_allocator)
+        evict_prefix_cache(cache, params(window_num_tokens={window: tokens}))
+    elif swa:
         evict_prefix_cache(cache, params(num_tokens=0, swa_num_tokens=tokens))
     else:
         evict_prefix_cache(cache, params(num_tokens=tokens))
@@ -4676,8 +4681,16 @@ class _PrefixCacheShrinkReclaimer:
 
     def _cache(self) -> Tuple[Any, Any, int]:
         cache = getattr(self._scheduler(), "tree_cache", None)
-        evictable = (getattr(cache, "swa_evictable_size", None) if self.swa else
-                     getattr(cache, "full_evictable_size", None) or getattr(cache, "evictable_size", None))
+        evictable: Optional[Callable[[], int]]
+        if self.swa and cache is not None and hasattr(cache, "window_evictable_size"):
+            from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+
+            window = window_sub_pool_of(cache.token_to_kv_pool_allocator)
+            evictable = functools.partial(cache.window_evictable_size, window)
+        elif self.swa:
+            evictable = getattr(cache, "swa_evictable_size", None)
+        else:
+            evictable = getattr(cache, "full_evictable_size", None) or getattr(cache, "evictable_size", None)
         manager = self.manager
         tokens_per_page = (manager.page_size // manager.block_mem_size
                            * max(1, int(getattr(cache, "page_size", 1) or 1)))
