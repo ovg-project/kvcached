@@ -56,6 +56,8 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         "SGLangLegacyVirtualKVCapacityPatch"
     )
     virtual_index = patch_names.index("SGLangVirtualKVCapacityPatch")
+    assert patch_versions["QSAIndexPatch"] == "==0.5.20"
+    assert patch_names.index("ElasticHybridLinearKVPoolPatch") < patch_names.index("QSAIndexPatch") < virtual_index
     assert patch_names.index("ElasticAllocatorPatch") < patch_names.index(
         "ElasticSWAAllocatorPatch"
     )
@@ -88,7 +90,7 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
     )
     assert (
         patch_versions["SGLangLegacyVirtualKVCapacityPatch"]
-        == ">=0.5.11,<0.5.16"
+        == ">=0.5.13,<0.5.16"
     )
     assert patch_versions["SGLangVirtualKVCapacityPatch"] == ">=0.5.16"
 

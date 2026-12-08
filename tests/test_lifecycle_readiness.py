@@ -432,6 +432,7 @@ def test_cancelled_post_init_settles_readiness(monkeypatch, cancel_during_reserv
 def test_state_pins_are_claimed_before_background_preallocation(monkeypatch, success):
     manager = _bare_manager()
     manager.permanent_block_ids = frozenset({7})
+    manager._reserve_padding_together = True
     manager.reserve_null_block = True
     manager.full_pages = {}
     monkeypatch.setattr(manager, "available_size", lambda: 2)
@@ -458,6 +459,61 @@ def test_state_pins_are_claimed_before_background_preallocation(monkeypatch, suc
         with pytest.raises(kcm.MapQuarantinedError, match="Required null page"):
             manager.wait_ready(timeout=0)
         assert "start_prealloc_thread" not in manager.page_allocator.calls
+
+
+@pytest.mark.parametrize("quarantined", [True, False])
+def test_companion_null_page_retries_only_recoverable_misses(monkeypatch, quarantined):
+    manager = _bare_manager()
+    manager.permanent_block_ids = frozenset({7})
+    manager.reserve_null_block = True
+    manager.full_pages = {}
+    monkeypatch.setattr(kcm, "broadcast_kv_tensors_created", lambda *a, **kw: True)
+    monkeypatch.setattr(manager, "available_size", lambda: 1)
+    attempts = []
+
+    def alloc(size, *, _skip_wait):
+        attempts.append(size)
+        return None if len(attempts) == 1 else [0]
+
+    monkeypatch.setattr(manager, "_alloc", alloc)
+    monkeypatch.setattr(manager, "_alloc_exact_impl", lambda ids, *, apply_resize: ids)
+    monkeypatch.setattr(manager.page_allocator, "get_transaction_state",
+                        lambda: {"quarantined_page_ids": [0] if quarantined else []}, raising=False)
+    thread = _run_post_init(manager)
+    thread.join(timeout=5)
+    if quarantined:
+        with pytest.raises(kcm.MapQuarantinedError, match="Required null page"):
+            manager.wait_ready(timeout=0)
+        assert attempts == [1]
+    else:
+        manager.wait_ready(timeout=0)
+        assert attempts == [1, 1]
+
+
+def test_companion_pin_shortfall_fails_readiness(monkeypatch):
+    manager = _bare_manager()
+    manager.permanent_block_ids = frozenset({7})
+    manager.reserve_null_block = True
+    manager.full_pages = {}
+    monkeypatch.setattr(kcm, "broadcast_kv_tensors_created", lambda *a, **kw: True)
+    monkeypatch.setattr(manager, "available_size", lambda: 1)
+    monkeypatch.setattr(manager, "_alloc", lambda *a, **kw: [0])
+    claims = []
+
+    def claim(ids, *, apply_resize):
+        claims.append(ids)
+        return None
+
+    monkeypatch.setattr(manager, "_alloc_exact_impl", claim)
+    thread = _run_post_init(manager)
+    try:
+        with pytest.raises(RuntimeError, match="Cannot back permanent state pages"):
+            manager.wait_ready(timeout=5)
+        assert claims == [[7]]
+        assert "start_prealloc_thread" not in manager.page_allocator.calls
+    finally:
+        manager._shutdown_requested.set()
+        thread.join(timeout=5)
 
 
 def test_post_init_failure_is_re_raised_by_wait_ready(monkeypatch):

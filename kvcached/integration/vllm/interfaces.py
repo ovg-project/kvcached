@@ -1034,6 +1034,7 @@ def get_kv_cache_manager(
         defer_physical_release=_async_sched,
         page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
         permanent_block_ids=permanent_block_ids,
+        reserve_padding_together=bool(permanent_block_ids),
     )
     register_kv_cache_pool(
         manager,

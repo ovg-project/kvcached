@@ -17,6 +17,7 @@ import random
 import sys
 import threading
 import types
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Dict, List
 from unittest import mock
@@ -606,6 +607,13 @@ def test_vllm_idle_engine_applies_lower_limit(pool, monkeypatch, source, events_
     assert [batch.events for batch in published] == ([[event]] if events_enabled else [])
 
 
+@dataclass
+class FakeEvictParams:
+    num_tokens: int
+    swa_num_tokens: int = 0
+    mamba_num: int = 0
+
+
 class FakeSGLangCache:
     """Prefix cache with SGLang's evict() contract: LRU tokens, page_size 1."""
 
@@ -622,7 +630,8 @@ class FakeSGLangCache:
     def full_evictable_size(self) -> int:
         return len(self.cached)
 
-    def evict(self, num_tokens: int) -> None:
+    def evict(self, params: FakeEvictParams) -> None:
+        num_tokens = params.num_tokens
         self.evicting_threads.append(threading.current_thread().name)
         victims, self.cached = self.cached[:num_tokens], self.cached[num_tokens:]
         free_group = self.token_to_kv_pool_allocator.free_group
@@ -638,15 +647,20 @@ def sglang_scheduler(monkeypatch):
     prefix cache holding 32 tokens of 8 finished requests on 9 pages."""
     from kvcached.integration.sglang import patches
 
-    # FakeSGLangCache uses the legacy integer eviction contract.
-    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: None)
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
     monkeypatch.setattr(kcm, "InternalPage", FakePage)
     manager = _make_manager(defer_physical_release=False)
     from runtime_control_fake import attach_control
     attach_control(manager, monkeypatch)
+    # This fixture publishes one local control record.
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.pipeline.sum_pipeline_counts",
+                        lambda scheduler, count: count)
     def initialize(*args, **kwargs):
-        getattr(manager, "_runtime_control").test_state["can_shrink"] = kwargs["can_shrink"](manager)
+        state = getattr(manager, "_runtime_control").test_state
+        state["can_shrink"] = kwargs["can_shrink"](manager)
+        if "count_participants" in kwargs:
+            state["expected_participants"] = kwargs["count_participants"](1)
         return (manager,)
     monkeypatch.setattr("kvcached.runtime_control.initialize_runtime_controls", initialize)
     cache = FakeSGLangCache(manager)
@@ -667,6 +681,7 @@ def sglang_scheduler(monkeypatch):
 
     sched_mod = types.ModuleType("sglang.srt.managers.scheduler")
     sched_mod.Scheduler = Scheduler  # type: ignore[attr-defined]
+    sched_mod.SchedulerRequestReceiver = type("Receiver", (), {})  # type: ignore[attr-defined]
     assert patches.SchedulerIdleLimitPatch().patch_idle_hook(sched_mod)
     return Scheduler
 
@@ -894,7 +909,6 @@ def test_autopatch_installs_victim_protocol_before_shrink_support(monkeypatch):
     protocol must wrap inside the idle-limit init, so it is installed when
     shrink support is decided."""
     from kvcached.integration.sglang import autopatch, hicache_retention, patches
-    from kvcached.integration.sglang.scheduler import rank_coordination
 
     order: List[type] = []
 
@@ -912,7 +926,6 @@ def test_autopatch_installs_victim_protocol_before_shrink_support(monkeypatch):
     monkeypatch.setattr(autopatch, "is_integration_version_supported", lambda *args: True)
     monkeypatch.setattr(autopatch, "PatchManager", Manager)
     monkeypatch.setattr(autopatch, "log_patch_results", lambda *args: None)
-    monkeypatch.setattr(rank_coordination, "patch_rank_coordination", lambda: None)
     autopatch._patch_sglang(None)
 
     assert (order.index(hicache_retention.DistributedHiCacheRetentionPatch)
@@ -984,7 +997,7 @@ def test_sglang_tensor_parallel_hicache_trim_stops_once_no_rank_needs_space(
     assert hicache_retention.parallel_hicache_trim_pending(hicache) is peer_needs
 
 
-def test_lockstep_evicts_once_per_component():
+def test_lockstep_evicts_once_per_component(monkeypatch):
     """DSV4's C128 KV, C4 KV and C4 index managers share one prefix tree, so
     an agreed count is evicted once, then each manager reclaims its pages."""
     from kvcached.integration.sglang import patches
@@ -995,15 +1008,16 @@ def test_lockstep_evicts_once_per_component():
     def reclaimer(index, tokens):
         manager = SimpleNamespace(in_shrink=True,
                                   reclaim_for_shrink=lambda: reclaimed.append(index))
-        return SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: tokens,
-                               evict_tokens=evicted.append)
+        return SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: tokens)
 
     reclaimers = [reclaimer(0, 16), reclaimer(1, 0), reclaimer(2, 0)]
-    scheduler = SimpleNamespace(_kvcached_lockstep_idle_passes=patches._LOCKSTEP_SHRINK_INTERVAL - 1)
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
+    scheduler = SimpleNamespace(tree_cache=SimpleNamespace(evict=evicted.append),
+                                _kvcached_lockstep_idle_passes=patches._LOCKSTEP_SHRINK_INTERVAL - 1)
     with mock.patch.object(patches, "reduce_counts", lambda counts, groups, op: counts):
         patches._shrink_in_lockstep(scheduler, reclaimers, ["group"])
 
-    assert evicted == [16]
+    assert evicted == [FakeEvictParams(16)]
     assert reclaimed == [0, 1, 2]
 
 
@@ -1051,7 +1065,8 @@ def test_sglang_tensor_parallel_swa_pool_shrinks_only_without_hicache(
 
     assert manager._runtime_control.test_state["can_shrink"] is (not hicache)
     if hicache:
-        reclaimer.evict_tokens(4)
+        tp_lockstep.peer.extend([0, 4])
+        _idle_round(scheduler)
         assert trims == [] and len(cache.cached) == 32
 
 
@@ -1086,6 +1101,34 @@ def test_sglang_pipeline_shrinks_in_lockstep(sglang_scheduler, tp_lockstep, tp_s
             break
         _idle_round(scheduler)
     _assert_sglang_within_limit(scheduler)
+
+
+def test_native_pipeline_counts_pools_and_keeps_lockstep_shrink(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    from kvcached.integration.sglang.scheduler import pipeline
+
+    tp_lockstep.stages = 2
+    # Native scheduling can still have one pool here and two on the peer stage.
+    monkeypatch.setattr(pipeline, "sum_pipeline_counts", lambda scheduler, count: count + 2)
+    scheduler = sglang_scheduler(pp_size=2)
+    control = scheduler.tree_cache.manager._runtime_control.test_state
+    assert control["expected_participants"] == 3
+    assert control["can_shrink"] is True
+
+
+def test_sglang_pipeline_swa_only_stage_evicts_peer_full_prefix(sglang_scheduler, tp_lockstep):
+    tp_lockstep.stages = 2
+    cache = sglang_scheduler(pp_size=2).tree_cache
+    cache.token_to_kv_pool_allocator = SimpleNamespace(
+        _kvcached_dsv4_backing=SimpleNamespace(manager=cache.manager), free_group=None)
+    scheduler = sglang_scheduler(pp_size=2)
+    assert [r.swa for r in scheduler._kvcached_shrink_reclaimers] == [True]
+    tp_lockstep.peer.extend([12, 0])
+
+    _idle_round(scheduler)
+
+    assert tp_lockstep.reduces == [[0, 0]]
+    assert len(cache.cached) == 32 - 12
 
 
 def test_sglang_pipeline_evicts_what_another_stage_needs(sglang_scheduler, tp_lockstep):
@@ -1149,7 +1192,7 @@ def test_dsv4_backing_is_discovered_for_idle_limit_reclamation(sglang_scheduler,
     original_evict = cache.evict
     cache.swa_evictable_size = lambda: len(cache.cached)
     cache.full_evictable_size = lambda: 0  # The full prefix is still locked.
-    cache.evict = lambda params: original_evict(params.swa_num_tokens)
+    cache.evict = lambda params: original_evict(FakeEvictParams(params.swa_num_tokens))
     monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: (
         lambda num_tokens=0, swa_num_tokens=0, mamba_num=0: SimpleNamespace(
             num_tokens=num_tokens, swa_num_tokens=swa_num_tokens, mamba_num=mamba_num)))
@@ -1287,3 +1330,110 @@ def test_dsv4_reclaimer_converts_physical_bytes_to_native_tokens():
     assert reclaimer._cache()[2] == 12
     assert reclaimer.count_pages() == 2
 
+
+def _group_frees(cache, monkeypatch):
+    """Free each evicted token separately, as radix nodes do, unless grouped."""
+    allocator = cache.token_to_kv_pool_allocator
+    groups = []
+    evictions = cache.evictions = []
+
+    def begin():
+        assert allocator.free_group is None, "free groups cannot be nested"
+        allocator.free_group = []
+        groups.append(allocator.free_group)
+
+    def end():
+        pending, allocator.free_group = allocator.free_group, None
+        if pending:
+            cache.manager.free([block for victims in pending for block in victims])
+
+    def evict(params):
+        num_tokens = params.num_tokens
+        cache.evicting_threads.append(threading.current_thread().name)
+        victims, cache.cached = cache.cached[:num_tokens], cache.cached[num_tokens:]
+        evictions.append(len(victims))
+        for block in victims:
+            if allocator.free_group is None:
+                cache.manager.free([block])
+            else:
+                allocator.free_group.append([block])
+
+    monkeypatch.setattr(allocator, "free_group_begin", begin, raising=False)
+    monkeypatch.setattr(allocator, "free_group_end", end, raising=False)
+    monkeypatch.setattr(cache, "evict", evict)
+    return groups
+
+
+def test_sglang_reclaim_frees_each_eviction_once(sglang_scheduler, monkeypatch):
+    scheduler = sglang_scheduler()
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    groups = _group_frees(cache, monkeypatch)
+    frees = []
+    original_free = manager.free
+
+    def free(blocks):
+        frees.append(len(blocks))
+        return original_free(blocks)
+
+    monkeypatch.setattr(manager, "free", free)
+    manager.set_memory_limit(manager.page_size * LIMIT_PAGES)
+
+    scheduler.on_idle()
+
+    _assert_sglang_within_limit(scheduler)
+    # One kvcached free per eviction instead of one per evicted token.
+    assert frees == cache.evictions
+    assert len(groups) == len(cache.evictions)
+    assert cache.token_to_kv_pool_allocator.free_group is None
+
+
+def test_sglang_reclaim_keeps_the_schedulers_free_group(sglang_scheduler, monkeypatch):
+    scheduler = sglang_scheduler()
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    groups = _group_frees(cache, monkeypatch)
+    allocator = cache.token_to_kv_pool_allocator
+    allocator.free_group_begin()
+    manager.set_memory_limit(manager.page_size * LIMIT_PAGES)
+
+    scheduler.on_idle()
+
+    # Groups cannot nest: the frees wait for the scheduler, and reclaim does
+    # not evict further meanwhile.
+    assert len(groups) == 1
+    assert len(cache.evictions) == 1
+    assert manager.memory_limit_state()["status"] == "pending"
+    allocator.free_group_end()
+    manager.reclaim_for_shrink()
+    _assert_sglang_within_limit(scheduler)
+
+
+def test_sglang_reclaim_ends_its_free_group_when_eviction_fails(sglang_scheduler, monkeypatch):
+    scheduler = sglang_scheduler()
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    _group_frees(cache, monkeypatch)
+    evict = cache.evict
+
+    def failing_evict(num_tokens):
+        evict(num_tokens)
+        raise RuntimeError("injected eviction failure")
+
+    monkeypatch.setattr(cache, "evict", failing_evict)
+    freed = []
+    original_free = manager.free
+
+    def free(blocks):
+        freed.extend(blocks)
+        return original_free(blocks)
+
+    monkeypatch.setattr(manager, "free", free)
+    manager.set_memory_limit(manager.page_size * LIMIT_PAGES)
+
+    with pytest.raises(RuntimeError, match="injected eviction failure"):
+        scheduler.on_idle()
+
+    # The evicted blocks are freed, not stranded in an open group.
+    assert cache.token_to_kv_pool_allocator.free_group is None
+    assert len(freed) == cache.evictions[0] > 0

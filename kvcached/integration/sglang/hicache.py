@@ -360,6 +360,9 @@ class _HostKVBackupPatch(VersionAwarePatch, BasePatch):
 
         @functools.wraps(original_init)
         def _patched_init(host: Any, device_pool: Any, *args: Any, **kwargs: Any) -> None:
+            if getattr(device_pool, "_kvcached_qsa_full_pool", False) is True:
+                raise KVCachedConfigError(
+                    "HiCache cannot restore the QSA compressed index; disable hierarchical caching")
             original_init(host, device_pool, *args, **kwargs)
             if enable_kvcached() and interleaved(device_pool):
                 check_kv_host_pool(host, device_pool, backup_marker)
@@ -423,6 +426,10 @@ class HiCacheMambaHostPoolPatch(VersionAwarePatch, BasePatch):
             if not (enable_kvcached() and _elastic_mamba(device_pool)):
                 original_init(host, device_pool, *args, **kwargs)
                 return
+            if getattr(device_pool, "_slot_siblings", ()):
+                raise KVCachedConfigError(
+                    "HiCache cannot restore PLE slot state from the elastic Mamba host pool; "
+                    "disable hierarchical caching for this model")
             original_init(host, device_pool if device_pool._is_contiguous
                           else _StackedMambaPool(device_pool), *args, **kwargs)
             host.device_pool = device_pool

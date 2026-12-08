@@ -726,6 +726,7 @@ def test_dense_null_pages_retry_as_one_claim(monkeypatch, patches):
     manager = object.__new__(module.KVCacheManager)
     manager.reserve_null_block = True
     manager.permanent_block_ids = frozenset({4, 7})
+    manager._reserve_padding_together = True
     manager.full_pages = {}
     manager._lock = threading.Lock()
     manager._shutdown_requested = threading.Event()

@@ -613,13 +613,14 @@ def test_alloc_dsv4_swa_cache_rejects_compound_layout(monkeypatch):
 
 
 @pytest.mark.parametrize("tp_size,pp_size", [(2, 1), (4, 1), (1, 2), (1, 4), (2, 2)])
-def test_dsv4_parallel_retains_native_storage_before_any_backing(monkeypatch, tp_size, pp_size):
+def test_dsv4_parallel_contiguous_layout_retains_native_storage(monkeypatch, tp_size, pp_size):
     interfaces, patches, _ = _load_modules(monkeypatch)
     module = _make_dsv4_module()
     distributed = sys.modules["sglang.srt.distributed"]
     monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: tp_size)
     monkeypatch.setattr(distributed, "get_pipeline_model_parallel_world_size", lambda: pp_size)
-    create = mock.Mock(side_effect=AssertionError("Distributed pools must retain native backing"))
+    monkeypatch.setattr(patches, "CONTIGUOUS_LAYOUT", True)
+    create = mock.Mock(side_effect=AssertionError("Contiguous pools must retain native backing"))
     monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache", create)
     assert patches.DeepSeekV4KVPoolPatch().inject_dsv4_swa_pool(module)
     pool = module.DeepSeekV4TokenToKVPool()
