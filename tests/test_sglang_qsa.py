@@ -83,7 +83,7 @@ def test_decode_reservation_reuses_exact_pages_and_returns_only_unused_ones():
     backing._pp_decode_pages = []
     backing.full_manager = Mock()
     backing.full_manager.alloc_packed.side_effect = [[8, 19], None]
-    freed = []
+    freed: list[int] = []
     backing.full_manager.free.side_effect = freed.extend
 
     assert backing.reserve_pipeline_decode(2)

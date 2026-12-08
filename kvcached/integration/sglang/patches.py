@@ -91,19 +91,17 @@ _dsv4_pool_context: ContextVar[Optional[tuple[bool, Any]]] = ContextVar(
 )
 
 
-def _qsa_release_policy() -> dict[str, bool]:
+def _qsa_defers_release() -> bool:
     # Request/Mamba pools may be created before the QSA full KV constructor.
     # Every manager on this worker must select the same retirement policy.
     if pipeline_stages() <= 1:
-        return {}
+        return False
     try:
         from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
         from sglang.srt.runtime_context import process_model_config
     except ImportError:
-        return {}
-    if parse_qsa_profile(process_model_config().hf_config) is None:
-        return {}
-    return {"defer_physical_release": True}
+        return False
+    return parse_qsa_profile(process_model_config().hf_config) is not None
 
 
 def _is_supported_gpu_device(device: str) -> bool:
@@ -2101,7 +2099,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # guaranteed to be initialised by the time buffers are created).
                     tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank,
-                                      async_sched=True, **_qsa_release_policy())
+                                      async_sched=True, defer_physical_release=_qsa_defers_release())
 
                     if not _is_supported_gpu_device(self.device):
                         raise ValueError(
@@ -2666,7 +2664,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(
                         tp_rank=tp_rank, world_size=tp_size,
-                        pp_rank=pp_rank, async_sched=True, **_qsa_release_policy(),
+                        pp_rank=pp_rank, async_sched=True, defer_physical_release=_qsa_defers_release(),
                     )
 
                     if not _is_supported_gpu_device(device):

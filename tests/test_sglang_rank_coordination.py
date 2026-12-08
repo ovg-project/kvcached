@@ -126,6 +126,7 @@ class CoordinationTests(ContextTestCase):
             NO_TOKEN = auto()
 
         class Batch:
+            transaction: Any
             prepare_error: bool
             allocate: Any
             token_to_kv_pool_allocator: Any

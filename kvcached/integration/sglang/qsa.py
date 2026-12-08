@@ -297,6 +297,8 @@ def qsa_initializer(cls):
     from sglang.srt.mem_cache.memory_pool import ElasticMHATokenToKVPool
 
     class QSAFullKVPool(ElasticMHATokenToKVPool):
+        k_buffer: list[torch.Tensor]
+        v_buffer: list[torch.Tensor]
         _kvcached_qsa_full_pool = True
 
         def _create_buffers_elastic(self):

@@ -699,7 +699,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 raise PrefillAllocationMiss("a rank could not acquire QSA request state")
             return rows
 
-        allocation.alloc_req_slots = alloc_req_slots
+        setattr(allocation, "alloc_req_slots", alloc_req_slots)
 
     validate_request = getattr(Scheduler, "_set_or_validate_priority", None)
     if validate_request is not None and hasattr(Scheduler, "_reject_bad_request"):
