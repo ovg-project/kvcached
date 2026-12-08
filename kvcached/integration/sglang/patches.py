@@ -1995,6 +1995,13 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # storage dtype. The parent may call our _create_buffers()
                     # before returning, so install the logical fallback first.
                     self.store_dtype = dtype
+                    self._requires_dense_kv = False
+                    if hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                        try:
+                            from sglang.srt.runtime_context import get_memory
+                            self._requires_dense_kv = get_memory().enable_hierarchical_cache
+                        except (ImportError, AttributeError, ValueError):
+                            pass
 
                     super().__init__(
                         size=size,
@@ -2036,10 +2043,12 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
 
                     num_pages = math.ceil(size / page_size) + 1
                     max_block_id = None
-                    if getattr(self, "_kvcached_qsa_full_pool", False):
-                        # QSA addresses its companion tensor by the full page
-                        # ID. Rounding physical backing must not expose slack IDs.
-                        max_block_id = num_pages
+                    qsa = getattr(self, "_kvcached_qsa_full_pool", False)
+                    if qsa or hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                        # The descriptor covers the configured rows. Keep the
+                        # last complete page addressable without exposing any
+                        # extra IDs created by rounding the VMM reservation.
+                        max_block_id = size // page_size + 1
                         block_bytes = page_size * self.cell_size
                         num_pages = backing_blocks_for_capacity(
                             num_pages, block_bytes, get_page_size_for_block(block_bytes, PAGE_SIZE))
@@ -2047,8 +2056,9 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         num_pages, page_size, self.cell_size, layer_num,
                         group_id=self._group_id,
                         pool_name="mha",
+                        per_layer=self._requires_dense_kv,
                         max_block_id=max_block_id,
-                        defer_prealloc_until_bound=max_block_id is not None,
+                        defer_prealloc_until_bound=qsa,
                     )
 
                     k_size, v_size = self.get_kv_size_bytes()
@@ -2084,6 +2094,11 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # per token slot. HND and the ROCm vectorized layouts
                     # reshape the buffers, so refuse them instead of serving
                     # NHD-shaped memory under another layout's label.
+                    if getattr(self, "v_head_dim", None) not in (None, self.head_dim):
+                        raise KVCachedConfigError(
+                            "Elastic MHA storage requires equal K and V head dimensions "
+                            f"(got {self.head_dim} and {self.v_head_dim})"
+                        )
                     kv_cache_layout = getattr(self, "kv_cache_layout", "nhd")
                     if getattr(self, "use_hnd", False) or kv_cache_layout != "nhd":
                         raise NotImplementedError(
@@ -2119,10 +2134,17 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             page_size=self.page_size,
                             attention_type="MHA",
                             kv_layout="NHD",
+                            per_layer=self._requires_dense_kv,
                             group_id=self._group_id,
                         ),
                     )
                     self.k_buffer, self.v_buffer = _kv_mha
+                    if getattr(self, "_kvcached_qsa_full_pool", False) or hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                        # Native descriptors address the configured rows and
+                        # page zero. The underlying VA may span the entire GPU.
+                        rows = self.size + self.page_size
+                        self.k_buffer = [buf[:rows] for buf in self.k_buffer]
+                        self.v_buffer = [buf[:rows] for buf in self.v_buffer]
 
                 def _kv_buffers_independently_contiguous(self):
                     # The per-layer FTensor layout

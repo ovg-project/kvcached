@@ -552,7 +552,23 @@ class RankCoordinator:
         tp_only = self.pp_size > 1 and stage == "forward"
         if tp_only and signature != self.committed_signature:
             error = error or "PP batch changed after admission consensus"
-        self.agree(stage, signature, error=error, tp_only=tp_only)
+        if (stage == "selected" and self.pp_size > 1
+                and getattr(getattr(self.scheduler, "token_to_kv_pool_allocator", None), "_pipeline_index", None)
+                is not None):
+            from .qsa_checkpoints import reserve_checkpoints
+
+            def vote(_name, offers, *, error):
+                ballots = self.exchange(stage, (signature, offers), error=error)
+                if any(peer[0] != signature for peer in ballots):
+                    raise RankConsensusError(f"PP checkpoint batch differs: {ballots}")
+                return [peer[1] for peer in ballots]
+
+            if batch is None or error is not None:
+                vote(stage, [], error=error)
+            else:
+                reserve_checkpoints(batch, vote)
+        else:
+            self.agree(stage, signature, error=error, tp_only=tp_only)
         if stage == "selected":
             self.committed_signature = signature
 

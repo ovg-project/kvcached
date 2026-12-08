@@ -405,6 +405,31 @@ def _make_mha_pool(module, **kwargs):
     )
 
 
+def test_asymmetric_value_width_is_rejected_before_backing(elastic_env):
+    from kvcached.utils import KVCachedConfigError
+
+    class AsymmetricPool(SeamMHATokenToKVPool):
+        def _create_buffers(self):
+            self.v_head_dim = 2
+            super()._create_buffers()
+
+    with pytest.raises(KVCachedConfigError, match="equal K and V head dimensions"):
+        _make_mha_pool(_inject_mha(AsymmetricPool))
+    assert "alloc_kv_cache" not in elastic_env
+
+
+def test_hicache_uses_dense_kv_for_device_pointer_tables(monkeypatch, elastic_env):
+    class CurrentPool(SeamMHATokenToKVPool):
+        def _kv_tokens_per_row(self):
+            return 1
+
+    ctx = types.SimpleNamespace(get_memory=lambda: types.SimpleNamespace(enable_hierarchical_cache=True))
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", ctx)
+    pool = _make_mha_pool(_inject_mha(CurrentPool))
+    assert elastic_env["alloc_kv_cache"]["per_layer"]
+    assert pool.data_ptrs == [t.data_ptr() for t in (*pool.k_buffer, *pool.v_buffer)]
+
+
 def test_seam_layout_keeps_native_descriptor_tail(elastic_env):
     module = _inject_mha(SeamMHATokenToKVPool)
 

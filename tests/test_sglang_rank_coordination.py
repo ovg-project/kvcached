@@ -619,6 +619,71 @@ class CoordinationTests(ContextTestCase):
             self.assertEqual(evictions, [1] * 4)
             self.assertTrue(all(tx.commit.call_count == 1 for tx in transactions))
 
+    def test_qsa_checkpoint_consensus_before_result_callbacks(self):
+        checkpoints = importlib.import_module(package.__name__ + ".qsa_checkpoints")
+        class Kind(Enum):
+            MAMBA = auto()
+
+        kind = Kind.MAMBA
+
+        class Mamba:
+            quantizes_checkpoints = True
+
+            def __init__(self, storage):
+                self.storage = storage
+                self.cache = NS(components={kind: self}, disable=False,
+                                token_to_kv_pool_allocator=NS(_pipeline_index=object()))
+
+            def _state(self):
+                return self.storage, "mamba"
+
+            def checkpoint_takes_state_slot(self, req):
+                return True
+
+            def _try_alloc_mamba_slot(self, req=None):
+                raise AssertionError("rank-local eviction")
+
+            def _alloc_int8_ckpt_slot(self):
+                raise AssertionError("rank-local checkpoint eviction")
+
+            def prepare_for_caching_req(self, req, insert_params, token_ids_len, is_finished):
+                if not is_finished and self._try_alloc_mamba_slot(req) is None:
+                    return 0
+                if self.quantizes_checkpoints:
+                    insert_params.value = self._alloc_int8_ckpt_slot()
+                return token_ids_len
+
+        checkpoints.patch_checkpoint_component(Mamba)
+        for quantized, miss in ((False, True), (False, False), (True, True), (True, False)):
+            self.world.rounds.clear()
+
+            def worker(rank):
+                def vote(name, offers, *, error):
+                    self.assertIsNone(error)
+                    out: list[Any] = []
+                    self.world.gather(out, offers)
+                    return out
+
+                storage = mock.Mock()
+                storage.take_state_slots.return_value = None if miss and rank == 3 and not quantized else rank + 10
+                storage.take_checkpoint_slot.return_value = None if miss and rank == 3 else rank + 20
+                component = Mamba(storage)
+                component.quantizes_checkpoints = quantized
+                req = Req("checkpoint", tokens=4, host=0)
+                batch = NS(reqs=[req], tree_cache=component.cache, forward_mode=NS(is_extend=lambda: True))
+                checkpoints.reserve_checkpoints(batch, vote)
+                params = NS(mamba_checkpoint_deferred=False)
+                size = component.prepare_for_caching_req(req, params, 4, False)
+                self.assertEqual(size, 0 if miss else 4)
+                self.assertEqual(params.mamba_checkpoint_deferred, miss)
+                self.assertIsNone(getattr(req, "_kvcached_checkpoint", None))
+                self.assertEqual(storage.free_state_slots.call_count, int(miss and (rank != 3 or quantized)))
+                self.assertEqual(storage.free_checkpoints.call_count, int(miss and rank != 3 and quantized))
+                if not miss and quantized:
+                    self.assertEqual(params.value, rank + 20)
+
+            self.assertEqual(self.world.run(worker), [None] * 4)
+
     def test_one_rank_extend_allocation_failure_stops_all_forward(self):
         schedulers, results = self.execute(
             [65536] * 4,

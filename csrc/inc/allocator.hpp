@@ -50,7 +50,7 @@ public:
   create_kv_tensors(size_t size, torch::headeronly::ScalarType dtype,
                     const std::string &dev_str, int64_t num_layers,
                     int64_t num_kv_buffers = 2, bool unified_pool = false,
-                    size_t page_size = 0);
+                    size_t page_size = 0, bool per_layer = false);
   bool kv_tensors_created();
   size_t kv_mapping_page_size();
   bool map_to_kv_tensors(const std::vector<offset_t> &offsets);

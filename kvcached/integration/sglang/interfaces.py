@@ -218,6 +218,7 @@ def alloc_kv_cache(
     attention_type: str = "MHA",  # MHA, GQA, or MLA.
     kv_layout: str = "NHD",  # NHD: (num_tokens, head_num, head_dim)
     group_id: int = 0,
+    per_layer: bool = False,
 ) -> Union[Tuple[List[torch.Tensor], List[torch.Tensor]], List[torch.Tensor]]:
     """Allocate KV cache tensors for MHA/GQA (separate K/V) or MLA (single buffer per layer).
 
@@ -289,7 +290,7 @@ def alloc_kv_cache(
     raw_kv_tensors = create_kv_tensors(
         gpu_mem_bytes_per_layer_k_or_v * num_k_or_v, dtype.itemsize, device, num_layers,
         num_kv_buffers=num_k_or_v, group_id=group_id,
-        page_size=physical_page_size,
+        page_size=physical_page_size, **({"per_layer": True} if per_layer else {}),
     )
 
     num_blocks_per_layer = gpu_mem_bytes_per_layer_k_or_v // block_mem_size
@@ -304,7 +305,7 @@ def alloc_kv_cache(
 
     if is_mla:
         kv_tensors: List[torch.Tensor] = []
-        if not _contiguous_layout:
+        if per_layer or not _contiguous_layout:
             num_eles = math.prod(actual_kvcache_shape)
             for t in raw_kv_tensors:
                 kv_tensors.append(t.view(dtype=dtype)[:num_eles].view(actual_kvcache_shape))
@@ -318,7 +319,7 @@ def alloc_kv_cache(
 
     k_tensors, v_tensors = [], []
 
-    if not _contiguous_layout:
+    if per_layer or not _contiguous_layout:
         # In the per-layer FTensors, K occupies [0, v_offset) and V
         # occupies [v_offset, 2*v_offset) where v_offset equals
         # gpu_mem_bytes_per_layer_k_or_v.  A plain contiguous view would
@@ -654,6 +655,7 @@ def get_kv_cache_manager(
     permanent_block_ids: tuple[int, ...] = (),
     enable_page_prealloc: Optional[bool] = None,
     defer_prealloc_until_bound: bool = False,
+    per_layer: bool = False,
 ) -> KVCacheManager:
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
@@ -683,6 +685,7 @@ def get_kv_cache_manager(
         own_segment=True,
         page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
         defer_physical_release=_defer_physical_release,
+        **({"per_layer": True} if per_layer else {}),
     )
     if _defer_physical_release:
         # During construction there is no PP output ring. Once the loop starts,

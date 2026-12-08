@@ -179,6 +179,7 @@ class KVCacheManager:
         permanent_block_ids: tuple[int, ...] = (),
         enable_page_prealloc: Optional[bool] = None,
         defer_prealloc_until_bound: bool = False,
+        per_layer: bool = False,
     ):
         """
         Args:
@@ -262,6 +263,7 @@ class KVCacheManager:
         # The physical page size used by kvcached page allocator.
         self.page_size = PAGE_SIZE if page_size is None else page_size
         self._defer_prealloc_until_bound = defer_prealloc_until_bound
+        self._contiguous_layout = CONTIGUOUS_LAYOUT and not per_layer
         self.permanent_block_ids = frozenset(permanent_block_ids)
         if self.permanent_block_ids and (
             not reserve_null_block or self.block_mem_size != self.page_size
@@ -313,7 +315,7 @@ class KVCacheManager:
             self.world_size,
             pp_rank=self.pp_rank,
             async_sched=async_sched,
-            contiguous_layout=CONTIGUOUS_LAYOUT,
+            contiguous_layout=self._contiguous_layout,
             enable_page_prealloc=PAGE_PREALLOC_ENABLED if enable_page_prealloc is None else enable_page_prealloc,
             num_kv_buffers=self.num_kv_buffers,
             group_id=self.group_id,
@@ -379,7 +381,7 @@ class KVCacheManager:
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
                 offset_stride = self.page_size
-                if CONTIGUOUS_LAYOUT:
+                if self._contiguous_layout:
                     offset_stride *= self.num_layers * self.num_kv_buffers
 
                 # Wrap Python functions to match C++ callback signature
