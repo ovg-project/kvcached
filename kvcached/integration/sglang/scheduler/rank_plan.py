@@ -42,7 +42,7 @@ def common_plan(plans, mode, *, continuing=None):
     """P admits only the common ordered prefix; D requires the whole batch."""
     if not plans or any((p is None for p in plans)):
         return None
-    rows = []
+    rows: list[dict[str, Any]] = []
     for candidates in zip(*(p["rows"] for p in plans)):
         logical = [
             {key: value for key, value in row.items() if key != "host_load"} for row in candidates

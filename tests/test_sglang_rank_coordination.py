@@ -209,8 +209,14 @@ class CoordinationTests(ContextTestCase):
             def __init__(self):
                 self.calls = 0
 
-            def calc_priority(self, *args, **kwargs):
+            def poll_storage_prefetches(self, queue):
+                self.polls = getattr(self, "polls", 0) + 1
+
+            def calc_priority(self, waiting, running_batch=None, processed_tokens=0, bootstrap_queue=()):
                 self.calls += 1
+                if hasattr(waiting, "reorder"):
+                    return sorted(waiting, key=lambda req: req.rid)
+                return None
 
         class Grammar:
             def has_waiting_grammars(self):
@@ -257,8 +263,23 @@ class CoordinationTests(ContextTestCase):
                 running_batch.prepare_for_decode()
                 return NS(batch_to_run=running_batch)
 
+            def _set_or_validate_priority(self, req):
+                return True
+
+            def _reject_bad_request(self, req, message):
+                self.rejected = (req, message)
+
+            def _ack_waiting_health_checks(self):
+                self.health_checks = getattr(self, "health_checks", 0) + 1
+
             def get_new_batch_prefill(self, running_batch):
-                self.policy.calc_priority(self.waiting_queue, running_batch)
+                self.native_chunk_limit = getattr(self, "chunked_prefill_size", None)
+                if hasattr(self.waiting_queue, "reorder"):
+                    self._ack_waiting_health_checks()
+                    self.policy.poll_storage_prefetches(self.waiting_queue)
+                    self.waiting_queue.reorder(self.policy.calc_priority(self.waiting_queue, running_batch))
+                else:
+                    self.policy.calc_priority(self.waiting_queue, running_batch)
                 self.native_slots_seen = self.get_num_allocatable_reqs(len(running_batch.reqs))
                 if self.native_slots_seen <= 0:
                     return None
@@ -346,6 +367,174 @@ class CoordinationTests(ContextTestCase):
         self.assertEqual([b.forward_mode.name for b in results], ["DECODE"] * 4)
         self.assertEqual([s.policy.calls for s in schedulers], [1] * 4)
         self.assertTrue(all((s.waiting_queue[0].extend_range.start == 0 for s in schedulers)))
+
+    def test_returned_queue_order_drives_preview_and_native_admission(self):
+        class Queue(list):
+            def reorder(self, rows):
+                self[:] = rows
+
+        def configure(rank, sched, batch):
+            sched.waiting_queue = Queue([Req("z"), Req("a")])
+            sched.disagg_prefill_bootstrap_queue = None
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        for sched, batch in zip(schedulers, results):
+            self.assertEqual(batch.reqs[0].rid, "a")
+            self.assertEqual((sched.policy.calls, sched.policy.polls, sched.health_checks), (1, 1, 1))
+
+    def test_full_ordered_queue_skips_the_scan_and_runs_decode(self):
+        class Queue(list):
+            def reorder(self, rows):
+                raise AssertionError("full decode batch sorted the waiting queue")
+
+            def __iter__(self):
+                raise AssertionError("full decode batch scanned the waiting queue")
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("pending")])
+            batch.batch_is_full = True
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([batch.forward_mode.name for batch in results], ["DECODE"] * 4)
+        self.assertTrue(all(s.policy.calls == 0 for s in schedulers))
+
+    def test_hybrid_swa_skips_queue_work_at_the_hard_microbatch_limit(self):
+        class Queue(list):
+            def reorder(self, rows):
+                raise AssertionError("full PP microbatch sorted the waiting queue")
+
+            def __iter__(self):
+                raise AssertionError("full PP microbatch scanned the waiting queue")
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("pending")])
+            scheduler.is_hybrid_swa = True
+            batch.batch_is_full = False
+
+        config = NS(pp_max_micro_batch_size=1)
+        module = sys.modules["sglang.srt.managers.scheduler"]
+        with mock.patch.object(module, "get_parallel", create=True, return_value=config):
+            schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.forward_mode.name for b in results], ["DECODE"] * 4)
+        self.assertTrue(all(s.policy.calls == 0 for s in schedulers))
+
+    def test_hard_microbatch_limit_preserves_native_priority_preemption_pass(self):
+        class Queue(list):
+            def reorder(self, rows):
+                self[:] = rows
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("priority")])
+            scheduler.disagg_prefill_bootstrap_queue = None
+            scheduler.enable_priority_preemption = True
+            batch.batch_is_full = True
+
+        config = NS(pp_max_micro_batch_size=1)
+        module = sys.modules["sglang.srt.managers.scheduler"]
+        with mock.patch.object(module, "get_parallel", create=True, return_value=config):
+            schedulers, _ = self.execute([65536] * 4, configure=configure)
+        self.assertTrue(all(s.policy.calls == 1 for s in schedulers))
+
+    def test_ordered_queue_checks_session_row_before_deferring_for_zero_slots(self):
+        class Queue(list):
+            def reorder(self, rows):
+                self[:] = rows
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("session")])
+            scheduler.waiting_queue[0].kv.req_pool_idx = 7
+            scheduler.disagg_prefill_bootstrap_queue = None
+            scheduler.available_slots = 0
+
+        def reserve(runtime, query, **kwargs):
+            self.assertEqual(query(), 0)
+            self.assertEqual(plans.request_slot(runtime.scheduler.waiting_queue[0]), 7)
+            runtime.slot_budget = 1
+
+        with mock.patch.object(coord.RankCoordinator, "reserve_slots", reserve):
+            schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.reqs[0].rid for b in results], ["session"] * 4)
+        self.assertTrue(all(s.native_slots_seen == 1 for s in schedulers))
+
+    def test_rejects_only_unsupported_qsa_requests_at_queue_entry(self):
+        scheduler = self.Scheduler(0, 65536)
+        scheduler.token_to_kv_pool_allocator = NS(_pipeline_index=object())
+        for beam, media in ((object(), None), (None, object())):
+            req = NS(beam_group=beam, multimodal_inputs=media)
+            self.assertFalse(scheduler._set_or_validate_priority(req))
+            self.assertIs(scheduler.rejected[0], req)
+        self.assertTrue(scheduler._set_or_validate_priority(NS(beam_group=None, multimodal_inputs=None)))
+        scheduler._kvcached_coordinate_ranks = False
+        self.assertTrue(scheduler._set_or_validate_priority(NS(beam_group=object(), multimodal_inputs=None)))
+
+    def test_singleton_retry_reduces_aligned_chunks_before_retiring_one_request(self):
+        req = NS(rid="r")
+        scheduler = NS(page_size=64, truncation_align_size=128, chunked_req=None, _abort_unavailable=mock.Mock())
+        runtime = coord.RankCoordinator.__new__(coord.RankCoordinator)
+        runtime.scheduler = scheduler
+        runtime.has_running_decode = False
+        runtime.exchange = mock.Mock(side_effect=lambda stage, value, **kwargs: [value] * 4)
+        for tokens, expected in ((320, 128), (128, 0)):
+            runtime.prefill_plan = {"rows": [{"rid": "r", "tokens": tokens}]}
+            runtime.record_qsa_miss([req])
+            self.assertEqual(req._kvcached_qsa_retry, expected)
+        runtime.reject_qsa_retry(req)
+        scheduler._abort_unavailable.assert_called_once_with(req, message=mock.ANY)
+        self.assertIsNone(req._kvcached_qsa_retry)
+
+    def test_reduced_singleton_chunk_is_seen_by_preview_and_native_on_every_rank(self):
+        original_preview = coord.preview.side_effect
+        seen = {}
+
+        def preview(scheduler, batch, **kwargs):
+            seen[scheduler.tp_group.rank_in_group] = scheduler.chunked_prefill_size
+            return original_preview(scheduler, batch, **kwargs)
+
+        def configure(rank, scheduler, batch):
+            scheduler.chunked_prefill_size = 512
+            scheduler.waiting_queue[0]._kvcached_qsa_retry = 128
+
+        coord.preview.side_effect = preview
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual(seen, dict.fromkeys(range(4), 128))
+        self.assertEqual([s.native_chunk_limit for s in schedulers], [128] * 4)
+        self.assertEqual([s.chunked_prefill_size for s in schedulers], [512] * 4)
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
+
+    def test_retry_respects_disabled_chunked_prefill(self):
+        def configure(rank, scheduler, batch):
+            scheduler.chunked_prefill_size = None
+            scheduler.waiting_queue[0]._kvcached_qsa_retry = 128
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertTrue(all(s.native_chunk_limit is None for s in schedulers))
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
+
+    def test_empty_idle_retry_preview_checks_smaller_aligned_chunks(self):
+        coord.preview.side_effect = lambda *args, **kwargs: {"p": None}
+        for configured, attempted, next_cap in ((1024, 512, 256), (1024, 128, 0), (None, 512, 0)):
+            self.world.rounds.clear()
+
+            def configure(rank, scheduler, batch):
+                batch.reqs.clear()
+                scheduler.chunked_prefill_size = configured
+                scheduler.page_size = 64
+                scheduler.truncation_align_size = 128
+                scheduler.waiting_queue[0]._kvcached_qsa_retry = attempted
+
+            schedulers, results = self.execute([65536] * 4, configure=configure)
+            self.assertFalse(any(isinstance(result, BaseException) for result in results), results)
+            self.assertTrue(all(s.waiting_queue[0]._kvcached_qsa_retry == next_cap for s in schedulers))
+            self.assertTrue(all(s.chunked_prefill_size == configured for s in schedulers))
+
+    def test_reused_request_id_does_not_inherit_terminal_retry(self):
+        def configure(rank, scheduler, batch):
+            canceled = scheduler.waiting_queue.pop()
+            canceled._kvcached_qsa_retry = 0
+            scheduler.waiting_queue.append(Req(canceled.rid))
+
+        _, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
 
     def test_common_prefill_preserves_native_selection(self):
         schedulers, results = self.execute([65536] * 4)

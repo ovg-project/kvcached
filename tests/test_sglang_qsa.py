@@ -60,6 +60,23 @@ def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
         initialize(object(), device="cuda")
 
 
+def test_pipeline_rejects_lazy_mamba_tracking_before_allocation(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool",
+                        SimpleNamespace(ElasticMHATokenToKVPool=object))
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.static_kv_storage",
+                        SimpleNamespace(StaticKVStorage=SimpleNamespace(take_decode=lambda: None)))
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context",
+                        SimpleNamespace(get_exec=lambda: SimpleNamespace(mamba=SimpleNamespace(
+                            enable_mamba_extra_buffer_lazy=True)), get_memory=Mock()))
+    monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
+    monkeypatch.setattr("kvcached.integration.sglang.rank_groups.pipeline_stages", lambda: 2)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda: True)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.config.rank_coordination_fallback_reason", lambda: None)
+    with pytest.raises(qsa.KVCachedConfigError, match="use --mamba-radix-cache-strategy extra_buffer"):
+        qsa.qsa_initializer(object)(object(), device="cuda")
+
+
 def test_decode_reservation_reuses_exact_pages_and_returns_only_unused_ones():
     backing = object.__new__(qsa.QSAIndexBacking)
     backing.flat = torch.empty(0)

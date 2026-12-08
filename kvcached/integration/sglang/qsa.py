@@ -336,7 +336,11 @@ def qsa_initializer(cls):
             reason = rank_coordination_fallback_reason()
             if reason:
                 raise KVCachedConfigError(f"Unsupported QSA pipeline configuration: {reason}")
-            from sglang.srt.runtime_context import get_memory
+            from sglang.srt.runtime_context import get_exec, get_memory
+
+            mamba = getattr(get_exec(), "mamba", None)
+            if getattr(mamba, "enable_mamba_extra_buffer_lazy", False):
+                raise KVCachedConfigError("Pipeline QSA requires eager Mamba tracking; use --mamba-radix-cache-strategy extra_buffer")
 
             memory = get_memory()
             if (getattr(memory, "enable_flexkv", False) or getattr(memory, "enable_lmcache", False)
