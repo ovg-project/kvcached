@@ -299,6 +299,14 @@ def qsa_initializer(cls):
     class QSAFullKVPool(ElasticMHATokenToKVPool):
         _kvcached_qsa_full_pool = True
 
+        def _create_buffers_elastic(self):
+            super()._create_buffers_elastic()
+            # The raw VA covers the GPU. QSA's page IDs and native buffer
+            # descriptors address only the configured capacity plus page zero.
+            rows = self.size + self.page_size
+            self.k_buffer = [buf[:rows] for buf in self.k_buffer]
+            self.v_buffer = [buf[:rows] for buf in self.v_buffer]
+
     def unsupported_transfer(*args, **kwargs):
         raise KVCachedConfigError(
             "Elastic QSA supports colocated serving. Host copies, KV relocation and "
