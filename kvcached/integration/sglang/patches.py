@@ -2091,24 +2091,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # SGLang workers each call this independently,
                     # so we query the distributed state at this point (which is
                     # guaranteed to be initialised by the time buffers are created).
-                    try:
-                        from sglang.srt.distributed import (
-                            get_pipeline_model_parallel_rank,
-                            get_tensor_model_parallel_rank,
-                            get_tensor_model_parallel_world_size,
-                        )
-                        tp_rank = int(get_tensor_model_parallel_rank())
-                        tp_size = int(get_tensor_model_parallel_world_size())
-                        pp_rank = int(get_pipeline_model_parallel_rank())
-                    except (ImportError, AttributeError):
-                        try:
-                            import torch.distributed as dist
-                            tp_rank = dist.get_rank() if dist.is_initialized() else 0
-                            tp_size = dist.get_world_size() if dist.is_initialized() else 1
-                            pp_rank = 0
-                        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
-                            tp_rank, tp_size, pp_rank = 0, 1, 0
-
+                    tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank,
                                       async_sched=True, **_qsa_release_policy())
 
@@ -2360,24 +2343,7 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # Initialize kvcached and create virtual memory buffers.
                     # Resolve TP rank and size so IPC sockets are registered correctly
                     # across all TP workers in this SGLang instance.
-                    try:
-                        from sglang.srt.distributed import (
-                            get_pipeline_model_parallel_rank,
-                            get_tensor_model_parallel_rank,
-                            get_tensor_model_parallel_world_size,
-                        )
-                        tp_rank = int(get_tensor_model_parallel_rank())
-                        tp_size = int(get_tensor_model_parallel_world_size())
-                        pp_rank = int(get_pipeline_model_parallel_rank())
-                    except Exception:
-                        try:
-                            import torch.distributed as dist
-                            tp_rank = dist.get_rank() if dist.is_initialized() else 0
-                            tp_size = dist.get_world_size() if dist.is_initialized() else 1
-                            pp_rank = 0
-                        except Exception:
-                            tp_rank, tp_size, pp_rank = 0, 1, 0
-
+                    tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank, async_sched=True)
 
                     if not _is_supported_gpu_device(device):
@@ -2666,24 +2632,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
 
                     # Resolve TP/PP rank the same way ElasticMHATokenToKVPool
                     # does so the IPC socket naming matches.
-                    try:
-                        from sglang.srt.distributed import (
-                            get_pipeline_model_parallel_rank,
-                            get_tensor_model_parallel_rank,
-                            get_tensor_model_parallel_world_size,
-                        )
-                        tp_rank = int(get_tensor_model_parallel_rank())
-                        tp_size = int(get_tensor_model_parallel_world_size())
-                        pp_rank = int(get_pipeline_model_parallel_rank())
-                    except (ImportError, AttributeError):
-                        try:
-                            import torch.distributed as dist
-                            tp_rank = dist.get_rank() if dist.is_initialized() else 0
-                            tp_size = dist.get_world_size() if dist.is_initialized() else 1
-                            pp_rank = 0
-                        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
-                            tp_rank, tp_size, pp_rank = 0, 1, 0
-
+                    tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(
                         tp_rank=tp_rank, world_size=tp_size,
                         pp_rank=pp_rank, async_sched=True, **_qsa_release_policy(),
@@ -3527,7 +3476,16 @@ def _resolve_sglang_parallel_context() -> tuple[int, int, int]:
             int(get_tensor_model_parallel_world_size()),
             int(get_pipeline_model_parallel_rank()),
         )
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+    except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
+        # Recent SGLang publishes the local TP and PP identities on its
+        # runtime context. WORLD rank alone loses the stage boundary.
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            return int(parallel.tp_rank), int(parallel.tp_size), int(parallel.pp_rank)
+        except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
+            pass
         try:
             import torch.distributed as dist
 

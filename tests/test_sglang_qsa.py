@@ -315,3 +315,9 @@ def test_prepare_miss_keeps_borrowed_prefix_and_continuation(local_miss):
     assert fresh.kv.req_pool_idx is None and fresh.kv.mamba_pool_idx is None
     assert (old.kv.mamba_last_track_seqlen, old.kv.mamba_last_track_idx, old.kv.mamba_next_track_idx) == (4, 0, 1)
     assert old.kv.mamba_ping_pong_track_buffer.tolist() == [3, 4]
+
+def test_new_runtime_uses_local_tp_and_pp_rank(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sglang.srt.distributed", SimpleNamespace())
+    ps = SimpleNamespace(tp_rank=1, tp_size=2, pp_rank=1)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace(get_parallel=lambda: ps))
+    assert patches._resolve_sglang_parallel_context() == (1, 2, 1)
