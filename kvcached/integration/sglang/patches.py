@@ -80,7 +80,7 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
 # All supported versions. Autopatch leaves any other SGLang unpatched, so
 # raise the upper bound when a new release is supported. "<X.dev0" also keeps
 # out pre-release builds of X.
-SGLANG_ALL_RANGE = ">=0.5.13,<0.5.21.dev0"
+SGLANG_ALL_RANGE = ">=0.5.13,<0.5.21.dev0 || 0.5.24.dev1+gcd1dc28 || 1.0.0"
 
 logger = get_kvcached_logger()
 

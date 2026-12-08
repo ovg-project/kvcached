@@ -19,16 +19,25 @@ logger = get_kvcached_logger()
 
 
 class VersionRange:
-    """Represents a version range like '>=0.9.0,<0.10.1' or '>=0.10.1'"""
+    """Version bounds, optionally extended with named public releases after `||`.
+
+    A named release includes its local builds. Existing range constraints
+    keep comparing full versions, including local build labels.
+    """
 
     def __init__(self, range_spec: str):
         self.range_spec = range_spec
-        self.constraints = self._parse_range(range_spec)
+        bounds, *releases = range_spec.split("||")
+        self.constraints = self._parse_range(bounds)
+        self.additional_releases = {version.parse(release.strip()) for release in releases}
 
     def contains(self, ver: str) -> bool:
         """Check if version falls within this range"""
         try:
             v = version.parse(ver)
+            if self.additional_releases and (v in self.additional_releases
+                                             or version.parse(v.public) in self.additional_releases):
+                return True
             for constraint in self.constraints:
                 if not constraint(v):
                     return False

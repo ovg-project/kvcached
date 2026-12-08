@@ -89,7 +89,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (ElasticMLAMemoryPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticMambaPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticHybridLinearKVPoolPatch(), SGLANG_ALL_RANGE),
-            (QSAIndexPatch(), "==0.5.20"),
+            (QSAIndexPatch(), "==0.5.20 || 0.5.24.dev1+gcd1dc28 || 1.0.0"),
             (DeepSeekV4RuntimeReservationPatch(), ">=0.5.13,<0.5.21.dev0"),
             (DeepSeekV4KVPoolPatch(), ">=0.5.13"),
             (DeepSeekV4SWAAllocatorPatch(), ">=0.5.13"),
@@ -143,7 +143,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
 
     # A frontend client can import SGLang without the serving dependencies.
     version = VersionManager.get_instance().detect_version("sglang")
-    if enable_kvcached() and version and VersionRange("==0.5.20").contains(version):
+    if enable_kvcached() and version and VersionRange("==0.5.20 || 0.5.24.dev1+gcd1dc28 || 1.0.0").contains(version):
         from kvcached.integration.sglang.scheduler.rank_coordination import patch_rank_coordination
 
         when_imported("sglang.srt.managers.scheduler")(patch_rank_coordination)
