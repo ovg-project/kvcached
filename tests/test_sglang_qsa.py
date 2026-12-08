@@ -46,6 +46,51 @@ def test_compressed_allocation_uses_index_storage_dtype(monkeypatch, compressed_
     assert api.create_kv_tensors.call_args.args[0] == compressed.nbytes
 
 
+@pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
+    manager = Mock()
+    manager.page_allocator.get_num_reserved_pages.return_value = 0
+    manager.available_size.return_value = 64
+    full = Mock()
+    full.page_allocator.get_num_reserved_pages.return_value = 0
+    full._memory_limit_page_bundle_bytes.return_value = 64
+
+    def make_manager(*args, permanent_block_ids, **kwargs):
+        manager.permanent_block_ids = set(permanent_block_ids)
+        return manager
+
+    api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.full((size,), 255, dtype=torch.uint8)],
+                          get_kv_cache_manager=make_manager)
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", 64)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    pages, layers, page_size = 32, 2, 4
+    storage = qsa._QSAStorage((layers, pages * 8), index_dtype, "cpu", pages,
+                              scale_shape=(pages * page_size, 2, 3))
+    pool = SimpleNamespace(qsa_compress_ratio=4, qsa_index_kv_heads=1, qsa_index_head_dim=8,
+                           full_kv_pool=SimpleNamespace(kvcached_allocator=full, _qsa_storage=storage))
+    backing = qsa.QSAIndexBacking(pool, storage.flat.shape, index_dtype, "cpu", page_size, pages)
+    assert backing.flat.data_ptr() == storage.flat.data_ptr()
+    assert all(t.is_contiguous() and t.dtype == torch.uint8 for t in storage.k_scales + storage.v_scales)
+    assert backing.available_size() == pages - 1
+    manager.alloc_exact.side_effect = lambda ids: None
+    assert not backing.acquire([17])
+    assert not backing.leases.live
+    manager.alloc_exact.side_effect = lambda ids: list(ids)
+    assert backing.acquire([16, 17])
+    storage.flat.view(layers, pages, -1)[:, 17].view(torch.uint8).fill_(42)
+    planes = storage.k_scales + storage.v_scales
+    for n, plane in enumerate(planes):
+        plane[17 * page_size:18 * page_size].fill_(n + 7)
+    backing.release([16])
+    assert backing.available_size() == pages - 2
+    assert all(plane[17 * page_size:18 * page_size].eq(n + 7).all() for n, plane in enumerate(planes))
+    assert storage.flat.view(layers, pages, -1)[:, 17].view(torch.uint8).eq(42).all()
+    backing.release([17])
+    assert backing.available_size() == pages - 1
+    assert not backing.leases.live and not backing.leases.refs
+
+
 def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
     memory_pool = SimpleNamespace(ElasticMHATokenToKVPool=object)
     monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool", memory_pool)

@@ -1995,6 +1995,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # storage dtype. The parent may call our _create_buffers()
                     # before returning, so install the logical fallback first.
                     self.store_dtype = dtype
+                    self._packed_kv_width: Optional[int] = None
                     self._requires_dense_kv = False
                     if hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
                         try:
@@ -2020,7 +2021,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     import kvcached.integration.sglang.interfaces as kvi
 
                     self.cell_size = (
-                        self.head_num * self.head_dim * self.store_dtype.itemsize
+                        self.head_num * (self._packed_kv_width or self.head_dim) * self.store_dtype.itemsize
                     )
 
                     if layer_num == 0:
@@ -2126,7 +2127,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             kvcache_shape=(
                                 self.size + self.page_size,
                                 self.head_num,
-                                self.head_dim,
+                                (self._packed_kv_width or self.head_dim),
                             ),
                             dtype=self.store_dtype,
                             device=self.device,
