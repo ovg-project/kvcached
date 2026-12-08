@@ -46,6 +46,14 @@ def test_compressed_allocation_uses_index_storage_dtype(monkeypatch, compressed_
     assert api.create_kv_tensors.call_args.args[0] == compressed.nbytes
 
 
+@pytest.mark.parametrize("key_width,value_width", [(0, 0), (8, 8), (96, 96), (128, 64)])
+def test_fp4_pool_rejects_unsupported_geometry_before_allocation(key_width, value_width):
+    pool = qsa._fp4_qsa_pool(object, {})()
+    pool.head_dim, pool.v_head_dim = key_width, value_width
+    with pytest.raises(qsa.KVCachedConfigError, match="equal power-of-two"):
+        pool._create_quantized_buffers()
+
+
 @pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
     manager = Mock()
@@ -82,11 +90,28 @@ def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
     planes = storage.k_scales + storage.v_scales
     for n, plane in enumerate(planes):
         plane[17 * page_size:18 * page_size].fill_(n + 7)
+    # Calculate the physical IDs from the real index and scale tensor views,
+    # independently of the lease mapper. Each row may span multiple pages.
+    def physical_ids(page):
+        rows = list(storage.flat.view(layers, pages, -1)[:, page].unbind())
+        rows.extend(plane[page * page_size:(page + 1) * page_size] for plane in planes)
+        physical = set()
+        for row in rows:
+            start = row.data_ptr() - storage.raw_pages.data_ptr()
+            physical.update(range(start // storage.physical, (start + row.nbytes - 1) // storage.physical + 1))
+        return physical - manager.permanent_block_ids - {0}
+
+    owned16, owned17 = physical_ids(16), physical_ids(17)
+    assert owned16 & owned17
     backing.release([16])
+    freed = {p for call in manager.free.call_args_list for p in call.args[0]}
+    assert freed == owned16 - owned17
+    manager.free.reset_mock()
     assert backing.available_size() == pages - 2
     assert all(plane[17 * page_size:18 * page_size].eq(n + 7).all() for n, plane in enumerate(planes))
     assert storage.flat.view(layers, pages, -1)[:, 17].view(torch.uint8).eq(42).all()
     backing.release([17])
+    manager.free.assert_called_once_with(sorted(owned17))
     assert backing.available_size() == pages - 1
     assert not backing.leases.live and not backing.leases.refs
 

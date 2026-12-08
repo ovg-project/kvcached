@@ -40,6 +40,7 @@ class _QSAStorage:
         self.physical = get_page_size_for_block(self.tile_bytes, PAGE_SIZE)
         if self.tile_bytes > self.physical:
             raise KVCachedConfigError("A QSA tile exceeds the configured VMM page size")
+        self.single_tile_planes = all(size == self.tile_bytes for size in sizes)
         self.planes = []
         end = 0
         for size in sizes:
@@ -64,6 +65,8 @@ class _QSAStorage:
             self.v_scales = list(raw[index_end + scale_count:total].view(layers, *scale_shape).unbind())
 
     def tiles(self, ids):
+        if self.single_tile_planes:
+            return {start + i for start, _ in self.planes for i in ids}
         return {tile for start, count in self.planes for i in ids
                 for tile in range(start + i * count, start + (i + 1) * count)}
 
@@ -341,8 +344,9 @@ class _CompressedAllocation(TorchFunctionMode):
 def _fp4_qsa_pool(base, options):
     class FP4QSAFullKVPool(base):  # type: ignore[misc, valid-type]
         def _create_quantized_buffers(self):
-            if self.head_dim % 16 or getattr(self, "v_head_dim", self.head_dim) != self.head_dim:
-                raise KVCachedConfigError("FP4 QSA requires equal K/V head widths divisible by 16")
+            width = self.head_dim
+            if width < 16 or width & (width - 1) or getattr(self, "v_head_dim", width) != width:
+                raise KVCachedConfigError("FP4 QSA requires equal power-of-two K/V head widths of at least 16")
             self.store_dtype = torch.uint8
             self._packed_kv_width = self.head_dim // 2
             self._requires_dense_kv = True

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-device startup smoke for the SGLang release with native QSA pools."""
 
-import importlib.metadata
 import inspect
 import os
 import subprocess
@@ -15,21 +14,21 @@ from unittest.mock import patch
 import pytest
 
 
-def test_release_autopatch_creates_qsa_pipeline_index():
+@pytest.mark.parametrize(("version", "storage"), [
+    ("1.0.0", "bf16"),
+    ("0.5.24.dev1+gcd1dc28", "fp4"),
+])
+def test_release_autopatch_creates_qsa_pipeline_index(version, storage):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA and the built kvcached extension")
-    try:
-        version = importlib.metadata.version("sglang")
-    except importlib.metadata.PackageNotFoundError:
-        pytest.skip("requires SGLang 1.0.0")
-    if version != "1.0.0":
-        pytest.skip("release startup regression runs on SGLang 1.0.0")
+    if pytest.importorskip("sglang").__version__ != version:
+        pytest.skip(f"requires SGLang {version}")
     env = dict(os.environ, ENABLE_KVCACHED="1", KVCACHED_AUTOPATCH="1", KVCACHED_PAGE_SIZE_MB="2")
-    subprocess.run([sys.executable, str(Path(__file__).resolve())], env=env, check=True, timeout=120)
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), storage], env=env, check=True, timeout=120)
 
 
-def _start():
+def _start(storage):
     import torch
 
     from kvcached.integration.sglang import (  # noqa: F401
@@ -67,14 +66,32 @@ def _start():
         for name, value in config.items():
             ctx.enter_context(patch.object(runtime_context, name, return_value=value))
         try:
+            quantization = {}
+            dtype = torch.bfloat16
+            if storage == "fp4":
+                from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                    FP4E4M3Block16KVCacheMethod,
+                )
+
+                dtype = torch.uint8
+                quantization["quant_method"] = FP4E4M3Block16KVCacheMethod()
             pool = QSATokenToKVPool(
-                size=4096, page_size=64, dtype=torch.bfloat16, head_num=1, head_dim=256,
+                size=4096, page_size=64, dtype=dtype, head_num=1, head_dim=256,
                 full_attention_layer_ids=[3, 7], device="cuda:0", mamba_pool=NS(mem_usage=0.0),
                 qsa_index_kv_heads=1, qsa_index_head_dim=128, qsa_compress_ratio=4,
-                qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16,
+                qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16, **quantization,
             )
-            pages = allocator.PagedTokenToKVPoolAllocator(4096, 64, torch.bfloat16, "cuda:0", pool, False)
+            pages = allocator.PagedTokenToKVPoolAllocator(4096, 64, dtype, "cuda:0", pool, False)
             assert pages._pipeline_index is pool._kvcached_qsa_index
+            if storage == "fp4":
+                full = pool.full_kv_pool
+                assert full.cell_size == 128 and full.kvcached_allocator.block_mem_size == 64 * 128
+                for codes in full.k_buffer + full.v_buffer:
+                    assert codes.dtype == torch.uint8 and codes.shape == (4160, 1, 128)
+                backing = pages._pipeline_index.storage
+                assert full.k_scale_buffer is backing.k_scales and full.v_scale_buffer is backing.v_scales
+                assert all(scale.shape == (4160, 1, 16) for scale in backing.k_scales + backing.v_scales)
+
             def start_worker(scheduler, model_config, resources):
                 scheduler.pp_group = resources.pp_group
                 scheduler.model_config = model_config
@@ -87,7 +104,7 @@ def _start():
             # Stub the bare upstream bootstrap, which loads model weights. All
             # installed KVCached constructor wrappers still run on a real Scheduler.
             stream = torch.cuda.current_stream()
-            resources = NS(pp_group=pipe, stream=stream, pages=pages,
+            resources = NS(pp_group=pipe, stream=torch.cuda.Stream(), pages=pages,
                            tp_worker=NS(model_runner=NS(forward_stream=stream)))
             native_init = inspect.unwrap(Scheduler.__init__)
             assert native_init.__module__ == "sglang.srt.managers.scheduler"
@@ -95,6 +112,7 @@ def _start():
                 worker.setattr(native_init, "__code__", start_worker.__code__)
                 worker.setattr(pipeline, "sum_pipeline_counts", lambda _, local, **kw: 2 * local)
                 scheduler = Scheduler(NS(hf_config=model), resources)
+            assert scheduler.schedule_stream.cuda_stream != stream.cuda_stream
             assert pages._pipeline_index.forward_stream is stream
             assert not hasattr(scheduler, "ps")
             assert scheduler._kvcached_coordinate_ranks
@@ -104,4 +122,4 @@ def _start():
 
 
 if __name__ == "__main__":
-    _start()
+    _start(sys.argv[1] if len(sys.argv) > 1 else "bf16")
