@@ -59,6 +59,17 @@ def reserve_checkpoints(batch, exchange):
             if batch.forward_mode.is_extend() and mamba.checkpoint_takes_state_slot(req):
                 wanted.append("state")
             if mamba.quantizes_checkpoints:
+                # The native result processor cannot finish a middle chunk.
+                # Its optional checkpoint uses the same branching/grid policy
+                # as the radix tree. Never recycle a cached state for a chunk
+                # which the tree will decline to insert.
+                middle = req is getattr(batch, "chunked_req", None)
+                if middle:
+                    end = min(len(req.full_untruncated_fill_ids), req.extend_end)
+                    tracked = req.kv.mamba_last_track_seqlen if cache.enable_mamba_extra_buffer else end
+                    if tracked is None or mamba._defers_checkpoint(req, end, tracked):
+                        offers.append(None)
+                        continue
                 wanted.append("quantized")
             if not wanted:
                 offers.append(None)

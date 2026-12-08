@@ -3,6 +3,7 @@
 """Single-device startup smoke for the SGLang release with native QSA pools."""
 
 import importlib.metadata
+import inspect
 import os
 import subprocess
 import sys
@@ -73,19 +74,27 @@ def _start():
             )
             pages = allocator.PagedTokenToKVPoolAllocator(4096, 64, torch.bfloat16, "cuda:0", pool, False)
             assert pages._pipeline_index is pool._kvcached_qsa_index
-            def start_worker(scheduler, model_config, allocator):
-                scheduler.pp_group = NS()
+            def start_worker(scheduler, model_config, resources):
+                scheduler.pp_group = resources.pp_group
                 scheduler.model_config = model_config
-                scheduler.token_to_kv_pool_allocator = allocator
+                scheduler.token_to_kv_pool_allocator = resources.pages
+                scheduler.tp_worker = resources.tp_worker
+                scheduler.schedule_stream = resources.stream
+                scheduler.enable_overlap = False
+                scheduler.tree_cache = None
 
-            # Run the installed __init__ on the release Scheduler, replacing only
-            # the captured native worker bootstrap, which would load model weights.
-            initializer = Scheduler.__init__
-            closure = dict(zip(initializer.__code__.co_freevars, initializer.__closure__ or ()))
+            # Stub the bare upstream bootstrap, which loads model weights. All
+            # installed KVCached constructor wrappers still run on a real Scheduler.
+            stream = torch.cuda.current_stream()
+            resources = NS(pp_group=NS(), stream=stream, pages=pages,
+                           tp_worker=NS(model_runner=NS(forward_stream=stream)))
+            native_init = inspect.unwrap(Scheduler.__init__)
+            assert native_init.__module__ == "sglang.srt.managers.scheduler"
             with pytest.MonkeyPatch.context() as worker:
-                worker.setattr(closure["original_init"], "cell_contents", start_worker)
+                worker.setattr(native_init, "__code__", start_worker.__code__)
                 worker.setattr(pipeline, "sum_pipeline_counts", lambda _, local, **kw: 2 * local)
-                scheduler = Scheduler(NS(hf_config=model), pages)
+                scheduler = Scheduler(NS(hf_config=model), resources)
+            assert pages._pipeline_index.forward_stream is stream
             assert not hasattr(scheduler, "ps")
             assert scheduler._kvcached_coordinate_ranks
             interfaces.set_pipeline_release_barrier(torch.cuda.current_stream().synchronize)

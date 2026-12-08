@@ -722,6 +722,27 @@ class CoordinationTests(ContextTestCase):
         storage.free_state_slots.assert_called_once()
         storage.free_checkpoints.assert_called_once()
 
+        # A level-2 non-branching middle chunk cannot finish the request.
+        # Even a full, evictable INT8 pool must keep its existing prefixes.
+        storage.reset_mock()
+        setattr(component, "checkpoint_takes_state_slot", mock.Mock(return_value=False))
+        setattr(component, "_defers_checkpoint", mock.Mock(return_value=True))
+        component.cache.enable_mamba_extra_buffer = True
+        component.cache.evict = mock.Mock()
+        storage.take_checkpoint_slot.return_value = None
+        component.cache.mamba_evictable_size = lambda: 3
+        batch.chunked_req = req
+        setattr(req, "extend_end", 4)
+        req.kv.mamba_last_track_seqlen = 4
+
+        def single_rank(name, offer, *, error):
+            self.assertIsNone(error)
+            return [offer]
+
+        checkpoints.reserve_checkpoints(batch, single_rank)
+        storage.take_checkpoint_slot.assert_not_called()
+        component.cache.evict.assert_not_called()
+
     def test_one_rank_extend_allocation_failure_stops_all_forward(self):
         schedulers, results = self.execute(
             [65536] * 4,
