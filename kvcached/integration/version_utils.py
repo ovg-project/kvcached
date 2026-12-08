@@ -35,7 +35,8 @@ class VersionRange:
         """Check if version falls within this range"""
         try:
             v = version.parse(ver)
-            if self.additional_releases and version.parse(v.public) in self.additional_releases:
+            if self.additional_releases and (v in self.additional_releases
+                                             or version.parse(v.public) in self.additional_releases):
                 return True
             for constraint in self.constraints:
                 if not constraint(v):

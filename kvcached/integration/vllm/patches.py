@@ -23,8 +23,6 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
-from packaging.specifiers import Specifier
-
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
@@ -444,9 +442,14 @@ VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.17.0,<0.35.0.dev0 || 0.35.0rc0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.35.0.dev0 || 0.35.0rc0"  # MRV2/native-cache adapter compatibility window
-VLLM_MANAGER_GROUP_VERSION = Specifier("==0.35.0rc0")
+# Qualification build from the upstream Qwen4 MoE merge.
+VLLM_QWEN4_BUILD = "0.35.0rc1.dev267+g937ab3837"
+VLLM_NATIVE_GROUP_BUILDS = f"0.35.0rc0 || {VLLM_QWEN4_BUILD}"
+VLLM_ALL_RANGE = f">=0.17.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_MRV2_RANGE = f">=0.29.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_MAMBA_TAIL_RANGE = f">=0.28.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_EXTENSIBLE_CONFIG_RANGE = f">=0.34.0.dev0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_MANAGER_GROUP_VERSION = VersionRange(f"=={VLLM_QWEN4_BUILD} || 0.35.0rc0")
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -3542,7 +3545,7 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.35.0.dev0 || 0.35.0rc0").contains(self.detected_version or "0"):
+        if not VersionRange(VLLM_MAMBA_TAIL_RANGE).contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
@@ -3893,7 +3896,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.35.0.dev0 || 0.35.0rc0").contains(self.detected_version)
+            VLLM_MAMBA_TAIL_RANGE).contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
