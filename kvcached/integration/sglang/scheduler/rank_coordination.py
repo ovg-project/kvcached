@@ -23,7 +23,14 @@ from .prefill_transaction import (
     PrefillPrepareDeferred,
     PrefillScheduleSnapshot,
 )
-from .rank_plan import batch_signature, common_plan, preview, request_slot
+from .rank_plan import (
+    batch_signature,
+    common_plan,
+    matched_prefix_len,
+    preview,
+    request_row,
+    request_slot,
+)
 
 LOG = logging.getLogger(__name__)
 _ACTIVE: ContextVar[Any] = ContextVar("kvcached_rank_coordination", default=None)
@@ -53,8 +60,8 @@ class RankCoordinator:
         ps = getattr(scheduler, "ps", None)
         self.tp_size = int(getattr(self.group, "world_size", getattr(ps, "tp_size", 1)))
         self.tp_rank = int(getattr(self.group, "rank_in_group", 0))
-        self.pp_size = int(getattr(ps, "pp_size", 1))
         pp_group = getattr(scheduler, "pp_group", None)
+        self.pp_size = int(getattr(ps, "pp_size", getattr(pp_group, "world_size", 1)))
         self.pp_rank = int(getattr(pp_group, "rank_in_group", 0))
         self.pp_cpu_group = getattr(pp_group, "cpu_group", None)
         if self.pp_size > 1 and (
@@ -333,6 +340,7 @@ class RankCoordinator:
                 with capacity(reservation.available + reused):
                     local_slots = int(query())
             elif demand_preview is not None:
+                assert logical is not None
                 with capacity(logical + reused):
                     local_slots = int(query())
             else:
@@ -592,12 +600,14 @@ def patch_rank_coordination(scheduler_module) -> bool:
     def admission_shape(admission):
         return {
             name: getattr(admission, name)
-            for name in ("prefix_len", "extend_len", "max_new_tokens", "is_chunked")
+            for name in ("prefix_len", "extend_len", "max_new_tokens", "is_chunked", "replay_len", "chunk_limit")
+            if hasattr(admission, name)
         }
 
     budget_properties = {
         name: getattr(PrefillAdder, name)
         for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens")
+        if name != "rem_swa_tokens" or hasattr(PrefillAdder, name)
     }
     for name, prop in budget_properties.items():
         if not isinstance(prop, property):
@@ -670,6 +680,9 @@ def patch_rank_coordination(scheduler_module) -> bool:
             return result
         finally:
             _ACTIVE.reset(token)
+            index = getattr(getattr(self, "token_to_kv_pool_allocator", None), "_pipeline_index", None)
+            if index is not None:
+                index.release_pipeline_decode()
 
     @functools.wraps(original_grammar)
     def grammar(self, *args, **kwargs):
@@ -806,8 +819,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
         local_input = {
             "rid": str(req.rid),
             "input": len(req.full_untruncated_fill_ids),
-            "context": len(req.prefix_indices) + int(req.host_hit_length),
-            "prefix": len(req.prefix_indices),
+            "context": matched_prefix_len(req) + int(req.host_hit_length),
+            "prefix": matched_prefix_len(req),
             "host": int(req.host_hit_length),
             "swa_host": int(getattr(req, "swa_host_hit_length", 0)),
             "needs_load": bool(req.needs_host_load_back()),
@@ -833,6 +846,21 @@ def patch_rank_coordination(scheduler_module) -> bool:
             getattr(cache, "__dict__", {}).get("load_back") if cache is not None else None
         )
         load_state = {"called": False, "success": None}
+        budget: Any = getattr(self, "memory_budget", None)
+        state_slots_fit: Any = getattr(budget, "state_slots_fit", None)
+        own_slots_fit = getattr(budget, "__dict__", {}).get("state_slots_fit")
+
+        def coordinated_slots_fit(count):
+            # This check precedes _select_prefill_admission in the native
+            # adder. A local early return would skip the peers' next vote.
+            if _ACTIVE.get() is None:
+                return state_slots_fit(count)
+            ready, error = False, None
+            try:
+                ready = state_slots_fit(count)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            return all(runtime.exchange("admission_state_slots", ready, error=error))
         if original_init_load_back is not None and original_load_back is not None:
 
             def tracked_load_back(*load_args, **load_kwargs):
@@ -854,32 +882,25 @@ def patch_rank_coordination(scheduler_module) -> bool:
             loaded_count = 0
             if loaded is not None:
                 try:
-                    loaded_count = len(loaded[0])
+                    loaded_count = int(loaded[0]) if hasattr(req, "extend_end") else len(loaded[0])
                 except Exception as exc:
                     load_error = f"{type(exc).__name__}: {exc}"
                     ready = False
-            context = len(req.prefix_indices) + loaded_count
+            context = matched_prefix_len(req) + loaded_count
             if not runtime.materialized(req, ready=ready, context=context, error=load_error):
                 return None
             return loaded
 
         if original_init_load_back is not None:
             cache.init_load_back = coordinated_init_load_back
+        if state_slots_fit is not None:
+            budget.state_slots_fit = coordinated_slots_fit
         try:
             try:
                 if hasattr(self, "_mamba_gap_budget_for_req"):
-                    from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+                    from kvcached.integration.sglang.patches import _sglang_prefill_token_charge
 
-                    runtime.outer_required = (
-                        len(req.full_untruncated_fill_ids)
-                        - len(req.prefix_indices)
-                        + min(
-                            max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
-                            CLIP_MAX_NEW_TOKENS,
-                        )
-                        + self.page_size
-                        + self._mamba_gap_budget_for_req(req)
-                    )
+                    runtime.outer_required = _sglang_prefill_token_charge(self, req, self.page_size)
                 result = original_add(self, req, *args, **kwargs)
             except _PrefillDeferred:
                 result = AddReqResult.OTHER
@@ -888,6 +909,11 @@ def patch_rank_coordination(scheduler_module) -> bool:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
+            if state_slots_fit is not None:
+                if own_slots_fit is None:
+                    del budget.state_slots_fit
+                else:
+                    budget.state_slots_fit = own_slots_fit
             if original_init_load_back is not None:
                 if own_init_load_back is None:
                     del cache.init_load_back
@@ -961,19 +987,19 @@ def patch_rank_coordination(scheduler_module) -> bool:
         if runtime is not None:
             materialization = runtime.admission_materialization
             if materialization is not None and materialization["required"]:
-                if not runtime.materialized(req, ready=True, context=len(req.prefix_indices)):
+                if not runtime.materialized(req, ready=True, context=matched_prefix_len(req)):
                     raise _PrefillDeferred()
             runtime.agree(
                 "admission_commit",
                 {
                     "rid": str(req.rid),
-                    "prefix": len(req.prefix_indices),
+                    "prefix": matched_prefix_len(req),
                     "shape": admission_shape(admission),
                 },
             )
         result = original_commit(self, req, admission, *args, **kwargs)
         if runtime is not None and runtime.prefill_attempt is not None:
-            if hasattr(req, "lock_receipt"):
+            if hasattr(req, "lock_receipt") or hasattr(req, "lock"):
                 runtime.prefill_attempt.record_admission(req)
         return result
 
@@ -986,13 +1012,16 @@ def patch_rank_coordination(scheduler_module) -> bool:
             "chunk_input",
             {
                 "rid": str(req.rid),
-                "prefix": len(req.prefix_indices),
+                "prefix": matched_prefix_len(req),
                 "input": len(req.full_untruncated_fill_ids),
                 "max_new": req.sampling_params.max_new_tokens,
             },
         )
         if runtime.planned and runtime.row(req) is None:
-            req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices))
+            if hasattr(req, "extend_end"):
+                req.extend_end = req.prefix_len
+            else:
+                req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices))
             return req
         result, error = (None, None)
         try:
@@ -1005,8 +1034,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
             "chunk_result",
             {
                 "pending": result is not None,
-                "start": req.extend_range.start,
-                "tokens": req.extend_range.length,
+                "start": request_row(req, "P")["context"],
+                "tokens": request_row(req, "P")["tokens"],
                 "admitted": [str(r.rid) for r in self.can_run_list],
             },
             error=error,
@@ -1085,6 +1114,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                         name + ".ready", {"ready": miss is None, "miss": miss}, error=error
                     )
                     if all((state["ready"] for state in states)):
+                        transaction.commit()
                         return result
                     rollback_error = None
                     try:

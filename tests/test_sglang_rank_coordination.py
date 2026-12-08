@@ -507,6 +507,47 @@ class CoordinationTests(ContextTestCase):
 
 
 class PurePlanTests(unittest.TestCase):
+    def test_preview_passes_remaining_chunk_to_native_selector(self):
+        waiting = Req("waiting", tokens=32, host=4)
+        chunk = Req("chunk", tokens=8, host=0)
+        scheduler = NS(
+            waiting_queue=[waiting], chunked_req=chunk, tree_cache=NS(supports_mamba=lambda: False),
+            token_to_kv_pool_allocator=NS(), tp_worker=NS(model_runner=NS(attn_backend=NS())),
+            page_size=4, max_prefill_tokens=64, chunked_prefill_size=16, max_prefill_bs=8,
+            max_running_requests=8, new_token_ratio_tracker=NS(current=1), truncation_align_size=None,
+        )
+        running = NS(reqs=[], batch_is_full=False, is_prefill_only=False)
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                budget = NS(total_offset=0, current_offset=0, swa_offset=0)
+                adder = mock.Mock(memory_budget=budget, page_size=4, per_req_token_overhead=4,
+                                  rem_total_tokens=1024, prefill_max_requests=None, can_run_list=[],
+                                  is_hybrid_swa=False, exact_chunk_fill=True)
+                adder.add_chunked_req.side_effect = lambda req: (
+                    adder.can_run_list.append(req) or (req if pending else None)
+                )
+                adder._lock_node.return_value = ExitStack()
+                adder._mamba_gap_budget_for_req.return_value = 0
+                adder.ceil_paged_tokens.side_effect = int
+                class Verdict(Enum):
+                    CONTINUE = auto()
+                    OTHER = auto()
+                def select(req, *, has_chunked_req, **kwargs):
+                    self.assertIs(has_chunked_req, pending)
+                    return Verdict.OTHER if has_chunked_req else NS(prefix_len=4, extend_len=12, max_new_tokens=0)
+                adder._select_prefill_admission.side_effect = select
+                adder.budget_state.return_value = Verdict.CONTINUE
+                with mock.patch.dict(sys.modules, {
+                    "sglang.srt.managers.schedule_policy": NS(
+                        CLIP_MAX_NEW_TOKENS=256, AddReqResult=Verdict, PrefillAdder=lambda *a, **k: adder),
+                    "sglang.srt.runtime_context": NS(get_schedule=lambda: NS(prefill_max_requests=None)),
+                }):
+                    result = plans.preview(scheduler, running, slots=8)
+                self.assertEqual([r["rid"] for r in result["p"]["rows"]],
+                                 ["chunk"] if pending else ["chunk", "waiting"])
+                self.assertEqual((budget.total_offset, budget.current_offset), (0, 0) if pending else (4, 4))
+                self.assertEqual(waiting.extend_range.length, 32)
+
     def test_signature_does_not_read_cuda_tensors(self):
 
         class Tensor:

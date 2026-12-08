@@ -53,10 +53,32 @@ def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", parallel)
     monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
     monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda: False)
 
     initialize = qsa.qsa_initializer(object)
     with pytest.raises(qsa.KVCachedConfigError, match="pipeline parallel size 1"):
         initialize(object(), device="cuda")
+
+
+def test_decode_reservation_reuses_exact_pages_and_returns_only_unused_ones():
+    backing = object.__new__(qsa.QSAIndexBacking)
+    backing.flat = torch.empty(0)
+    backing._pp_decode_pages = []
+    backing.full_manager = Mock()
+    backing.full_manager.alloc_packed.side_effect = [[8, 19], None]
+    freed = []
+    backing.full_manager.free.side_effect = freed.extend
+
+    assert backing.reserve_pipeline_decode(2)
+    assert backing.reserve_pipeline_decode(1)
+    assert not backing.reserve_pipeline_decode(3)
+    with pytest.raises(qsa.KVCachedConfigError, match="exceeded"):
+        backing.take_pipeline_decode(3)
+    assert backing.take_pipeline_decode(1) == [8]
+    backing.release_pipeline_decode()
+    backing.release_pipeline_decode()
+    assert freed == [19]
+    assert [call.args for call in backing.full_manager.alloc_packed.call_args_list] == [(2,), (1,)]
 
 
 def test_shared_index_tiles_are_mapped_and_zeroed_once(monkeypatch):
@@ -231,3 +253,59 @@ def test_report_prices_only_the_native_failed_batch(monkeypatch, all_reused, mat
     index.exact_recovery_quote.assert_not_called()
     if expected:
         publish.assert_called_with(0, 4)
+
+@pytest.mark.parametrize("local_miss", [True, False])
+def test_prepare_miss_keeps_borrowed_prefix_and_continuation(local_miss):
+    from kvcached.integration.sglang.scheduler.prefill_transaction import (
+        PrefillAllocationMiss,
+        PrefillAllocationTransaction,
+    )
+
+    def request(row, slot):
+        kv = SimpleNamespace(req_pool_idx=row, holds_kv=row is not None,
+                             mamba_pool_idx=None if slot is None else torch.tensor(slot),
+                             holds_mamba=slot is not None, mamba_ping_pong_track_buffer=None,
+                             kv_allocated_len=4 if row else 0, kv_committed_len=4 if row else 0)
+        return SimpleNamespace(kv=kv)
+
+    old, fresh = request(2, 6), request(None, None)
+    manager = Mock()
+    pool = Mock()
+    pool._aux_cache = None
+    index = object.__new__(qsa.QSAIndexBacking)
+    index.flat = torch.empty(0)
+    pair = SimpleNamespace(_kvcached_qsa_index=index)
+    allocator = SimpleNamespace(get_kvcache=lambda: pair)
+
+    def alloc_extend():
+        patches._sglang_journal_blocks(manager, [11])
+        if local_miss:
+            raise patches.KVCachePoolExhausted("index short")
+        return [4, 11]  # A borrowed prefix tail followed by a new page.
+
+    allocator.alloc_extend = alloc_extend
+    batch = SimpleNamespace(reqs=[old, fresh], token_to_kv_pool_allocator=allocator,
+                            req_to_token_pool=pool)
+    transaction = PrefillAllocationTransaction.create(batch)
+    assert transaction is not None
+
+    def prepare():
+        with transaction:
+            fresh.kv.req_pool_idx, fresh.kv.holds_kv = 3, True
+            fresh.kv.mamba_pool_idx, fresh.kv.holds_mamba = torch.tensor(7), True
+            allocator.alloc_extend()
+            old.kv.kv_committed_len = 8
+
+    if local_miss:
+        with pytest.raises(PrefillAllocationMiss):
+            prepare()
+    else:
+        prepare()
+    transaction.rollback()  # All stages roll back a failed prepare before forward.
+
+    manager.free.assert_called_once_with([11])
+    pool.free.assert_called_once_with(fresh)
+    pool.mamba_allocator.free.assert_called_once()
+    assert pool.mamba_allocator.free.call_args.args[0].tolist() == [7]
+    assert (old.kv.req_pool_idx, old.kv.mamba_pool_idx.item(), old.kv.kv_committed_len) == (2, 6, 4)
+    assert fresh.kv.req_pool_idx is None and fresh.kv.mamba_pool_idx is None

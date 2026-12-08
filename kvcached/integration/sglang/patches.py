@@ -1536,6 +1536,10 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         )
                     self.kvcached_allocator = kvcache.kvcached_allocator
                     self.num_pages = size // page_size
+                    self._pipeline_index = (getattr(kvcache, "_kvcached_qsa_index", None)
+                                            if pipeline_stages() > 1 else None)
+                    if self._pipeline_index is not None:
+                        self._kvcached_release_decode_reservation = self._pipeline_index.release_pipeline_decode
                     # The native PagedTokenToKVPoolAllocator init sets this, and
                     # 0.5.20's SWA allocator reads it on every free at
                     # page_size > 1.
@@ -1637,7 +1641,10 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                     )
 
                     if num_new_pages > 0:
-                        block_ids = self.kvcached_allocator.alloc_packed(num_new_pages)
+                        if self._pipeline_index is None:
+                            block_ids = self.kvcached_allocator.alloc_packed(num_new_pages)
+                        else:
+                            block_ids = self._pipeline_index.take_pipeline_decode(num_new_pages)
                         if block_ids is None:
                             return _sglang_capacity_miss(
                                 self, num_new_pages, "pages",
@@ -1664,6 +1671,12 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                                           tree_cache: Any,
                                           requests: Any = None,
                                           spec_algorithm: Any = None) -> bool:
+                    if self._pipeline_index is not None:
+                        from kvcached.integration.sglang.scheduler.rank_coordination import active
+                        if active() is None:
+                            raise KVCachedConfigError("Pipeline QSA decode requires coordinated scheduling")
+                        self.evict_to_free_tokens(tree_cache, num_tokens)
+                        return self._pipeline_index.reserve_pipeline_decode(-(-num_tokens // self.page_size))
                     if pipeline_stages() > 1:
                         if requests is None and spec_algorithm is None:
                             # SGLang 0.5.19's native gate accepts only these arguments.

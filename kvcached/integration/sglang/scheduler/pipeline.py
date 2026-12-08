@@ -29,13 +29,23 @@ def _sum_startup_group(group, value, phase, timeout):
     return sum(int(store.get(key)) for key in keys)
 
 
+def _parallel(scheduler):
+    parallel = getattr(scheduler, "ps", None)
+    if parallel is None and getattr(scheduler, "pp_group", None) is not None:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+    return parallel
+
+
 def sum_pipeline_counts(scheduler, local_count, *, phase="control"):
     """Sum startup counts over each TP group, then each PP column."""
     seconds = getattr(getattr(scheduler, "server_args", None), "dist_timeout", None)
     timeout = timedelta(seconds=seconds if seconds is not None else 120)
-    if scheduler.ps.tp_size > 1:
+    parallel = _parallel(scheduler)
+    if parallel.tp_size > 1:
         local_count = _sum_startup_group(scheduler.tp_cpu_group, local_count, phase, timeout)
-    if scheduler.ps.pp_size > 1:
+    if parallel.pp_size > 1:
         local_count = _sum_startup_group(scheduler.pp_group.cpu_group, local_count, phase, timeout)
     return local_count
 
@@ -47,14 +57,26 @@ def managed_dsv4_allocator(scheduler: Any) -> Any:
 
 
 def select_rank_coordination(scheduler):
-    """Every DSV4 rank votes, including ranks that constructed native storage."""
-    ps = getattr(scheduler, "ps", None)
+    """Select scheduling from the global model and each rank's actual storage."""
+    ps = _parallel(scheduler)
     if ps is None or ps.tp_size * ps.pp_size == 1:
         return False
     from sglang.srt.configs.model_config import is_deepseek_v4
 
-    if not is_deepseek_v4(scheduler.model_config.hf_config):
-        return False
+    config = scheduler.model_config.hf_config
+    if not is_deepseek_v4(config):
+        if ps.pp_size == 1:
+            return False
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        if parse_qsa_profile(config) is None:
+            return False
+        allocator = scheduler.token_to_kv_pool_allocator
+        count = sum_pipeline_counts(scheduler, int(getattr(allocator, "_pipeline_index", None) is not None),
+                                    phase="qsa-index")
+        if count not in (0, ps.tp_size * ps.pp_size):
+            raise RuntimeError("Managed QSA index storage must be available on every TP/PP rank")
+        return count != 0
     managed = sum_pipeline_counts(scheduler, int(managed_dsv4_allocator(scheduler) is not None),
                                   phase="backing")
     if managed not in (0, ps.tp_size * ps.pp_size):
@@ -76,7 +98,7 @@ class PipelineProgress:
     def __init__(self, scheduler, allocator=None):
         self.scheduler = scheduler
         self.allocator = allocator
-        self.size = scheduler.ps.pp_size
+        self.size = _parallel(scheduler).pp_size
         self.round = 0
         self.pending: deque[tuple[int, list[Any]]] = deque()
 
@@ -154,7 +176,7 @@ def patch_pipeline_progress(scheduler_class):
     @wraps(original_init)
     def initialize(self):
         original_init(self)
-        if self.ps.pp_size > 1 and getattr(self, "_kvcached_coordinate_ranks", False):
+        if getattr(self, "_kvcached_coordinate_ranks", False) and _parallel(self).pp_size > 1:
             allocator = managed_dsv4_allocator(self)
             from kvcached.integration.sglang.interfaces import set_pipeline_release_barrier
 

@@ -47,7 +47,9 @@ def check_startup(rank, startup):
     managed = NS(_kvcached_backing_demand=lambda need: {})
     native = NS()
     classifier = NS(is_deepseek_v4=lambda config: config == "dsv4")
-    with mock.patch.dict(sys.modules, {"sglang.srt.configs.model_config": classifier}), \
+    qsa = NS(parse_qsa_profile=lambda config: object() if config == "qsa" else None)
+    with mock.patch.dict(sys.modules, {"sglang.srt.configs.model_config": classifier,
+                                      "sglang.srt.layers.attention.qsa.config": qsa}), \
             mock.patch.object(get_kvcached_logger(), "info") as log:
         startup.token_to_kv_pool_allocator = managed
         assert select_rank_coordination(startup)
@@ -59,6 +61,16 @@ def check_startup(rank, startup):
             select_rank_coordination(startup)
         startup.model_config.hf_config = "other"
         assert not select_rank_coordination(startup)
+        if startup.ps.pp_size > 1:
+            startup.model_config.hf_config = "qsa"
+            startup.token_to_kv_pool_allocator = NS(_pipeline_index=object())
+            assert select_rank_coordination(startup)
+            if rank == 0:
+                startup.token_to_kv_pool_allocator = native
+            with pytest.raises(RuntimeError, match="every TP/PP rank"):
+                select_rank_coordination(startup)
+            startup.token_to_kv_pool_allocator = native
+            assert not select_rank_coordination(startup)
         if rank == 0:
             prefix = f"DeepSeek-V4 startup (TP={startup.ps.tp_size}, PP={startup.ps.pp_size}): "
             assert [args[0] % args[1:] for args, _ in log.call_args_list] == [
