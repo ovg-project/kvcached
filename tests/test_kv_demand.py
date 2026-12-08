@@ -505,6 +505,114 @@ def test_sglang_native_admission_boundary_posts_and_waits(
     assert scheduler._kvcached_prefill_miss is None
 
 
+@pytest.mark.parametrize("version,expected_blocks", [("0.5.21", 10), ("0.5.23", 13), ("1.0.0", 15)])
+def test_sglang_window_budget_wakes_only_after_capacity_grows(monkeypatch, version, expected_blocks):
+    from kvcached.integration.sglang import patches
+
+    scheduler, manager = _sglang_scheduler()
+    scheduler.running_batch = types.SimpleNamespace(batch_is_full=True)
+    req = types.SimpleNamespace(full_untruncated_fill_ids=range(8), prefix_len=4,
+                                sampling_params=types.SimpleNamespace(max_new_tokens=1), output_ids=[])
+    scheduler.waiting_queue = [req]
+
+    class WindowBudget:
+        total_offset = 8
+        swa_offset = 2
+        window_capacity = 10
+
+        @property
+        def remaining_total(self):
+            return 50 - self.total_offset
+
+    window_name = "remaining_window_tokens" if version == "1.0.0" else "remaining_swa"
+    setattr(WindowBudget, window_name, property(lambda self: self.window_capacity - self.swa_offset))
+    budget = WindowBudget()
+
+    class PrefillAdder:
+        page_size = 2
+        per_req_token_overhead = 4
+        is_hybrid_swa = True
+        is_hybrid_ssm_cache = False
+        memory_budget = budget
+
+        def _mamba_gap_budget_for_req(self, req, *, include_host_hit=False):
+            return 5 if include_host_hit else 2
+
+        def add_one_req(self, req):
+            return types.SimpleNamespace(name="NO_TOKEN" if budget.window_capacity < 12 else "CONTINUE")
+
+    if version == "0.5.23":
+        setattr(PrefillAdder, "_request_slot_reserve_for_req", lambda self, req: 3)
+    elif version == "1.0.0":
+        setattr(PrefillAdder, "_prefill_charge", lambda self, req: (21, 2))
+    module = types.SimpleNamespace(PrefillAdder=PrefillAdder)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patches.PrefillAdderDemandPatch().patch_add_one_req(module)
+    with patches._sglang_demand_round(scheduler):
+        assert PrefillAdder().add_one_req(req).name == "NO_TOKEN"
+    assert manager.posted == [expected_blocks]
+    budget.total_offset += 4
+    budget.swa_offset += 2
+    with patches._sglang_demand_round(scheduler):
+        assert scheduler.running_batch.batch_is_full
+    budget.window_capacity += 2
+    with patches._sglang_demand_round(scheduler):
+        assert not scheduler.running_batch.batch_is_full
+        assert PrefillAdder().add_one_req(req).name == "CONTINUE"
+
+
+def test_sglang_sharded_prefill_converts_demand_and_overlap_to_rank_local_blocks(monkeypatch):
+    from kvcached.integration.sglang import patches
+
+    scheduler, manager = _sglang_scheduler()
+    scheduler.page_size = 16
+    admitted = types.SimpleNamespace(prefix_len=17, extend_end=65)
+    waiting = object()
+    scheduler.waiting_queue = [waiting]
+
+    class PrefillAdder:
+        page_size = 16
+        logical_page_size = 64  # Four CP ranks.
+        can_run_list = [admitted]
+        is_hybrid_swa = is_hybrid_ssm_cache = False
+        memory_budget = types.SimpleNamespace(total_offset=64, remaining_total=0)
+
+        def _prefill_charge(self, req):
+            return 63, 0
+
+        def add_one_req(self, req):
+            return types.SimpleNamespace(name="NO_TOKEN")
+
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patches.PrefillAdderDemandPatch().patch_add_one_req(types.SimpleNamespace(PrefillAdder=PrefillAdder))
+    with patches._sglang_demand_round(scheduler):
+        manager.allocated = 3
+        PrefillAdder().add_one_req(waiting)
+    assert scheduler._kvcached_prefill_miss == 2  # 128 global tokens / 64 per group.
+    assert scheduler._kvcached_prefill_demand == 1  # Only the 65th token needs a fresh group.
+    assert manager.posted == [4]  # Three local allocations and one outstanding block.
+
+
+def test_sglang_joint_native_budget_does_not_expose_a_token_count(monkeypatch):
+    from kvcached.integration.sglang import patches
+
+    class PrefillAdder:
+        memory_budget = types.SimpleNamespace(prices_by_demand=True)
+
+        @property
+        def rem_total_tokens(self):
+            raise AssertionError("joint budget has no remaining token count")
+
+        def add_one_req(self, req):
+            return req
+
+    module = types.SimpleNamespace(PrefillAdder=PrefillAdder)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patches.PrefillAdderDemandPatch().patch_add_one_req(module)
+    req = object()
+    assert PrefillAdder().add_one_req(req) is req
+
+
 def test_sglang_captures_mamba_reserve_before_admission_mutates_request(monkeypatch):
     from kvcached.integration.sglang import patches
 

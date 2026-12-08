@@ -493,6 +493,7 @@ def _sglang_demand_round(scheduler: Any):
         elif _SGLANG_DEMAND.prefill_tried or not getattr(scheduler, "waiting_queue", None):
             scheduler._kvcached_prefill_miss = None
             scheduler._kvcached_prefill_demand = None
+            scheduler._kvcached_prefill_retry_budget = None
         elif need is None:
             need = getattr(scheduler, "_kvcached_prefill_demand",
                            getattr(scheduler, "_kvcached_prefill_miss", None))
@@ -628,6 +629,8 @@ def _sglang_prefill_miss_is_backed(scheduler: Any, manager: Any, miss: int) -> b
             # the old rounded threshold. Let native admission decide once;
             # another rejection records the new reservation and capacity.
             return True
+    if callable(budget):
+        return budget()
     allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
     cache = getattr(scheduler, "tree_cache", None)
     for available_name, evictable_name, previous in budget:
@@ -653,6 +656,26 @@ def _sglang_prefill_miss_is_backed(scheduler: Any, manager: Any, miss: int) -> b
 
 def _sglang_prefill_retry_budgets(adder: Any) -> Any:
     """Snapshot native resource budgets before a candidate temporarily pins cache."""
+    memory = getattr(adder, "memory_budget", None)
+    if memory is not None:
+        # 0.5.21 moved the counters into the budget. Let its implementation
+        # select the right cache, window and CP units before and after a miss.
+        window = "remaining_window_tokens" if hasattr(type(memory), "remaining_window_tokens") else "remaining_swa"
+        has_window = adder.is_hybrid_swa
+        has_slots = getattr(adder, "rem_mamba_slots", None) is not None
+        has_state_cache = adder.is_hybrid_ssm_cache
+
+        def capacities():
+            values = [memory.remaining_total + memory.total_offset]
+            if has_window:
+                values.append(getattr(memory, window) + memory.swa_offset)
+            if has_slots:
+                free = memory.allocator.mamba_allocator.schedulable_available_size()
+                values.append(free + (memory.tree_cache.mamba_evictable_size() if has_state_cache else 0))
+            return values
+
+        before = capacities()
+        return lambda: any(now > old for now, old in zip(capacities(), before))
     remaining = getattr(adder, "rem_total_tokens", None)
     if remaining is None:
         return None  # Legacy adapters retain their block-manager retry.
@@ -821,6 +844,20 @@ def _sglang_request_need_tokens(req: Any) -> int:
         CLIP_MAX_NEW_TOKENS = 4096
     return max(0, len(fill) - prefix_len) + min(
         max_new, int(CLIP_MAX_NEW_TOKENS))
+
+
+def _sglang_prefill_token_charge(adder: Any, req: Any, page_size: int) -> int:
+    if hasattr(adder, "_prefill_charge"):
+        # 1.0 prices beam decode and request rows in tokens, state slots separately.
+        tokens, _ = adder._prefill_charge(req)
+        return tokens
+    tokens = _sglang_request_need_tokens(req) + getattr(adder, "per_req_token_overhead", page_size)
+    if hasattr(adder, "_request_slot_reserve_for_req"):
+        # 0.5.22/23 include the state loaded with the host prefix.
+        return (tokens + adder._request_slot_reserve_for_req(req)
+                + adder._mamba_gap_budget_for_req(req, include_host_hit=True))
+    gap = getattr(adder, "_mamba_gap_budget_for_req", None)
+    return tokens + (max(0, int(gap(req))) if gap else 0)
 
 
 def _sglang_capacity_miss(owner: Any, need_size: Any, unit: str,
@@ -4403,26 +4440,29 @@ class PrefillAdderDemandPatch(VersionAwarePatch, BasePatch):
         def note_demand(self, req: Any, *args: Any, **kwargs: Any) -> Any:
             from kvcached.integration.sglang.scheduler.rank_coordination import active
 
-            if active() is not None:
+            memory = getattr(self, "memory_budget", None)
+            # SGLang's unified-memory allocator prices a joint demand and
+            # deliberately raises on scalar capacity reads. It is native-owned.
+            if active() is not None or getattr(memory, "prices_by_demand", False):
                 return original(self, req, *args, **kwargs)
             enabled = enable_kvcached()
             if enabled:
-                page_size = max(1, int(getattr(self, "page_size", 1) or 1))
+                # With sharded CP, one page on each rank backs a logical group.
+                width = getattr(self, "logical_page_size", None) or getattr(self, "page_size", 1)
+                page_size = max(1, int(width or 1))
                 # Capture before admission can load a prefix, bind a Mamba slot,
                 # or debit the running/accepted requests' output reservation.
-                raw_offset = getattr(self, "rem_total_token_offset", 0) or 0
+                raw_offset = (memory.total_offset if memory is not None
+                              else getattr(self, "rem_total_token_offset", 0)) or 0
                 offset = max(0, int(raw_offset))
-                tokens = _sglang_request_need_tokens(req) + offset
                 ignore_eos = (getattr(getattr(req, "sampling_params", None), "ignore_eos", False)
                               and getattr(getattr(self, "tree_cache", None), "disable", True))
                 retry_budgets = None if ignore_eos else _sglang_prefill_retry_budgets(self)
-                if not ignore_eos:
-                    mamba_budget = getattr(self, "_mamba_gap_budget_for_req", None)
-                    mamba_reserve = int(mamba_budget(req)) if callable(mamba_budget) else 0
-                    # Normal admission rejects at >= and reserves a whole page
-                    # of alignment slack. ignore_eos uses different gates; keep
-                    # its existing estimate rather than applying this boundary.
-                    tokens += page_size + max(0, mamba_reserve) + 1
+                if ignore_eos:
+                    tokens = _sglang_request_need_tokens(req) + offset
+                else:
+                    # An equal remaining budget can still fail the strict admission gate.
+                    tokens = _sglang_prefill_token_charge(self, req, page_size) + offset + 1
                 blocks = -(-tokens // page_size)
             result = original(self, req, *args, **kwargs)
             if enabled:
