@@ -631,7 +631,7 @@ class CoordinationTests(ContextTestCase):
 
             def __init__(self, storage):
                 self.storage = storage
-                self.cache = NS(components={kind: self}, disable=False,
+                self.cache = NS(components={kind: self}, disable=False, mamba_evictable_size=lambda: 0,
                                 token_to_kv_pool_allocator=NS(_pipeline_index=object()))
 
             def _state(self):
@@ -654,7 +654,10 @@ class CoordinationTests(ContextTestCase):
                 return token_ids_len
 
         checkpoints.patch_checkpoint_component(Mamba)
-        for quantized, miss in ((False, True), (False, False), (True, True), (True, False)):
+        for quantized, miss, recycle in (
+            (False, True, False), (False, False, False), (True, True, False),
+            (True, False, False), (True, True, True),
+        ):
             self.world.rounds.clear()
 
             def worker(rank):
@@ -669,20 +672,55 @@ class CoordinationTests(ContextTestCase):
                 storage.take_checkpoint_slot.return_value = None if miss and rank == 3 else rank + 20
                 component = Mamba(storage)
                 component.quantizes_checkpoints = quantized
+                component.cache.mamba_evictable_size = lambda: int(recycle)
+                if recycle and rank == 3:
+                    storage.take_checkpoint_slot.side_effect = [None, rank + 20]
+                component.cache.evict = mock.Mock()
                 req = Req("checkpoint", tokens=4, host=0)
                 batch = NS(reqs=[req], tree_cache=component.cache, forward_mode=NS(is_extend=lambda: True))
                 checkpoints.reserve_checkpoints(batch, vote)
                 params = NS(mamba_checkpoint_deferred=False)
                 size = component.prepare_for_caching_req(req, params, 4, False)
-                self.assertEqual(size, 0 if miss else 4)
-                self.assertEqual(params.mamba_checkpoint_deferred, miss)
+                skipped = miss and not recycle
+                self.assertEqual(size, 0 if skipped else 4)
+                self.assertEqual(params.mamba_checkpoint_deferred, skipped)
                 self.assertIsNone(getattr(req, "_kvcached_checkpoint", None))
-                self.assertEqual(storage.free_state_slots.call_count, int(miss and (rank != 3 or quantized)))
-                self.assertEqual(storage.free_checkpoints.call_count, int(miss and rank != 3 and quantized))
-                if not miss and quantized:
+                self.assertEqual(storage.free_state_slots.call_count, int(skipped and (rank != 3 or quantized)))
+                self.assertEqual(storage.free_checkpoints.call_count, int(skipped and rank != 3 and quantized))
+                self.assertEqual(component.cache.evict.call_count, int(recycle))
+                if recycle:
+                    self.assertEqual(component.cache.evict.call_args.args[0].mamba_num, 1)
+                if not skipped and quantized:
                     self.assertEqual(params.value, rank + 20)
 
-            self.assertEqual(self.world.run(worker), [None] * 4)
+            with mock.patch.dict(sys.modules, {"sglang.srt.mem_cache.base_prefix_cache": NS(EvictParams=NS)}):
+                self.assertEqual(self.world.run(worker), [None] * 4)
+
+        class Session:
+            publishes = False
+
+            def checkpoints_into_tree(self, req):
+                return self.publishes
+
+            def try_cache_finished_req(self, req):
+                self.retained = req
+                return True
+
+        storage = mock.Mock()
+        component = Mamba(storage)
+        session = Session()
+        component.cache.session = session
+        req = Req("session", tokens=4, host=0)
+        batch = NS(reqs=[req], tree_cache=component.cache, forward_mode=NS(is_extend=lambda: True))
+        checkpoints.reserve_checkpoints(batch, lambda name, offer, **kw: [offer])
+        storage.take_state_slots.assert_not_called()
+        session.publishes = True
+        checkpoints.reserve_checkpoints(batch, lambda name, offer, **kw: [offer])
+        self.assertTrue(session.try_cache_finished_req(req))
+        self.assertIs(session.retained, req)
+        self.assertIsNone(getattr(req, "_kvcached_checkpoint", None))
+        storage.free_state_slots.assert_called_once()
+        storage.free_checkpoints.assert_called_once()
 
     def test_one_rank_extend_allocation_failure_stops_all_forward(self):
         schedulers, results = self.execute(

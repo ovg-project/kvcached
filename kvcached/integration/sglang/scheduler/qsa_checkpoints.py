@@ -39,14 +39,20 @@ def reserve_checkpoints(batch, exchange):
     reqs = batch.reqs
     offers: list[tuple[str, ...] | None] = []
     error = None
+    evictable = 0
     try:
         cache = getattr(batch, "tree_cache", None)
         components = getattr(cache, "components", {})
         mamba = next((v for k, v in components.items() if k.name == "MAMBA"), None)
         if mamba is not None:
             patch_checkpoint_component(type(mamba))
+        session = getattr(cache, "session", None)
+        session_tree = getattr(session, "checkpoints_into_tree", None)
+        if session_tree is not None:
+            _patch_session(type(session))
         for req in reqs:
-            if cache is None or mamba is None or cache.disable or getattr(req, "skip_radix_cache_insert", False):
+            if (cache is None or mamba is None or cache.disable or getattr(req, "skip_radix_cache_insert", False)
+                    or (session_tree is not None and not session_tree(req))):
                 offers.append(None)
                 continue
             wanted = []
@@ -61,11 +67,40 @@ def reserve_checkpoints(batch, exchange):
             if grant is None:
                 grant = CheckpointSlots(req, *mamba._state())
                 req._kvcached_checkpoint = grant
-            offers.append(tuple(wanted) if all(grant.reserve(k) for k in wanted) else ())
+            if "state" in wanted and not grant.reserve("state"):
+                offers.append(())
+            elif "quantized" in wanted and not grant.reserve("quantized"):
+                offers.append((*wanted, "retry"))
+            else:
+                offers.append(tuple(wanted))
+        if cache is not None and any(offer and "quantized" in offer for offer in offers):
+            evictable = cache.mamba_evictable_size()
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     try:
-        peers = exchange("qsa.checkpoint_slots", offers, error=error)
+        ballots = exchange("qsa.checkpoint_slots", (offers, evictable), error=error)
+        peers = [row for row, _ in ballots]
+        retry = []
+        for i, statuses in enumerate(zip(*peers)):
+            ready = next((s[:-1] for s in statuses if s and s[-1] == "retry"), None)
+            if ready and all(s in (ready, (*ready, "retry")) for s in statuses):
+                retry.append(i)
+        retry = retry[:min(count for _, count in ballots)]
+        if retry:
+            try:
+                assert cache is not None
+                from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+                # The native INT8 pool has its own LRU. Every stage evicts the
+                # same count, including stages which already hold a local slot.
+                cache.evict(EvictParams(mamba_num=len(retry)))
+                for i in retry:
+                    status = offers[i]
+                    if status and status[-1] == "retry":
+                        offers[i] = status[:-1] if reqs[i]._kvcached_checkpoint.reserve("quantized") else ()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            peers = exchange("qsa.checkpoint_retry", offers, error=error)
     except BaseException:
         for req in reqs:
             _release(req)
@@ -73,7 +108,8 @@ def reserve_checkpoints(batch, exchange):
     for i, req in enumerate(reqs):
         # Per-request decisions survive staggered PP result callbacks. No result
         # handler waits for a peer or evicts a local prefix to obtain a slot.
-        if any(peer[i] != offers[i] for peer in peers) or offers[i] == ():
+        offer = offers[i]
+        if any(peer[i] != offer for peer in peers) or offer == () or (offer and "retry" in offer):
             _release(req)
 
 
@@ -82,6 +118,22 @@ def _release(req):
     if grant is not None:
         grant.cleanup()
         req._kvcached_checkpoint = None
+
+
+def _patch_session(session):
+    handoff = getattr(session, "try_cache_finished_req", None)
+    if handoff is None or getattr(handoff, "_kvcached_releases_grant", False):
+        return
+
+    @wraps(handoff)
+    def finish(self, req):
+        taken = handoff(self, req)
+        if taken:
+            _release(req)
+        return taken
+
+    setattr(finish, "_kvcached_releases_grant", True)
+    session.try_cache_finished_req = finish
 
 
 def patch_checkpoint_component(component):

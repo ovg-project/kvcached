@@ -557,14 +557,15 @@ class RankCoordinator:
                 is not None):
             from .qsa_checkpoints import reserve_checkpoints
 
-            def vote(_name, offers, *, error):
-                ballots = self.exchange(stage, (signature, offers), error=error)
+            def vote(name, offers, *, error):
+                ballot_stage = stage if name == "qsa.checkpoint_slots" else name
+                ballots = self.exchange(ballot_stage, (signature, offers), error=error)
                 if any(peer[0] != signature for peer in ballots):
                     raise RankConsensusError(f"PP checkpoint batch differs: {ballots}")
                 return [peer[1] for peer in ballots]
 
             if batch is None or error is not None:
-                vote(stage, [], error=error)
+                vote("qsa.checkpoint_slots", ([], 0), error=error)
             else:
                 reserve_checkpoints(batch, vote)
         else:

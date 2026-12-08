@@ -40,7 +40,7 @@ def _start():
     from kvcached.integration.sglang.scheduler import pipeline
     # isort: split
     from sglang.srt import runtime_context
-    from sglang.srt.managers.scheduler import Scheduler  # noqa: F401
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache import allocator
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
@@ -73,10 +73,21 @@ def _start():
             )
             pages = allocator.PagedTokenToKVPoolAllocator(4096, 64, torch.bfloat16, "cuda:0", pool, False)
             assert pages._pipeline_index is pool._kvcached_qsa_index
-            scheduler = NS(ps=parallel, model_config=NS(hf_config=model), token_to_kv_pool_allocator=pages)
-            # Only peer topology is simulated; pool construction and hook installation are native.
-            with patch.object(pipeline, "sum_pipeline_counts", side_effect=lambda _, local, **kw: 2 * local):
-                assert pipeline.select_rank_coordination(scheduler)
+            def start_worker(scheduler, model_config, allocator):
+                scheduler.pp_group = NS()
+                scheduler.model_config = model_config
+                scheduler.token_to_kv_pool_allocator = allocator
+
+            # Run the installed __init__ on the release Scheduler, replacing only
+            # the captured native worker bootstrap, which would load model weights.
+            initializer = Scheduler.__init__
+            closure = dict(zip(initializer.__code__.co_freevars, initializer.__closure__ or ()))
+            with patch.object(closure["original_init"], "cell_contents", start_worker), patch.object(
+                pipeline, "sum_pipeline_counts", side_effect=lambda _, local, **kw: 2 * local
+            ):
+                scheduler = Scheduler(NS(hf_config=model), pages)
+            assert not hasattr(scheduler, "ps")
+            assert scheduler._kvcached_coordinate_ranks
             interfaces.set_pipeline_release_barrier(torch.cuda.current_stream().synchronize)
         finally:
             interfaces.shutdown_kvcached()
