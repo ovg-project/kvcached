@@ -60,7 +60,7 @@ def _exercise(manager, views):
         blocks = manager.alloc(5)
         assert blocks is not None and len(set(blocks)) == 5
         checks = []
-        pages = set()
+        pages: set[int] = set()
         for i, block in enumerate(blocks):
             start = block * manager.block_mem_size
             end = start + manager.block_mem_size - 1

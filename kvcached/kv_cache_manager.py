@@ -1076,28 +1076,38 @@ class KVCacheManager:
             # prefixes; resize() may not, see reclaim_for_shrink().
             self._reclaim_for_shrink()
 
-        if self.available_size() < need_size:
-            logger.warning(f"available_size()={self.available_size()} < "
-                           f"need_size={need_size}")
-            return None
-        # A pending shrink, or a release for a higher priority, waits for
-        # retired pages to be released; reusing them would undo the pages
-        # its reclaimers just emptied.
-        retiring = self._unreusable_page_ids()
-
         layout = getattr(self, "_cross_page", None)
+        if layout is None or getattr(self, "_block_backing", None) is not None:
+            available = self.available_size()
+            if available < need_size:
+                logger.warning(f"available_size()={available} < need_size={need_size}")
+                return None
         if layout is not None:
             if _skip_wait and self.reserve_null_block:
                 ids = [0]
             else:
-                budget = 0 if self.in_shrink else min(
-                    self.page_allocator.get_num_free_pages(),
-                    self._get_cached_avail_physical_pages() + self.page_allocator.get_num_reserved_pages())
-                ids = layout.choose(self, need_size, budget, packed=pack_pages)
+                # Exact claims validate the logical quota and the chosen pages.
+                # A small request does not need the maximum capacity of the pool.
+                try:
+                    budget = 0 if self.in_shrink else min(
+                        self.page_allocator.get_num_free_pages(),
+                        self._get_cached_avail_physical_pages() + self.page_allocator.get_num_reserved_pages())
+                    limit = getattr(self, "logical_num_blocks", None)
+                    if limit is None:
+                        limit = layout.limit
+                    room = max(0, min(limit, layout.limit) - self._logical_allocated_blocks)
+                    if need_size > room + len(self.reserved_blocks):
+                        return None
+                    ids = layout.choose(self, need_size, budget, packed=pack_pages)
+                except Exception as exc:
+                    self._record_native_fatal("alloc", exc)
+                    raise
             if ids is None:
                 return None
             return self._alloc_exact_impl(ids, apply_resize=False, initializing=_skip_wait, track_exact=False)
 
+        # Retired pages must remain free for shrink or priority reclamation.
+        retiring = self._unreusable_page_ids()
         ret_index = []
         page: Optional[InternalPage] = None
 
@@ -2360,7 +2370,7 @@ class KVCacheManager:
                     else:
                         budget = min(virtual_free_pages, physical_free_pages + self.page_allocator.get_num_reserved_pages())
                         blocks_from_free_pages = (sum(map(len, layout.resident(self)))
-                                                  + sum(map(len, layout.growth(self, budget))))
+                                                  + layout.growth_capacity(self, budget))
                 elif self.page_size % self.block_mem_size == 0:
                     free_pages = min(
                         virtual_free_pages,

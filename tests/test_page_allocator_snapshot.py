@@ -30,8 +30,13 @@ def test_manager_keeps_both_pages_until_last_cross_page_block_is_freed(monkeypat
                                      reserve_null_block=True, enable_page_prealloc=False)
         try:
             manager.wait_ready(timeout=10)
-            ids = manager.alloc(3)
+            with monkeypatch.context() as ctx:
+                ctx.setattr(manager, "available_size", lambda: pytest.fail("unneeded whole-pool scan"))
+                ids = manager.alloc(3)
             assert ids is not None and set(ids) == {1, 2, 3}
+            with monkeypatch.context() as ctx:
+                ctx.setattr(manager._cross_page, "choose", lambda *a, **kw: pytest.fail("exhausted pool scan"))
+                assert manager.alloc(1) is None
             data[block] = 11
             data[2 * block - 1] = 22
             manager.free([2, 3])
@@ -39,7 +44,9 @@ def test_manager_keeps_both_pages_until_last_cross_page_block_is_freed(monkeypat
             assert data[block].item() == 11 and data[2 * block - 1].item() == 22
             manager.free([1])
             assert manager.page_allocator.get_num_inuse_pages() == 1
+            assert manager.page_allocator.allocatable_page_ids(0, [0, 1, 2]) == [1, 2]
             assert manager.alloc_exact([1]) == [1]
+            assert manager.page_allocator.allocatable_page_ids(0, [0, 1, 2]) == [2]
             manager.free([1])
         finally:
             manager.shutdown()
@@ -63,6 +70,7 @@ def test_allocatable_block_capacity_uses_actual_page_ids(tmp_path):
         ipc_name=str(tmp_path / "capacity-snapshot"),
     )
     try:
+        assert allocator.allocatable_page_ids(1, [1, 0, 1, -1, 2]) == [0, 1]
         assert allocator.get_allocatable_block_capacity(6 * mib, 0) == 0
         assert allocator.get_allocatable_block_capacity(6 * mib, 1) == 2
         assert allocator.get_allocatable_block_capacity(6 * mib, 2) == 3

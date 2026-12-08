@@ -757,7 +757,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_num_free_pages", &kvcached::page_allocator_get_num_free_pages)
       .def("allocatable_page_ids",
            &kvcached::PageAllocator::allocatable_page_ids,
-           py::arg("limit") = -1)
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{})
       .def("request_preallocation",
            &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",

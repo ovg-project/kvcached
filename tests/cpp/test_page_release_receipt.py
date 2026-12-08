@@ -21,7 +21,7 @@ def main() -> None:
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
+#include "page_id_queue.hpp"
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -35,7 +35,10 @@ public:
   std::condition_variable cond_;
   std::atomic<int64_t> num_free_pages_{0};
   int64_t max_reserved_pages_ = 1;
-  std::deque<page_id_t> reserved_page_list_, free_page_list_;
+  const int64_t max_num_pages_ = 16;
+  kvcached::PageIdQueue reserved_page_list_, free_page_list_;
+  std::vector<bool> allocatable_ = std::vector<bool>(max_num_pages_, false);
+  std::vector<bool> leased_ = std::vector<bool>(max_num_pages_, true);
   std::vector<page_id_t> unmapped;
   bool fail_unmap = false, failed = false;
   bool interleave = false, unmapping = false, completed = false;
@@ -72,6 +75,15 @@ int main() {
     assert(p.free_pages_with_receipt({}) == 0);
     p.free_pages({4});
     assert((p.unmapped == std::vector<page_id_t>{2, 3, 4}));
+  }
+  {
+    PageAllocator p;
+    p.max_reserved_pages_ = 2;
+    try { p.free_pages({1, 1}); assert(false); } catch (const std::invalid_argument &) {}
+    assert(p.num_free_pages_ == 0 && p.reserved_page_list_.empty() && p.leased_[1]);
+    assert(p.free_pages_with_receipt({1}) == 1);
+    try { p.free_pages({2, 1}); assert(false); } catch (const std::invalid_argument &) {}
+    assert(p.num_free_pages_ == 1 && p.reserved_page_list_.size() == 1 && p.leased_[2]);
   }
   for (bool full : {false, true}) {
     PageAllocator p;
@@ -116,7 +128,8 @@ int main() {
     binary = build / "test_page_release_receipt"
     cpp.write_text(source)
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra",
-                    "-Werror", "-pthread", str(cpp), "-o", str(binary)], check=True)
+                    "-Werror", "-pthread", "-I", str(root / "csrc/inc"),
+                    str(cpp), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=10)
 
 
