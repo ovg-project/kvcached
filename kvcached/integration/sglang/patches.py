@@ -2278,7 +2278,7 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         and override_kv_cache_dim is not None
                     )
                     self.kv_cache_dim = (
-                        override_kv_cache_dim
+                        cast(int, override_kv_cache_dim)
                         if self.dsa_kv_cache_store_fp8
                         else (kv_lora_rank + qk_rope_head_dim)
                     )
