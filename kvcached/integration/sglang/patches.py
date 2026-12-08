@@ -160,7 +160,20 @@ _SGLANG_BATCH_ALLOCATION = threading.local()
 
 
 @contextlib.contextmanager
-def _sglang_batch_allocation_zone(session_handoffs: Optional[List[Callable[[], None]]] = None):
+def _sglang_prefill_requests(requests):
+    """The requests native admission passed to this extend allocation."""
+    previous = getattr(_SGLANG_BATCH_ALLOCATION, "requests", ())
+    _SGLANG_BATCH_ALLOCATION.requests = requests
+    try:
+        yield
+    finally:
+        _SGLANG_BATCH_ALLOCATION.requests = previous
+
+
+@contextlib.contextmanager
+def _sglang_batch_allocation_zone(
+    *, requests=(), session_handoffs: Optional[List[Callable[[], None]]] = None,
+):
     """Mark the window in which an allocation miss is fatal to SGLang.
 
     SGLang's allocators report a miss by returning None, and every caller
@@ -187,7 +200,8 @@ def _sglang_batch_allocation_zone(session_handoffs: Optional[List[Callable[[], N
     _SGLANG_BATCH_ALLOCATION.journal = journal
     _SGLANG_BATCH_ALLOCATION.session_handoffs = session_handoffs
     try:
-        yield journal
+        with _sglang_prefill_requests(requests):
+            yield journal
     finally:
         _SGLANG_BATCH_ALLOCATION.active = previous
         _SGLANG_BATCH_ALLOCATION.journal = previous_journal
@@ -395,6 +409,19 @@ def _sglang_budget_round(scheduler: Any):
 _SGLANG_DEMAND = threading.local()
 
 
+class _PrefillAllocationMiss(NamedTuple):
+    """First local allocator rejection in the selected native extend."""
+    pool: Any
+    requested: Any
+    unit: str
+    requests: tuple
+
+
+def native_prefill_allocation_miss() -> Optional[_PrefillAllocationMiss]:
+    """Local miss from the current scheduling round, through demand publication."""
+    return getattr(_SGLANG_DEMAND, "allocation_miss", None)
+
+
 @contextlib.contextmanager
 def _sglang_demand_round(scheduler: Any):
     """Post the round's need for new memory as the KV demand.
@@ -424,6 +451,7 @@ def _sglang_demand_round(scheduler: Any):
             member.apply_resize_target()
             member.reclaim_for_shrink()
     _SGLANG_DEMAND.open = True
+    _SGLANG_DEMAND.allocation_miss = None
     _SGLANG_DEMAND.need = None
     _SGLANG_DEMAND.prefill_tried = False
     _SGLANG_DEMAND.prefill_miss = None
@@ -469,7 +497,10 @@ def _sglang_demand_round(scheduler: Any):
             need = getattr(scheduler, "_kvcached_prefill_demand",
                            getattr(scheduler, "_kvcached_prefill_miss", None))
         _sglang_end_preemption()
-        _sglang_post_demand(scheduler, need or 0)
+        try:
+            _sglang_post_demand(scheduler, need or 0)
+        finally:
+            _SGLANG_DEMAND.allocation_miss = None
 
 
 def _sglang_retry_prefill_if_backed(scheduler: Any, manager: Any) -> None:
@@ -694,7 +725,15 @@ def _sglang_post_demand(scheduler: Any, unfit_blocks: int) -> None:
         if miss is not None:
             scheduler._kvcached_prefill_demand = miss - min(
                 allocated, getattr(_SGLANG_DEMAND, "prefill_input_blocks", 0))
-        manager.post_demand(manager.demand_pages(need))
+        backing = getattr(manager, "_block_backing", None)
+        if backing is None:
+            manager.post_demand(manager.demand_pages(need))
+        else:
+            failed = native_prefill_allocation_miss()
+            if failed is not None and (failed.pool is not manager or failed.unit not in ("pages", "tokens")):
+                failed = None
+            prefill_need = allocated + scheduler._kvcached_prefill_demand if miss is not None else 0
+            backing.post_demand(need, allocated=allocated, failed=failed, prefill_need=prefill_need)
         post_levels = getattr(manager, "post_reclaimable_levels", None)
         if post_levels is not None:
             post_levels()
@@ -793,8 +832,12 @@ def _sglang_capacity_miss(owner: Any, need_size: Any, unit: str,
     manager returns None only for a capacity shortfall; its contract
     violations and native fatal errors raise on their own and never reach
     this call, which keeps the translation as narrow as the vLLM one (#453,
-    #511). ``pool`` is read for the message only, after the verdict.
+    #511). Preserve the native units for the consumer that owns this pool.
     """
+    requests = getattr(_SGLANG_BATCH_ALLOCATION, "requests", ())
+    if (requests and getattr(_SGLANG_DEMAND, "open", False)
+            and native_prefill_allocation_miss() is None):
+        _SGLANG_DEMAND.allocation_miss = _PrefillAllocationMiss(pool, need_size, unit, tuple(requests))
     if not getattr(_SGLANG_BATCH_ALLOCATION, "active", False):
         return None
     try:
@@ -836,8 +879,10 @@ def _sglang_reserve_decode_capacity(allocator: Any, tree_cache: Any,
     evict = getattr(allocator, "evict_to_free_tokens", None)
     if evict is not None:
         evict(tree_cache, num_tokens)
-    local_miss = need_blocks > 0 and not bool(
-        allocator.kvcached_allocator.try_to_reserve(need_blocks, packed=packed))
+    manager = allocator.kvcached_allocator
+    backing = getattr(manager, "_block_backing", None)
+    reserve = backing.reserve_decode if backing is not None else manager.try_to_reserve
+    local_miss = need_blocks > 0 and not bool(reserve(need_blocks, packed=packed))
     if local_miss:
         _sglang_note_unfit(need_blocks)
     return not _sglang_group_capacity_miss(local_miss)
@@ -1917,10 +1962,21 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             f"(group_id={self._group_id})")
                         return
 
+                    num_pages = math.ceil(size / page_size) + 1
+                    max_block_id = None
+                    if getattr(self, "_kvcached_qsa_full_pool", False):
+                        # QSA addresses its companion tensor by the full page
+                        # ID. Rounding physical backing must not expose slack IDs.
+                        max_block_id = num_pages
+                        block_bytes = page_size * self.cell_size
+                        num_pages = backing_blocks_for_capacity(
+                            num_pages, block_bytes, get_page_size_for_block(block_bytes, PAGE_SIZE))
                     self.kvcached_allocator = kvi.get_kv_cache_manager(
-                        math.ceil(size / page_size) + 1, page_size, self.cell_size, layer_num,
+                        num_pages, page_size, self.cell_size, layer_num,
                         group_id=self._group_id,
                         pool_name="mha",
+                        max_block_id=max_block_id,
+                        defer_prealloc_until_bound=max_block_id is not None,
                     )
 
                     k_size, v_size = self.get_kv_size_bytes()
@@ -3221,6 +3277,25 @@ class ElasticHybridLinearKVPoolPatch(VersionAwarePatch, BasePatch):
             return False
 
 
+class QSAIndexPatch(BasePatch):
+    library = "sglang"
+    target_module = "sglang.srt.mem_cache.qsa_kv_pool"
+    target_class = "QSATokenToKVPool"
+    patch_name = "qsa_compressed_index"
+
+    def apply(self, module: types.ModuleType) -> bool:
+        if not enable_kvcached():
+            return True
+        from kvcached.integration.sglang.qsa import qsa_initializer
+
+        cls = module.QSATokenToKVPool
+        if not self._is_already_patched(cls.__init__):
+            initialize = qsa_initializer(cls)
+            self._mark_as_patched(initialize)
+            cls.__init__ = initialize
+        return True
+
+
 class DeepSeekV4RuntimeReservationPatch(VersionAwarePatch, BasePatch):
     """Account for DeepSeek-V4 pools that remain owned by SGLang."""
 
@@ -4113,14 +4188,21 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
         def _patched_alloc_for_extend(batch: Any) -> Any:
             from kvcached.integration.sglang.scheduler.rank_coordination import active
 
-            if active() is not None or not enable_kvcached() or pipeline_stages() > 1:
+            if active() is not None:
+                # Coordinated TP owns its transaction and peer verdict. The
+                # local allocator still observes the actual selected batch.
+                with _sglang_prefill_requests(getattr(batch, "reqs", ())):
+                    return original(batch)
+            if not enable_kvcached() or pipeline_stages() > 1:
                 return original(batch)
             pool = batch.req_to_token_pool
             held = [_prefill_entry_state(req) for req in batch.reqs]
             local_miss: Optional[KVCachePoolExhausted] = None
             result = None
             handoffs: List[Callable[[], None]] = []
-            with _sglang_batch_allocation_zone(handoffs) as journal:
+            with _sglang_batch_allocation_zone(
+                requests=batch.reqs, session_handoffs=handoffs,
+            ) as journal:
                 try:
                     result = original(batch)
                 except KVCachePoolExhausted as miss:
@@ -5087,6 +5169,9 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                         getattr(sched_self, "token_to_kv_pool_allocator", None))
                     request_state = _sglang_request_state(sched_self)
                     managed = token_managers + (request_state.managers() if request_state is not None else [])
+                    # The index shares the token pool's budget. Only the main
+                    # pool uses radix IDs for the shrink callbacks registered above.
+                    index = getattr(token_managers[0], "_block_backing", None) if token_managers else None
                     ranks = _sglang_parallel_size(sched_self)
                     control_options: dict[str, Any] = {}
                     if getattr(getattr(sched_self, "ps", None), "pp_size", 1) > 1:
@@ -5107,7 +5192,16 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                         "sglang", ranks=ranks, **control_options,
                         can_shrink=lambda manager: any(
                             manager is member for member in shrinkable))
-                    if len(managed) > 1 and (
+                    if index is not None:
+                        from kvcached.priority_reclaim import PriorityReclaimGroup
+
+                        index.forward_stream = (sched_self.tp_worker.model_runner.forward_stream
+                                                if sched_self.enable_overlap or sched_self.ps.pp_size > 1
+                                                else sched_self.schedule_stream)
+                        members = (*token_managers, index.leases.manager)
+                        passive = tuple(pool for pool in sched_self._kvcached_control_managers if pool not in members)
+                        PriorityReclaimGroup(members, report_only=ranks > 1, passive=passive)
+                    elif len(managed) > 1 and (
                             ranks == 1 or _sglang_dsv4_demand_allocator(sched_self) is not None):
                         from kvcached.priority_reclaim import PriorityReclaimGroup
 
