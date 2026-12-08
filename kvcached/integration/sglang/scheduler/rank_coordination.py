@@ -610,6 +610,20 @@ def patch_rank_coordination(scheduler_module) -> bool:
         original_init(self, *args, **kwargs)
         self._kvcached_coordinate_ranks = select_rank_coordination(self)
 
+    # On static storage the scheduler uses this imported predicate to choose
+    # when a prefix hit acquires its Mamba copy-on-write slot. The QSA pools
+    # compete for the same physical memory. Defer the take until the voted
+    # preparation, including the native cleanup of an unadmitted match.
+    native_shares_memory = getattr(scheduler_module, "shares_memory", None)
+    if native_shares_memory is not None:
+        @functools.wraps(native_shares_memory)
+        def shares_memory(allocator):
+            if _ACTIVE.get() is not None and getattr(allocator, "_pipeline_index", None) is not None:
+                return True
+            return native_shares_memory(allocator)
+
+        scheduler_module.shares_memory = shares_memory
+
     original_next = Scheduler.get_next_batch_to_run
     original_new = Scheduler.get_new_batch_prefill
     native_add = PrefillAdder.add_one_req

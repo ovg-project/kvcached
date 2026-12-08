@@ -199,6 +199,10 @@ class PrefillScheduleSnapshot:
             )
             for req in reqs
         ]
+        self.cow_state = [
+            (req.kv, _snapshot(req.kv, ("mamba_cow_src_index", "mamba_needs_clear")))
+            for req in reqs if hasattr(getattr(req, "kv", None), "mamba_cow_src_index")
+        ]
         self.admitted = []
 
     def record_admission(self, req):
@@ -231,4 +235,6 @@ class PrefillScheduleSnapshot:
             self.scheduler.chunked_req = self.chunk
         for req, state in self.requests:
             _restore(req, state)
+        for kv, state in self.cow_state:
+            _restore(kv, state)
         running_batch.batch_is_full = False

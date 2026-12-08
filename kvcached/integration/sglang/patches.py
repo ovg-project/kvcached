@@ -3203,7 +3203,16 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 _sglang_budget_move(self._budget_manager, len(block_ids))
 
             def alloc_group_begin(self, num_reqs: int) -> None:
+                from kvcached.integration.sglang.scheduler.rank_coordination import active
+
                 self._alloc_iter = None
+                runtime = active()
+                if runtime is not None and getattr(
+                    runtime.scheduler.token_to_kv_pool_allocator, "_pipeline_index", None
+                ) is not None:
+                    # QSA binds state with the admitted batch. Reserving the
+                    # waiting queue here can starve that batch's index tiles.
+                    return
                 if num_reqs > 0:
                     result = self._do_alloc(num_reqs)
                     if result is not None:
