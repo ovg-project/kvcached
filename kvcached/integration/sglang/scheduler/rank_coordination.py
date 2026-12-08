@@ -13,6 +13,7 @@ import functools
 import inspect
 import logging
 import os
+import sys
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -107,6 +108,7 @@ class RankCoordinator:
         self.leading_row_reused = False
         self.priority_result: Any = None
         self.prefill_attempt = None
+        self.qsa_slots_pending = False
         self.row_reservation: Any = None
         self.planned = self.grammar_polled = self.priority_sorted = False
         error = None
@@ -487,6 +489,10 @@ class RankCoordinator:
         if any((s != states[0] for s in states[1:])):
             self.report_restriction("preview", states, self.prefill_plan)
 
+    def vote_qsa_request_slots(self, ready, *, error=None):
+        self.qsa_slots_pending = False
+        return all(self.exchange("prepare_extend.request_slots", ready, error=error))
+
     def other_pipeline_work(self, req):
         busy, error = self.has_running_decode, None
         try:
@@ -674,6 +680,26 @@ def patch_rank_coordination(scheduler_module) -> bool:
             return native_shares_memory(allocator)
 
         scheduler_module.shares_memory = shares_memory
+
+    allocation = sys.modules.get("sglang.srt.mem_cache.allocation")
+    native_req_slots = getattr(allocation, "alloc_req_slots", None)
+    if allocation is not None and native_req_slots is not None:
+        state_exhausted = getattr(sys.modules.get("sglang.srt.mem_cache.kv.state_storage"), "StateSlotsExhausted", ())
+
+        @functools.wraps(native_req_slots)
+        def alloc_req_slots(*args, **kwargs):
+            runtime = _ACTIVE.get()
+            if runtime is None or not runtime.qsa_slots_pending:
+                return native_req_slots(*args, **kwargs)
+            try:
+                rows = native_req_slots(*args, **kwargs)
+            except state_exhausted as exc:
+                raise PrefillAllocationMiss("native state slots exhausted") from exc
+            if not runtime.vote_qsa_request_slots(rows is not None):
+                raise PrefillAllocationMiss("a rank could not acquire QSA request state")
+            return rows
+
+        allocation.alloc_req_slots = alloc_req_slots
 
     validate_request = getattr(Scheduler, "_set_or_validate_priority", None)
     if validate_request is not None and hasattr(Scheduler, "_reject_bad_request"):
@@ -1276,6 +1302,12 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 )
                 if transaction is not None:
                     error, miss, result = (None, None, None)
+                    # The native request-slot helper binds rows and Mamba state.
+                    # Only after all peers pass it may token allocation evict KV.
+                    runtime.qsa_slots_pending = (
+                        transaction.qsa_held is not None and native_req_slots is not None
+                        and getattr(self.token_to_kv_pool_allocator, "_pipeline_index", None) is not None
+                    )
                     try:
                         with transaction:
                             result = original(self, *args, **kwargs)
@@ -1290,6 +1322,12 @@ def patch_rank_coordination(scheduler_module) -> bool:
                             [str(req.rid) for req in self.reqs],
                         )
                         error = f"{type(exc).__name__}: {exc}"
+                    if runtime.qsa_slots_pending:
+                        # An exception before the native helper returns still
+                        # has to join peers waiting at the request-state vote.
+                        if error is None and miss is None:
+                            error = "static QSA prefill bypassed native request-slot acquisition"
+                        runtime.vote_qsa_request_slots(False, error=error)
                     states = runtime.exchange(
                         name + ".ready", {"ready": miss is None, "miss": miss}, error=error
                     )

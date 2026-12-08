@@ -48,8 +48,8 @@ from kvcached.integration.sglang.rank_groups import (
 )
 from kvcached.integration.sglang.scheduler.pipeline import (
     managed_dsv4_allocator as _sglang_dsv4_demand_allocator,
+    scheduler_parallel,
 )
-from kvcached.integration.sglang.scheduler.pipeline import scheduler_parallel
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
     version_range,

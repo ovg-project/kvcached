@@ -311,6 +311,7 @@ class CoordinationTests(ContextTestCase):
             mock.patch.dict(
                 sys.modules,
                 {
+                    "sglang.srt.mem_cache.allocation": NS(alloc_req_slots=lambda storage, reqs: storage.acquire(reqs)),
                     "sglang.srt.managers.scheduler": NS(Scheduler=Scheduler, NextBatchPlan=NS),
                     "sglang.srt.managers.schedule_batch": NS(ScheduleBatch=Batch),
                     "sglang.srt.managers.schedule_policy": NS(
@@ -573,6 +574,49 @@ class CoordinationTests(ContextTestCase):
     def test_decode_capacity_requires_all_ranks(self):
         schedulers, results = self.execute([8192] * 4, decode=[True, True, True, False])
         self.assertEqual(results, [None] * 4)
+
+    def test_qsa_request_state_miss_votes_before_any_rank_evicts_tokens(self):
+        allocation = sys.modules["sglang.srt.mem_cache.allocation"]
+        schedulers = [self.Scheduler(rank, 65536) for rank in range(4)]
+        misses = [True]
+        evictions = [0] * 4
+        transactions = [mock.MagicMock(qsa_held=[]) for _ in range(4)]
+
+        def worker(rank):
+            runtime = coord._runtime(schedulers[rank])
+            runtime.prefill_attempt = object()
+            runtime.record_qsa_miss = mock.Mock()
+            runtime.defer_prefill = mock.Mock()
+            batch = self.Batch([Req("prefill")], "EXTEND")
+            batch.transaction = transactions[rank]
+            batch.token_to_kv_pool_allocator = NS(_pipeline_index=object())
+
+            def acquire(reqs):
+                if rank == 3 and misses[0]:
+                    raise coord.PrefillAllocationMiss("Mamba slot unavailable")
+                return [1]
+
+            def allocate(batch):
+                allocation.alloc_req_slots(NS(acquire=acquire), batch.reqs)
+                evictions[rank] += 1
+
+            batch.allocate = allocate
+            token = coord._ACTIVE.set(runtime)
+            try:
+                batch.prepare_for_extend()
+            finally:
+                coord._ACTIVE.reset(token)
+
+        with mock.patch.object(coord.PrefillAllocationTransaction, "create", side_effect=lambda b: b.transaction):
+            rejected = self.world.run(worker)
+            self.assertTrue(all(isinstance(e, coord.PrefillPrepareDeferred) for e in rejected), rejected)
+            self.assertEqual(evictions, [0] * 4)
+            self.assertTrue(all(tx.rollback.call_count == 1 for tx in transactions))
+            misses[0] = False
+            self.world.rounds.clear()
+            self.assertEqual(self.world.run(worker), [None] * 4)
+            self.assertEqual(evictions, [1] * 4)
+            self.assertTrue(all(tx.commit.call_count == 1 for tx in transactions))
 
     def test_one_rank_extend_allocation_failure_stops_all_forward(self):
         schedulers, results = self.execute(
