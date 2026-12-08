@@ -71,6 +71,13 @@ def test_supported_configuration(runtime):
     assert config.rank_coordination_fallback_reason() is None
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_published_dp_attention_flag(runtime, enabled):
+    del runtime["parallel"].enable_dp_attention
+    runtime["parallel"].attn_dp_enabled = enabled
+    assert config.rank_coordination_fallback_reason() == ("DP attention is enabled" if enabled else None)
+
+
 @pytest.mark.parametrize("delay,limit", [(None, None), (0, None), (1, None), (8, 1)])
 def test_disabled_slot_delay_preserves_supported_configuration(runtime, delay, limit):
     runtime["schedule"].min_free_slots_delay = delay

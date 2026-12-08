@@ -26,7 +26,9 @@ def rank_coordination_fallback_reason() -> str | None:
         slot_delay = min(slot_delay, running_limit)
     if str(get_device().device).split(":")[0] != "cuda" or not is_cuda():
         return "CUDA is required"
-    if parallel.enable_dp_attention:
+    dp_attention = (parallel.attn_dp_enabled if hasattr(parallel, "attn_dp_enabled")
+                    else parallel.enable_dp_attention)
+    if dp_attention:
         return "DP attention is enabled"
     if parallel.attn_cp_size != 1 or parallel.dcp_size != 1 or parallel.enable_prefill_cp:
         return "context parallelism is enabled"

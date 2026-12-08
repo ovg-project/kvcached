@@ -35,8 +35,6 @@ def _start():
     from kvcached.integration.sglang import (  # noqa: F401
         autopatch,
         interfaces,
-        patches,
-        rank_groups,
     )
     from kvcached.integration.sglang.scheduler import pipeline
     # isort: split
@@ -47,11 +45,10 @@ def _start():
 
     model = NS(architectures=["Qwen4MoeForCausalLM"], indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
                indexer_budget=2048, indexer_compress_ratio=4)
-    parallel = NS(tp_rank=0, tp_size=1, pp_rank=0, pp_size=2, attn_tp_size=1,
-                  enable_dp_attention=False, attn_cp_size=1, dcp_size=1,
-                  enable_prefill_cp=False, pp_async_batch_depth=0)
+    singleton = NS(rank_in_group=0, world_size=1, cpu_group=None)
+    pipe = NS(rank_in_group=0, world_size=2, cpu_group=object())
     config = {
-        "get_parallel": parallel, "process_model_config": NS(hf_config=model),
+        "process_model_config": NS(hf_config=model),
         "get_device": NS(device="cuda"), "get_disagg": NS(disaggregation_mode="null"),
         "get_exec": NS(dllm=NS(dllm_algorithm=None), features=NS(enable_memory_saver=False)),
         "get_lora": NS(enable_lora=False), "get_spec": NS(speculative_algorithm=None),
@@ -61,10 +58,14 @@ def _start():
                          enable_hisparse=False, enable_hierarchical_cache=False),
     }
     with ExitStack() as ctx:
+        ctx.enter_context(runtime_context.get_parallel().override(
+            tp_rank=0, tp_size=1, tp_group=singleton, pp_rank=0, pp_size=2, pp_group=pipe,
+            attn_tp_size=1, attn_tp_group=singleton, attn_dp_size=1, attn_dp_enabled=False,
+            attn_cp_size=1, attn_cp_group=singleton, dcp_size=1, enable_prefill_cp=False,
+            pp_async_batch_depth=0,
+        ))
         for name, value in config.items():
             ctx.enter_context(patch.object(runtime_context, name, return_value=value))
-        for module in (patches, rank_groups):
-            ctx.enter_context(patch.object(module, "pipeline_stages", return_value=2))
         try:
             pool = QSATokenToKVPool(
                 size=4096, page_size=64, dtype=torch.bfloat16, head_num=1, head_dim=256,
@@ -86,7 +87,7 @@ def _start():
             # Stub the bare upstream bootstrap, which loads model weights. All
             # installed KVCached constructor wrappers still run on a real Scheduler.
             stream = torch.cuda.current_stream()
-            resources = NS(pp_group=NS(), stream=stream, pages=pages,
+            resources = NS(pp_group=pipe, stream=stream, pages=pages,
                            tp_worker=NS(model_runner=NS(forward_stream=stream)))
             native_init = inspect.unwrap(Scheduler.__init__)
             assert native_init.__module__ == "sglang.srt.managers.scheduler"
