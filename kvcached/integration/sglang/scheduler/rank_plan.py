@@ -38,7 +38,7 @@ def plan(mode, rows):
     return {"mode": mode, "rows": rows} if rows else None
 
 
-def common_plan(plans, mode):
+def common_plan(plans, mode, *, continuing=None):
     """P admits only the common ordered prefix; D requires the whole batch."""
     if not plans or any((p is None for p in plans)):
         return None
@@ -47,6 +47,14 @@ def common_plan(plans, mode):
         logical = [
             {key: value for key, value in row.items() if key != "host_load"} for row in candidates
         ]
+        # The continuing request is always first. Its smaller native preview
+        # is already page/grid aligned. Later rows were priced against
+        # different chunk lengths, so only replay this chunk this pass.
+        if mode == "P" and not rows and continuing is not None and all(
+            row["rid"] == continuing and row["context"] == logical[0]["context"] for row in logical
+        ) and any(row["tokens"] != logical[0]["tokens"] for row in logical[1:]):
+            rows.append(dict(logical[0], tokens=min(row["tokens"] for row in logical), limit_chunk=True))
+            break
         if any((row != logical[0] for row in logical[1:])):
             break
         row = dict(logical[0])

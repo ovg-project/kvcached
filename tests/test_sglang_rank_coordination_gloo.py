@@ -71,6 +71,26 @@ def check_startup(rank, startup):
                 select_rank_coordination(startup)
             startup.token_to_kv_pool_allocator = native
             assert not select_rank_coordination(startup)
+
+            # New SGLang keeps topology on the runtime context. Check both
+            # the startup vote and the budget consumed by native radix eviction.
+            from kvcached.integration.sglang.patches import _sglang_budget_available
+            from kvcached.integration.sglang.scheduler.rank_coordination import RankCoordinator
+
+            ps = startup.ps
+            del startup.ps
+            try:
+                runtime_context = NS(get_parallel=lambda: ps)
+                full = NS(available_size=lambda: 5 if rank == 3 else 40)
+                startup.token_to_kv_pool_allocator = NS(_pipeline_index=object(), kvcached_allocator=full)
+                with mock.patch.dict(sys.modules, {"sglang.srt.runtime_context": runtime_context}):
+                    assert select_rank_coordination(startup)
+                    runtime = RankCoordinator(startup)
+                    with runtime.capacity_context():
+                        assert _sglang_budget_available(full) == 5
+                    assert _sglang_budget_available(full) == full.available_size()
+            finally:
+                startup.ps = ps
         if rank == 0:
             prefix = f"DeepSeek-V4 startup (TP={startup.ps.tp_size}, PP={startup.ps.pp_size}): "
             assert [args[0] % args[1:] for args, _ in log.call_args_list] == [

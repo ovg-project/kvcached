@@ -115,6 +115,9 @@ class PrefillAllocationTransaction:
                         "req_pool_idx",
                         "kv_allocated_len",
                         "kv_committed_len",
+                        "mamba_last_track_seqlen",
+                        "mamba_last_track_idx",
+                        "mamba_next_track_idx",
                     ),
                 ),
             )

@@ -269,6 +269,9 @@ def test_prepare_miss_keeps_borrowed_prefix_and_continuation(local_miss):
         return SimpleNamespace(kv=kv)
 
     old, fresh = request(2, 6), request(None, None)
+    old.kv.mamba_ping_pong_track_buffer = torch.tensor([3, 4])
+    old.kv.mamba_last_track_seqlen = 4
+    old.kv.mamba_last_track_idx, old.kv.mamba_next_track_idx = 0, 1
     manager = Mock()
     pool = Mock()
     pool._aux_cache = None
@@ -294,7 +297,8 @@ def test_prepare_miss_keeps_borrowed_prefix_and_continuation(local_miss):
             fresh.kv.req_pool_idx, fresh.kv.holds_kv = 3, True
             fresh.kv.mamba_pool_idx, fresh.kv.holds_mamba = torch.tensor(7), True
             allocator.alloc_extend()
-            old.kv.kv_committed_len = 8
+            old.kv.kv_committed_len = old.kv.mamba_last_track_seqlen = 8
+            old.kv.mamba_last_track_idx, old.kv.mamba_next_track_idx = 1, 0
 
     if local_miss:
         with pytest.raises(PrefillAllocationMiss):
@@ -309,3 +313,5 @@ def test_prepare_miss_keeps_borrowed_prefix_and_continuation(local_miss):
     assert pool.mamba_allocator.free.call_args.args[0].tolist() == [7]
     assert (old.kv.req_pool_idx, old.kv.mamba_pool_idx.item(), old.kv.kv_committed_len) == (2, 6, 4)
     assert fresh.kv.req_pool_idx is None and fresh.kv.mamba_pool_idx is None
+    assert (old.kv.mamba_last_track_seqlen, old.kv.mamba_last_track_idx, old.kv.mamba_next_track_idx) == (4, 0, 1)
+    assert old.kv.mamba_ping_pong_track_buffer.tolist() == [3, 4]

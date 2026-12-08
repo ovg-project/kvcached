@@ -97,6 +97,7 @@ class RankCoordinator:
         self.outer_required = None
         self.token_budget = None
         self.row_retry_cap = None
+        self.prefill_retry_cap = None
         self.leading_row_reused = False
         self.prefill_attempt = None
         self.row_reservation: Any = None
@@ -266,9 +267,35 @@ class RankCoordinator:
             self.token_budget = tuple(min(values) for values in zip(*peers))
 
     def capacity_context(self):
+        if getattr(getattr(self.scheduler, "token_to_kv_pool_allocator", None), "_pipeline_index", None) is not None:
+            return self.qsa_budget_context()
         if self.token_budget is None:
             return nullcontext()
         return self.scheduler.token_to_kv_pool_allocator._kvcached_budget_context(self.token_budget)
+
+    @contextmanager
+    def qsa_budget_context(self):
+        from kvcached.integration.sglang.patches import (
+            _SGLANG_BUDGET,
+            _SGLangBudgetRound,
+            _sglang_budget_managers,
+        )
+
+        managers = _sglang_budget_managers(self.scheduler)
+        error, local = None, []
+        try:
+            local = [int(manager.available_size()) for manager in managers]
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        counts = self.exchange("qsa_radix_budget", local, error=error)
+        if any(len(peer) != len(local) for peer in counts):
+            raise RankConsensusError(f"QSA pool membership differs across stages: {counts}")
+        previous = getattr(_SGLANG_BUDGET, "round", None)
+        _SGLANG_BUDGET.round = _SGLangBudgetRound(managers, [min(group) for group in zip(*counts)])
+        try:
+            yield
+        finally:
+            _SGLANG_BUDGET.round = previous
 
     def reserve_slots(self, query, *, demand_preview=None, matches=None):
         """One tagged boundary combines physical C128 readiness and slot MIN.
@@ -446,7 +473,11 @@ class RankCoordinator:
         decision, decision_error = (None, None)
         if self.rank == 0:
             try:
-                decision = {"p": common_plan([s["p"] for s in states], "P")}
+                chunk = getattr(self.scheduler, "chunked_req", None)
+                decision = {"p": common_plan([s["p"] for s in states], "P",
+                                             continuing=str(chunk.rid) if chunk is not None else None)}
+                if self.prefill_retry_cap and decision["p"]:
+                    decision["p"]["rows"] = decision["p"]["rows"][:self.prefill_retry_cap]
             except Exception as exc:
                 decision_error = f"{type(exc).__name__}: {exc}"
         self.prefill_plan = self.exchange("decision", decision, error=decision_error)[0]["p"]
@@ -925,7 +956,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 else:
                     cache.load_back = own_load_back
         try:
-            runtime.agree(
+            outcomes = runtime.exchange(
                 "admission_result",
                 {
                     "result": getattr(result, "name", None),
@@ -933,6 +964,13 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 },
                 error=error,
             )
+            if any(v["admitted"] != outcomes[0]["admitted"] for v in outcomes):
+                raise RankConsensusError(f"prefill admission membership differs: {outcomes}")
+            verdicts = {v["result"] for v in outcomes}
+            if len(verdicts) > 1:
+                if not verdicts <= {"CONTINUE", "NO_TOKEN", "OTHER"}:
+                    raise RankConsensusError(f"prefill admission results differ: {outcomes}")
+                return AddReqResult.NO_TOKEN if "NO_TOKEN" in verdicts else AddReqResult.OTHER
             return result
         finally:
             runtime.admission_materialization = None
@@ -1025,7 +1063,16 @@ def patch_rank_coordination(scheduler_module) -> bool:
             return req
         result, error = (None, None)
         try:
-            result = original_chunk(self, req)
+            row = runtime.row(req) if runtime.planned else None
+            if row is not None and row.get("limit_chunk") and hasattr(req, "extend_end"):
+                old_limit = self.chunked_req_limit
+                try:
+                    self.chunked_req_limit = min(old_limit or row["tokens"], row["tokens"])
+                    result = original_chunk(self, req)
+                finally:
+                    self.chunked_req_limit = old_limit
+            else:
+                result = original_chunk(self, req)
         except RankConsensusError:
             raise
         except Exception as exc:
@@ -1115,6 +1162,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                     )
                     if all((state["ready"] for state in states)):
                         transaction.commit()
+                        runtime.prefill_retry_cap = None
                         return result
                     rollback_error = None
                     try:
@@ -1122,6 +1170,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
                     except Exception as exc:
                         rollback_error = f"{type(exc).__name__}: {exc}"
                     runtime.exchange(name + ".allocation_rollback", True, error=rollback_error)
+                    if transaction.qsa_held is not None:
+                        runtime.prefill_retry_cap = max(1, len(self.reqs) // 2)
                     runtime.defer_prefill(name + ".allocation", states)
                     raise PrefillPrepareDeferred()
             else:

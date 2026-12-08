@@ -573,6 +573,14 @@ class PurePlanTests(unittest.TestCase):
         self.assertIsNone(plans.common_plan([p, q], "D"))
         self.assertIsNone(plans.common_plan([p, None], "P"))
 
+    def test_continuation_uses_the_shortest_native_chunk(self):
+        short = plans.plan("P", [{"rid": "a", "context": 128, "tokens": 64}])
+        long = plans.plan("P", [{"rid": "a", "context": 128, "tokens": 128},
+                                {"rid": "b", "context": 0, "tokens": 8}])
+        self.assertEqual(plans.common_plan([long, short], "P", continuing="a")["rows"],
+                         [dict(short["rows"][0], limit_chunk=True)])
+        self.assertIsNone(plans.common_plan([long, short], "P", continuing="b"))
+
     def test_common_prefill_merges_host_materialization_state(self):
         host = plans.plan("P", [{"rid": "a", "context": 1024, "tokens": 256, "host_load": True}])
         device = plans.plan("P", [{"rid": "a", "context": 1024, "tokens": 256, "host_load": False}])

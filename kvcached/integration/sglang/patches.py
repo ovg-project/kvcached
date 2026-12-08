@@ -49,6 +49,7 @@ from kvcached.integration.sglang.rank_groups import (
 from kvcached.integration.sglang.scheduler.pipeline import (
     managed_dsv4_allocator as _sglang_dsv4_demand_allocator,
 )
+from kvcached.integration.sglang.scheduler.pipeline import scheduler_parallel
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
     version_range,
@@ -88,6 +89,21 @@ logger = get_kvcached_logger()
 _dsv4_pool_context: ContextVar[Optional[tuple[bool, Any]]] = ContextVar(
     "kvcached_dsv4_pool_context", default=None
 )
+
+
+def _qsa_release_policy() -> dict[str, bool]:
+    # Request/Mamba pools may be created before the QSA full KV constructor.
+    # Every manager on this worker must select the same retirement policy.
+    if pipeline_stages() <= 1:
+        return {}
+    try:
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+        from sglang.srt.runtime_context import process_model_config
+    except ImportError:
+        return {}
+    if parse_qsa_profile(process_model_config().hf_config) is None:
+        return {}
+    return {"defer_physical_release": True}
 
 
 def _is_supported_gpu_device(device: str) -> bool:
@@ -2093,8 +2109,8 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
                             tp_rank, tp_size, pp_rank = 0, 1, 0
 
-                    # Initialize kvcached with overlap scheduling to be conservative
-                    kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank, async_sched=True)
+                    kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank,
+                                      async_sched=True, **_qsa_release_policy())
 
                     if not _is_supported_gpu_device(self.device):
                         raise ValueError(
@@ -2670,7 +2686,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
 
                     kvi.init_kvcached(
                         tp_rank=tp_rank, world_size=tp_size,
-                        pp_rank=pp_rank, async_sched=True,
+                        pp_rank=pp_rank, async_sched=True, **_qsa_release_policy(),
                     )
 
                     if not _is_supported_gpu_device(device):
@@ -4839,7 +4855,7 @@ class _PrefixCacheShrinkReclaimer:
 
 
 def _sglang_parallel_size(scheduler: Any) -> int:
-    ps = getattr(scheduler, "ps", scheduler)
+    ps = scheduler_parallel(scheduler)
     return (int(getattr(ps, "tp_size", 1) or 1)
             * int(getattr(ps, "pp_size", 1) or 1))
 
@@ -4947,7 +4963,7 @@ def _sglang_lockstep_shrink_groups(scheduler: Any) -> List[Any]:
     hicache = (getattr(scheduler, "enable_hierarchical_cache", False)
                or getattr(getattr(cache, "inner", cache), "cache_controller", None) is not None)
     if pipeline_stages() > 1:
-        ps = getattr(scheduler, "ps", scheduler)
+        ps = scheduler_parallel(scheduler)
         mode = getattr(getattr(scheduler, "disaggregation_mode", None), "value", "null")
         if hicache or mode != "null" or int(getattr(ps, "attn_dp_size", 1) or 1) > 1 or pp_cpu_group() is None:
             return []
@@ -5227,7 +5243,8 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     index = getattr(token_managers[0], "_block_backing", None) if token_managers else None
                     ranks = _sglang_parallel_size(sched_self)
                     control_options: dict[str, Any] = {}
-                    if getattr(getattr(sched_self, "ps", None), "pp_size", 1) > 1:
+                    pipeline = getattr(scheduler_parallel(sched_self), "pp_size", 1) > 1
+                    if pipeline:
                         from kvcached.integration.sglang.scheduler.pipeline import (
                             sum_pipeline_counts,
                         )
@@ -5249,7 +5266,7 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                         from kvcached.priority_reclaim import PriorityReclaimGroup
 
                         index.forward_stream = (sched_self.tp_worker.model_runner.forward_stream
-                                                if sched_self.enable_overlap or sched_self.ps.pp_size > 1
+                                                if sched_self.enable_overlap or pipeline
                                                 else sched_self.schedule_stream)
                         members = (*token_managers, index.leases.manager)
                         passive = tuple(pool for pool in sched_self._kvcached_control_managers if pool not in members)
