@@ -4885,6 +4885,36 @@ class _PrefixCacheShrinkReclaimer:
             excess = manager.shrink_excess_pages()
 
 
+class _QsaMambaShrinkReclaimer(_PrefixCacheShrinkReclaimer):
+    """Vote only for inactive radix-owned state slots backed by this manager."""
+
+    def shrink_tokens(self) -> int:
+        scheduler = self._scheduler()
+        if scheduler is None:
+            return 0
+        cache = scheduler.tree_cache
+        slots_per_page = max(1, self.manager.page_size // self.manager.block_mem_size)
+        return min(int(cache.mamba_evictable_size()), self.manager.shrink_excess_pages() * slots_per_page)
+
+
+def _qsa_tree_state_manager(cache: Any) -> Any:
+    # With INT8 checkpoints the tree evicts a different pool from live state.
+    components = getattr(cache, "components", {})
+    if not isinstance(components, dict):
+        return None
+    mamba = next((component for key, component in components.items()
+                  if getattr(key, "name", None) == "MAMBA"), None)
+    if mamba is None or not callable(getattr(cache, "mamba_evictable_size", None)):
+        return None
+    allocator = getattr(cache.kv_storage(), "_allocator", None)
+    slots = getattr(allocator, "state_slots", None)
+    manager = getattr(slots, "_budget_manager", None)
+    pool = getattr(getattr(allocator, "state", None), "pool", None)
+    if manager is None or getattr(pool, "kvcached_allocator", None) is not manager:
+        return None
+    return None if mamba.quantizes_checkpoints else manager
+
+
 def _sglang_parallel_size(scheduler: Any) -> int:
     ps = scheduler_parallel(scheduler)
     return (int(getattr(ps, "tp_size", 1) or 1)
@@ -4973,6 +5003,16 @@ def _register_shrink_reclaimers(scheduler: Any) -> List[_PrefixCacheShrinkReclai
                     if register_owner is not None:
                         register_owner(reclaimer.count_pages, reclaimer.evict_pages)
                 reclaimers.append(reclaimer)
+            # The pipeline QSA index has no independent radix IDs. When only
+            # it exceeds its target, vote for full-prefix eviction on the same
+            # ranks. Paired full-block frees retire its last tile references.
+            index = getattr(getattr(scheduler, "token_to_kv_pool_allocator", None), "_pipeline_index", None)
+            if lockstep and index is not None:
+                reclaimers.append(_PrefixCacheShrinkReclaimer(scheduler, index.leases.manager))
+                if scheduler._kvcached_shrink_hicache is None:
+                    state = _qsa_tree_state_manager(scheduler.tree_cache)
+                    if state is not None:
+                        reclaimers.append(_QsaMambaShrinkReclaimer(scheduler, state))
         scheduler._kvcached_shrink_reclaimers = reclaimers
     return reclaimers
 
@@ -5015,15 +5055,15 @@ _LOCKSTEP_SHRINK_INTERVAL = 8
 
 def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
                           groups: Sequence[Any]) -> List[int]:
-    """The [full, SWA] tokens some rank of the group still needs evicted.
+    """Agree on full tokens, SWA tokens and inactive Mamba state slots to evict.
 
     Counts go by component, not by position: pipeline stages hold different
     layers and need not have the same pools. Every rank reduces, even one
     without a reclaimer, so the collective always matches.
     """
-    counts = [0, 0]
+    counts = [0, 0, 0]
     for reclaimer in reclaimers:
-        slot = int(reclaimer.swa)
+        slot = 2 if isinstance(reclaimer, _QsaMambaShrinkReclaimer) else int(reclaimer.swa)
         counts[slot] = max(counts[slot], reclaimer.shrink_tokens())
     return reduce_counts(counts, groups, "MAX")
 
@@ -5072,7 +5112,9 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
         for slot, tokens in enumerate(agreed):
             if tokens <= 0:
                 continue
-            if hicache is None:
+            if slot == 2:
+                evict_prefix_cache(scheduler.tree_cache, _sglang_evict_params_cls()(num_tokens=0, mamba_num=tokens))
+            elif hicache is None:
                 _evict_shrink_tokens(scheduler.tree_cache, tokens, swa=bool(slot))
             elif slot == 0:
                 # HiCache victim agreement covers only the full component.

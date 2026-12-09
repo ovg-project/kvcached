@@ -796,7 +796,7 @@ def test_sglang_tensor_parallel_shrinks_in_lockstep(sglang_scheduler, tp_lockste
     assert tp_lockstep.reduces == []  # same pass count on every rank
     scheduler.on_idle()
     excess_tokens = (9 - LIMIT_PAGES) * BLOCKS_PER_PAGE
-    assert tp_lockstep.reduces == [[excess_tokens, 0]]
+    assert tp_lockstep.reduces == [[excess_tokens, 0, 0]]
     assert tp_lockstep.groups == [["tp-cpu-group"]]
 
     # Evicted tokens need not fill whole pages; later rounds finish the job.
@@ -989,7 +989,7 @@ def test_sglang_tensor_parallel_hicache_trim_stops_once_no_rank_needs_space(
 
     manager.set_memory_limit(manager.page_size * MAX_PAGES)
     if peer_needs:
-        tp_lockstep.peer.extend([12, 0])
+        tp_lockstep.peer.extend([12, 0, 0])
     scheduler.on_idle()
 
     assert not manager.in_shrink
@@ -1065,7 +1065,7 @@ def test_sglang_tensor_parallel_swa_pool_shrinks_only_without_hicache(
 
     assert manager._runtime_control.test_state["can_shrink"] is (not hicache)
     if hicache:
-        tp_lockstep.peer.extend([0, 4])
+        tp_lockstep.peer.extend([0, 4, 0])
         _idle_round(scheduler)
         assert trims == [] and len(cache.cached) == 32
 
@@ -1075,11 +1075,11 @@ def test_sglang_tensor_parallel_evicts_what_a_peer_needs(sglang_scheduler, tp_lo
     its tree stays identical to the peer that needs the space."""
     scheduler = sglang_scheduler(tp_size=2)
     cache = scheduler.tree_cache
-    tp_lockstep.peer.extend([12, 0])
+    tp_lockstep.peer.extend([12, 0, 0])
 
     _idle_round(scheduler)
 
-    assert tp_lockstep.reduces == [[0, 0]]
+    assert tp_lockstep.reduces == [[0, 0, 0]]
     assert len(cache.cached) == 32 - 12
 
 
@@ -1095,7 +1095,7 @@ def test_sglang_pipeline_shrinks_in_lockstep(sglang_scheduler, tp_lockstep, tp_s
     _idle_round(scheduler)
 
     assert tp_lockstep.groups == [["tp-cpu-group", "pp-cpu-group"]]
-    assert tp_lockstep.reduces == [[(9 - LIMIT_PAGES) * BLOCKS_PER_PAGE, 0]]
+    assert tp_lockstep.reduces == [[(9 - LIMIT_PAGES) * BLOCKS_PER_PAGE, 0, 0]]
     for _ in range(3):
         if manager.memory_limit_state()["status"] == "converged":
             break
@@ -1123,11 +1123,11 @@ def test_sglang_pipeline_swa_only_stage_evicts_peer_full_prefix(sglang_scheduler
         _kvcached_dsv4_backing=SimpleNamespace(manager=cache.manager), free_group=None)
     scheduler = sglang_scheduler(pp_size=2)
     assert [r.swa for r in scheduler._kvcached_shrink_reclaimers] == [True]
-    tp_lockstep.peer.extend([12, 0])
+    tp_lockstep.peer.extend([12, 0, 0])
 
     _idle_round(scheduler)
 
-    assert tp_lockstep.reduces == [[0, 0]]
+    assert tp_lockstep.reduces == [[0, 0, 0]]
     assert len(cache.cached) == 32 - 12
 
 
@@ -1136,7 +1136,7 @@ def test_sglang_pipeline_evicts_what_another_stage_needs(sglang_scheduler, tp_lo
     stages keep running the same batches."""
     tp_lockstep.stages = 2
     scheduler = sglang_scheduler(pp_size=2)
-    tp_lockstep.peer.extend([12, 0])
+    tp_lockstep.peer.extend([12, 0, 0])
 
     _idle_round(scheduler)
 
@@ -1437,3 +1437,74 @@ def test_sglang_reclaim_ends_its_free_group_when_eviction_fails(sglang_scheduler
     # The evicted blocks are freed, not stranded in an open group.
     assert cache.token_to_kv_pool_allocator.free_group is None
     assert len(freed) == cache.evictions[0] > 0
+
+
+def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    from kvcached.integration.sglang import patches
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    tp_lockstep.stages = 2
+    scheduler = sglang_scheduler(tp_size=2, pp_size=2)
+    cache = scheduler.tree_cache
+    # Two full prefix IDs share a physical index page. A third ID remains
+    # active on a separate page and must survive both eviction rounds.
+    index = mock.Mock(page_size=2, block_mem_size=2, in_shrink=True)
+    backing = SWABacking(index, native_pages=8, native_page_bytes=1,
+                         physical_page_bytes=2)
+    assert backing.acquire({2, 3, 4})
+    index.shrink_excess_pages.side_effect = lambda: int(1 in backing.refs)
+    cache.cached[:] = [2, 3]
+    allocator = scheduler.token_to_kv_pool_allocator
+    allocator._pipeline_index = SimpleNamespace(leases=backing)
+    del scheduler._kvcached_shrink_reclaimers
+    monkeypatch.setattr(cache.manager, "free", lambda ids: backing.release(set(ids)))
+
+    reclaimers = patches._register_shrink_reclaimers(scheduler)
+    assert any(r.manager is index and not r.swa for r in reclaimers)
+    for _ in range(2):
+        _idle_round(scheduler)
+    assert tp_lockstep.reduces == [[1, 0, 0], [1, 0, 0]]
+    assert cache.cached == []
+    assert backing.live == {4}
+    index.free.assert_called_once_with([1])
+
+
+def test_qsa_tree_state_reclaim_requires_exact_nonquantized_pool():
+    from enum import Enum
+
+    from kvcached.integration.sglang import patches
+
+    class Kind(Enum):
+        MAMBA = 1
+
+    component = SimpleNamespace(quantizes_checkpoints=False)
+    manager = object()
+    pool = SimpleNamespace(kvcached_allocator=manager)
+    allocator = SimpleNamespace(state=SimpleNamespace(pool=pool), state_slots=SimpleNamespace(_budget_manager=manager))
+    cache = SimpleNamespace(components={Kind.MAMBA: component}, mamba_evictable_size=lambda: 2,
+                            kv_storage=lambda: SimpleNamespace(_allocator=allocator))
+    assert patches._qsa_tree_state_manager(cache) is manager
+    component.quantizes_checkpoints = True
+    assert patches._qsa_tree_state_manager(cache) is None
+    component.quantizes_checkpoints = False
+    pool.kvcached_allocator = object()
+    assert patches._qsa_tree_state_manager(cache) is None
+
+
+def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, tp_lockstep, monkeypatch):
+    from kvcached.integration.sglang import patches
+
+    scheduler = sglang_scheduler(tp_size=2)
+    cache = scheduler.tree_cache
+    requests = []
+    monkeypatch.setattr(cache, "mamba_evictable_size", lambda: 2, raising=False)
+    monkeypatch.setattr(patches, "evict_prefix_cache", lambda cache, params: requests.append(params))
+    manager = SimpleNamespace(page_size=16, block_mem_size=4, shrink_excess_pages=lambda: 3, in_shrink=False)
+    reclaimer = patches._QsaMambaShrinkReclaimer(scheduler, manager)
+    scheduler._kvcached_lockstep_idle_passes = patches._LOCKSTEP_SHRINK_INTERVAL - 1
+    patches._shrink_in_lockstep(scheduler, [reclaimer], ["group"])
+    assert tp_lockstep.reduces == [[0, 0, 2]]
+    assert requests == [FakeEvictParams(num_tokens=0, mamba_num=2)]
+    monkeypatch.setattr(reclaimer, "_scheduler", lambda: None)
+    assert reclaimer.shrink_tokens() == 0
