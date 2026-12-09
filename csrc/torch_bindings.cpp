@@ -90,10 +90,10 @@ bool unmap_from_kv_tensors(std::vector<int64_t> offsets, int64_t group_id) {
 
 std::pair<bool, std::vector<offset_t>>
 map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets,
-                              int64_t group_id = 0) {
+                              int64_t group_id = 0, bool bounded = false) {
   py::gil_scoped_release release;
   auto allocator = FTensorAllocator::global_allocator(group_id);
-  return allocator->map_to_kv_tensors_with_result(offsets);
+  return allocator->map_to_kv_tensors_with_result(offsets, bounded);
 }
 
 size_t kv_mapping_page_size(int64_t group_id = 0) {
@@ -225,10 +225,10 @@ std::string set_instance_budget_limit(uint64_t bytes, uint64_t revision,
       ->set_instance_budget_limit(bytes, revision);
 }
 
-bool recalibrate_physical_budget(int64_t group_id = 0) {
+bool recalibrate_physical_budget(int64_t group_id = 0, bool wait = false) {
   py::gil_scoped_release release;
   return FTensorAllocator::global_allocator(group_id)
-      ->recalibrate_physical_budget();
+      ->recalibrate_physical_budget(wait);
 }
 
 bool has_prepared_map(const std::string &transaction_id, int64_t group_id = 0) {
@@ -649,7 +649,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("map_to_kv_tensors_with_result",
         &kvcached::map_to_kv_tensors_with_result,
         "map_to_kv_tensors_with_result", py::arg("offsets"),
-        py::arg("group_id") = 0);
+        py::arg("group_id") = 0, py::kw_only(), py::arg("bounded") = false);
   m.def("physical_budget_state", &kvcached::physical_budget_state,
         py::arg("group_id") = 0);
   m.def("kv_mapping_page_size", &kvcached::kv_mapping_page_size,
@@ -657,7 +657,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_instance_budget_limit", &kvcached::set_instance_budget_limit,
         py::arg("bytes"), py::arg("revision"), py::arg("group_id") = 0);
   m.def("recalibrate_physical_budget", &kvcached::recalibrate_physical_budget,
-        py::arg("group_id") = 0);
+        py::arg("group_id") = 0, py::arg("wait") = false);
   m.def("set_kv_demand", &kvcached::set_kv_demand, py::arg("bytes"),
         py::arg("group_id") = 0);
   m.def("set_kv_reclaimable", &kvcached::set_kv_reclaimable, py::arg("empty"),
