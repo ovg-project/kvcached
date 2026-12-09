@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-device startup smoke for the SGLang release with native QSA pools."""
 
+import importlib.util
 import inspect
 import os
 import subprocess
@@ -22,7 +23,11 @@ def test_release_autopatch_creates_qsa_pipeline_index(version, storage):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA and the built kvcached extension")
-    if pytest.importorskip("sglang").__version__ != version:
+    if importlib.util.find_spec("sglang") is None:
+        pytest.skip("requires SGLang")
+    import sglang
+
+    if sglang.__version__ != version:
         pytest.skip(f"requires SGLang {version}")
     env = dict(os.environ, ENABLE_KVCACHED="1", KVCACHED_AUTOPATCH="1", KVCACHED_PAGE_SIZE_MB="2")
     subprocess.run([sys.executable, str(Path(__file__).resolve()), storage], env=env, check=True, timeout=120)
@@ -73,7 +78,7 @@ def _start(storage):
                     FP4E4M3Block16KVCacheMethod,
                 )
 
-                dtype = torch.uint8
+                dtype = torch.float4_e2m1fn_x2
                 quantization["quant_method"] = FP4E4M3Block16KVCacheMethod()
             capacity = 262144 if storage == "fp4" else 4096
             pool = QSATokenToKVPool(
