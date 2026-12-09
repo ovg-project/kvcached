@@ -4889,22 +4889,39 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
     def __init__(self, scheduler: Any, index: Any) -> None:
         super().__init__(scheduler, index.leases.manager)
         self.index = index
+        self._previous_refs: dict[int, int] = {}
+        self._previous_excess = 0
+        self._previous_step = 0
 
     def shrink_tokens(self) -> int:
         leases = self.index.leases
         excess = self.manager.shrink_excess_pages()
         if not excess or not leases.refs:
+            self._previous_refs.clear()
             return 0
         _, evictable, tokens_per_page = self._cache()
-        if evictable is None:
+        available = int(evictable()) if evictable is not None else 0
+        if not available:
+            self._previous_refs.clear()
             return 0
-        # A run of full KV IDs shares an index page in each layer. Retiring
-        # the run can free those pages together. The next victim may be the
-        # last reference on a sparse tile, even if newer tiles are packed.
+        # The first victim could empty the sparsest tile. If a vote only
+        # removed references, grow the next step toward the tiles actually
+        # touched. A free, new placement, or changed excess starts a new probe.
+        refs = leases.refs
+        step = min(refs.values())
+        previous = self._previous_refs
         packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
-        occupied = min(leases.refs.values())
+        if self._previous_excess == excess and previous.keys() == refs.keys():
+            touched = [count for tile, count in refs.items() if count < previous[tile]]
+            if touched and all(count <= previous[tile] for tile, count in refs.items()):
+                # Victim order can switch to an unrelated sparse tile at any
+                # point. Bound speculative growth even for very dense tiles.
+                step = max(step, min(min(touched), 2 * self._previous_step, math.isqrt(packed)))
+        self._previous_refs = dict(refs)
+        self._previous_excess = excess
+        self._previous_step = step
         runs = -(-excess // self.index.layers)
-        return min(int(evictable()), runs * min(packed, occupied) * tokens_per_page)
+        return min(available, runs * min(packed, step) * tokens_per_page)
 
 
 class _QsaMambaShrinkReclaimer(_PrefixCacheShrinkReclaimer):
