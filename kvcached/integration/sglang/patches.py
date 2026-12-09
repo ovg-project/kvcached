@@ -4900,10 +4900,10 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         if evictable is None:
             return 0
         # A run of full KV IDs shares an index page in each layer. Retiring
-        # the run can free those pages together. For sparse placement use the
-        # observed references per unpinned page instead of assuming full tiles.
+        # the run can free those pages together. The next victim may be the
+        # last reference on a sparse tile, even if newer tiles are packed.
         packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
-        occupied = -(-sum(leases.refs.values()) // len(leases.refs))
+        occupied = min(leases.refs.values())
         runs = -(-excess // self.index.layers)
         return min(int(evictable()), runs * min(packed, occupied) * tokens_per_page)
 
