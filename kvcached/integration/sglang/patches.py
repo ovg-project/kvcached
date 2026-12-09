@@ -4925,7 +4925,9 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         self._previous_refs = dict(refs)
         self._previous_excess = excess
         self._previous_step = step
-        runs = -(-excess // pages_per_run)
+        # A split row can retire extra physical pages depending on the oldest
+        # full ID. Probe one run and observe the new excess before evicting more.
+        runs = -(-excess // pages_per_run) if pages_per_run is not None else 1
         return min(available, runs * min(packed, step) * tokens_per_page)
 
 
