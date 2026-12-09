@@ -15,7 +15,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, cast
 
 from .prefill_transaction import (
     PrefillAllocationMiss,
@@ -333,7 +333,7 @@ class RankCoordinator:
                 with capacity(reservation.available + reused):
                     local_slots = int(query())
             elif demand_preview is not None:
-                with capacity(logical + reused):
+                with capacity(cast(int, logical) + reused):
                     local_slots = int(query())
             else:
                 local_slots = int(query())
