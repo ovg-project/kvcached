@@ -257,9 +257,6 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if not pages <= self.backing.live:
             raise RuntimeError("Cannot retire an unowned DSA page")
         try:
-            # Native free groups have drained here. Retire outstanding GPU
-            # readers before a physical mapping can be removed or recycled.
-            torch.cuda.synchronize(self.device)
             if self._decode_pages and not self.need_sort:
                 # Native prepends unsorted frees. Retain their backing so a
                 # later decode can take any of the newly prepended pages.
@@ -281,7 +278,6 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self._kvcached_release_decode_reservation()
         self._missed_prefix = ()
         if self.backing.live:
-            torch.cuda.synchronize(self.device)
             self.backing.release(set(self.backing.live))
         super().clear()
 

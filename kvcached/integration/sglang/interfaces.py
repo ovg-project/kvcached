@@ -83,6 +83,8 @@ def init_kvcached(
     if _kvcached_initialized:
         if contiguous_layout is not None and contiguous_layout != _contiguous_layout:
             raise KVCachedConfigError("Cannot change KV layout after worker initialization")
+        if async_sched and not _async_sched:
+            raise KVCachedConfigError("Worker was initialized without synchronization before physical unmap")
         if defer_physical_release != _defer_physical_release:
             raise RuntimeError("Cannot change SGLang physical-release policy after initialization")
         return

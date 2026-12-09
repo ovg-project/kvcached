@@ -14,7 +14,8 @@ import pytest
 from test_vmm_transaction import _compiled_vmm_ops
 
 
-def test_resident_dsa_native_builder():
+@pytest.mark.parametrize("reserve", [0, 10], ids=["unmap", "retain"])
+def test_resident_dsa_native_builder(reserve):
     _compiled_vmm_ops()
     import torch
 
@@ -22,7 +23,8 @@ def test_resident_dsa_native_builder():
     if torch.version.hip or importlib.metadata.version("sglang") != "0.5.20":
         pytest.skip("Requires the released SGLang 0.5.20 CUDA DSA builder")
     env = dict(os.environ, ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="true",
-               KVCACHED_PAGE_SIZE_MB="2",
+               KVCACHED_PAGE_SIZE_MB="2", KVCACHED_MIN_RESERVED_PAGES="0",
+               KVCACHED_MAX_RESERVED_PAGES=str(reserve),
                KVCACHED_PAGE_PREALLOC_ENABLED="false", KVCACHED_IPC_NAME=f"dsa_native_{os.getpid()}")
     env.pop("KVCACHED_CONTIGUOUS_LAYOUT", None)
     subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_dsa_pool.py")],
@@ -91,7 +93,7 @@ def test_dsa_pool_storage(monkeypatch, elastic, shared, layout):
     baseline = free_hbm()
     try:
         if elastic:
-            interfaces.init_kvcached(device=device)
+            interfaces.init_kvcached(device=device, async_sched=True)
         cls = MainMLAPool if elastic else DSATokenToKVPool
         pool = cls(
             size=size, page_size=page_size, kv_lora_rank=512, dtype=dtype,
@@ -218,7 +220,7 @@ def test_dsa_subpage_pool_preserves_native_extent(monkeypatch):
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
     backing = None
     try:
-        interfaces.init_kvcached(device="cuda:0")
+        interfaces.init_kvcached(device="cuda:0", async_sched=True)
         views, backing = create_dsa_mla_backing(
             size=1024, page_size=64, cache_dim=576, store_dtype=torch.bfloat16,
             layers=1, device="hip:0", group_id=31002,
