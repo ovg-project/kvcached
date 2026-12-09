@@ -1463,10 +1463,34 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     reclaimers = patches._register_shrink_reclaimers(scheduler)
     assert any(r.manager is index and not r.swa for r in reclaimers)
     _idle_round(scheduler)
-    assert tp_lockstep.reduces == [[2, 0, 0]]
+    _idle_round(scheduler)
+    assert tp_lockstep.reduces == [[1, 0, 0], [1, 0, 0]]
     assert cache.cached == []
     assert backing.live == {4}
     index.free.assert_called_once_with([1])
+
+
+def test_qsa_index_shrink_keeps_dense_newer_tile(sglang_scheduler, tp_lockstep, monkeypatch):
+    from kvcached.integration.sglang import patches
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    scheduler = sglang_scheduler(tp_size=2)
+    cache = scheduler.tree_cache
+    manager = mock.Mock(page_size=64, block_mem_size=64, in_shrink=True)
+    leases = SWABacking(manager, native_pages=192, native_page_bytes=1, physical_page_bytes=64)
+    newer = list(range(128, 192))
+    cache.cached[:] = [64, *newer]
+    assert leases.acquire(set(cache.cached))
+    manager.shrink_excess_pages.side_effect = lambda: int(1 in leases.refs)
+    index = SimpleNamespace(leases=leases, layers=1)
+    scheduler.token_to_kv_pool_allocator._pipeline_index = index
+    del scheduler._kvcached_shrink_reclaimers
+    monkeypatch.setattr(cache.manager, "free", lambda ids: leases.release(set(ids)))
+    patches._register_shrink_reclaimers(scheduler)
+    _idle_round(scheduler)
+    assert cache.cached == newer
+    assert leases.live == set(newer)
+    manager.free.assert_called_once_with([1])
 
 
 def test_qsa_tree_state_reclaim_requires_exact_nonquantized_pool():
