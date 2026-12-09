@@ -30,6 +30,13 @@ for name, value in {
 from kvcached.integration.sglang import interfaces  # noqa: E402
 
 
+def test_existing_worker_must_support_requested_async_unmap(monkeypatch):
+    monkeypatch.setattr(interfaces, "_kvcached_initialized", True)
+    monkeypatch.setattr(interfaces, "_async_sched", False)
+    with pytest.raises(interfaces.KVCachedConfigError, match="physical unmap"):
+        interfaces.init_kvcached(async_sched=True)
+
+
 @pytest.mark.parametrize(
     "tp_rank,world_size,pp_rank,device,device_index",
     [(2, 4, 1, "cuda:3", 3), (2, 4, 1, "hip:3", 3), (0, 1, 0, "cuda:0", 0)],

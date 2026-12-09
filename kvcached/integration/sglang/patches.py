@@ -2082,6 +2082,62 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     raise NotImplementedError(
                         _INTERLEAVED_PD_LAYOUT_ERROR)
 
+                def _init_kv_copy_and_warmup(self):
+                    # The tiled kernel uses one scalar per buffer as both
+                    # the token pitch and the byte count of a row.
+                    if not self._kv_buffers_independently_contiguous():
+                        self._kv_copy_config = None
+                        return
+
+                    legacy_copy = not has_buffer_seam and self.layer_num > 0
+                    if legacy_copy:
+                        # The legacy allocation normally builds these tables
+                        # inline. Build them here only when copy is enabled.
+                        self.k_data_ptrs = torch.tensor(
+                            [buf.data_ptr() for buf in self.k_buffer],
+                            dtype=torch.uint64, device=self.device,
+                        )
+                        self.v_data_ptrs = torch.tensor(
+                            [buf.data_ptr() for buf in self.v_buffer],
+                            dtype=torch.uint64, device=self.device,
+                        )
+                        self.data_ptrs = torch.cat((self.k_data_ptrs, self.v_data_ptrs))
+                        self.data_strides = torch.tensor(
+                            [math.prod(buf.shape[1:]) * buf.element_size()
+                             for buf in (*self.k_buffer, *self.v_buffer)],
+                            dtype=torch.int64, device=self.device,
+                        )
+                    super()._init_kv_copy_and_warmup()
+                    if legacy_copy:
+                        # The manager can remap slot zero as soon as it starts.
+                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
+
+                def _move_interleaved_kv_cache(self, tgt_loc, src_loc):
+                    # Advanced indexing walks the real strides, mirroring
+                    # SGLang's move_kv_cache_native for NHD buffers.
+                    if tgt_loc.numel() == 0:
+                        return
+                    tgt = tgt_loc.view(-1).long()
+                    src = src_loc.view(-1).long()
+                    for k_cache, v_cache in zip(self.k_buffer, self.v_buffer):
+                        k_cache[tgt] = k_cache[src]
+                        v_cache[tgt] = v_cache[src]
+
+                if hasattr(MHATokenToKVPool, "_move_kv_cache_impl"):
+                    # 0.5.15+: the native entry point does the OOB checks.
+                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
+                        if self._kv_buffers_independently_contiguous():
+                            return super()._move_kv_cache_impl(tgt_loc, src_loc)
+                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+                else:
+                    def move_kv_cache(self, tgt_loc, src_loc):
+                        if self._kv_buffers_independently_contiguous():
+                            return super().move_kv_cache(tgt_loc, src_loc)
+                        size_limit = self.size + self.page_size
+                        mem_pool_mod.maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
+                        mem_pool_mod.maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
+                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
@@ -2117,44 +2173,11 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         # for interleaved views would make the kernel walk
                         # and overwrite unrelated bytes. Leave them unset
                         # instead so an unexpected consumer fails with
-                        # AttributeError, matching pre-0.5.16 elastic
-                        # pools, which never had them.
+                        # AttributeError.
                         if self._kv_buffers_independently_contiguous():
                             super()._init_data_ptrs_and_strides()
-
-                    def _init_kv_copy_and_warmup(self):
-                        # The warmup launches the copy kernel over the
-                        # pointer tables, which the interleaved layout
-                        # does not publish; move_kv_cache below covers
-                        # that layout without the kernel.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._init_kv_copy_and_warmup()
-                        else:
-                            self._kv_copy_config = None
-
-                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
-                        # Native move strategy hook (the base
-                        # move_kv_cache already did the OOB checks). For
-                        # interleaved views, advanced indexing on the
-                        # views walks the real strides, mirroring the
-                        # native move_kv_cache_native fallback; scale
-                        # buffers cannot exist here because quantized
-                        # recipes are refused above.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._move_kv_cache_impl(tgt_loc, src_loc)
-                            return
-                        if tgt_loc.numel() == 0:
-                            return
-                        tgt = tgt_loc.view(-1).long()
-                        src = src_loc.view(-1).long()
-                        for k_cache, v_cache in zip(self.k_buffer,
-                                                    self.v_buffer):
-                            k_cache[tgt] = k_cache[src]
-                            v_cache[tgt] = v_cache[src]
                 else:
-                    # Before 0.5.16 _create_buffers() is a single stage
-                    # (any pointer derivation is inlined after allocation),
-                    # so it is replaced whole, as before.
+                    # Before 0.5.16 _create_buffers() is a single stage.
                     def _create_buffers(self):
                         self._create_buffers_elastic()
 

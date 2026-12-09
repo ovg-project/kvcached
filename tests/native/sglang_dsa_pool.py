@@ -206,6 +206,49 @@ def check_sibling_reserve_before_first_allocation():
             assert allocator.alloc(64) is not None and index.acquire.call_count == 1
 
 
+def check_page_retirement(pool, allocator):
+    manager = allocator.backing.manager
+    reader = torch.cuda.Stream()
+    tokens = 4096
+    loc = allocator.alloc(tokens)
+    for reset in (False, True):
+        assert loc is not None
+        row = loc[-1].item()
+        value = pool.kv_buffer[0][row]
+        value.fill_(45)
+        saved = torch.empty_like(value)
+        occupied = manager.occupied_pages()
+        reserved = manager.page_allocator.get_num_reserved_pages()
+        reader.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(reader):
+            torch.cuda._sleep(10_000_000)
+            saved.copy_(value)
+            done = reader.record_event()
+        with patch("torch.cuda.synchronize", side_effect=AssertionError("unexpected device wait")):
+            if reset:
+                allocator.clear()
+            else:
+                allocator.free(loc)
+        released = occupied - manager.occupied_pages()
+        assert released > 0
+        retained = manager.page_allocator.get_num_reserved_pages() - reserved
+        print(f"DSA {'clear' if reset else 'free'}: released={released}, retained={retained}")
+        if int(os.environ.get("KVCACHED_MAX_RESERVED_PAGES", "10")) == 0:
+            assert retained == 0
+            assert done.query()  # Actual unmap waits for the outstanding reader.
+        else:
+            assert retained == released
+        torch.cuda.current_stream().wait_event(done)
+        allocator.merge_and_sort_free()
+        reused = allocator.alloc(tokens)
+        assert reused is not None and torch.equal(loc, reused)
+        pool.kv_buffer[0][row].fill_(17)
+        assert torch.all(saved == 45).item()
+        loc = reused
+    allocator.free(loc)
+    allocator.clear()
+
+
 def check_scheduler_capacity(config, args, pool, allocator):
     rows = ReqToTokenPool(4, 8192, "cuda", enable_memory_saver=False)
     tree = default_radix_cache_factory(SimpleNamespace(
@@ -383,6 +426,7 @@ def check_pool():
             alloc.free(loc)
             assert not backing.live
             alloc.clear()
+            check_page_retirement(pool, alloc)
             check_scheduler_capacity(config, args, pool, alloc)
             short = config._build_dsa_kv_pool(max_total_num_tokens=1024, max_running_requests=4)
             try:
