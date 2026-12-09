@@ -4913,7 +4913,8 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         # removed references, grow the next step toward the tiles actually
         # touched. A free, new placement, or changed excess starts a new probe.
         refs, max_pages_per_run = self.index.storage.shrink_geometry(leases)
-        step = min(refs.values())
+        min_owners = min(refs.values())
+        step = min_owners
         previous = self._previous_refs
         packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
         if self._previous_excess == excess and previous.keys() == refs.keys():
@@ -4925,8 +4926,11 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         self._previous_refs = dict(refs)
         self._previous_excess = excess
         self._previous_step = step
-        runs = -(-excess // max_pages_per_run)
-        return min(available, runs * min(packed, step) * tokens_per_page)
+        # Emptying excess pages removes at least excess * min_owners references.
+        # One full ID removes at most one reference per physical page it spans.
+        min_ids = -(-excess * min_owners // max_pages_per_run)
+        # The adaptive probe only observed the previous victims' density.
+        return min(available, max(min_ids, min(packed, step)) * tokens_per_page)
 
 
 class _QsaMambaShrinkReclaimer(_PrefixCacheShrinkReclaimer):

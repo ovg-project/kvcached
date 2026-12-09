@@ -1560,7 +1560,8 @@ def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, 
 @pytest.mark.parametrize(("tiles_per_page", "excess", "refs", "evictable", "expected"), [
     (4, 1, 64, 512, 256),  # 64 four-token KV pages share a tile in each layer.
     (4, 3, 64, 512, 256),  # One run also frees its three peer layers' tiles.
-    (4, 5, 2, 512, 16),    # Two sparse runs, two live KV pages per run.
+    (4, 5, 2, 512, 12),    # Ten owner references, at most four removed per ID.
+    (1, 3, 16, 512, 192),  # Three dense single-plane tiles need 48 full IDs.
     (6, 6, 64, 512, 256),  # Two FP4 layers, each with index, K-scale and V-scale planes.
     (4, 5, 64, 12, 12),    # Other KV pages are active or otherwise protected.
 ])

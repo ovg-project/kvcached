@@ -153,6 +153,10 @@ def test_shrink_counts_distinct_full_pages_across_unequal_planes(monkeypatch, in
 @pytest.mark.parametrize("pages,initial,excess,expected_evictions,expected_steps", [
     (4097, [1535, 3001], 4, 1, [1]),
     (32769, list(range(1024, 32768, 1024)), 60, 20, [12, 5, 2, 1]),
+    (32769, [*range(1034, 1046), *range(2048, 32768, 1024), *range(1046, 1056)],
+     60, 32, [12, 12, 5, 2, 1]),
+    (32769, [*range(1034, 1070), *range(2048, 32768, 1024), *range(1070, 1080)],
+     60, 56, [12, 12, 12, 12, 5, 2, 1]),
 ])
 def test_fp4_shrink_batches_split_rows(monkeypatch, pages, initial, excess, expected_evictions, expected_steps):
     from kvcached.integration.sglang.dsv4_backing import SWABacking
@@ -180,7 +184,7 @@ def test_fp4_shrink_batches_split_rows(monkeypatch, pages, initial, excess, expe
         leases.release(storage.tiles(victims[:count]))
         del victims[:count]
         steps.append(count)
-    assert steps == expected_steps
+    assert steps == expected_steps, (steps, excess + target - len(leases.refs))
     assert len(leases.refs) == target
     assert victims == initial[expected_evictions:]
     assert leases.live == storage.tiles(victims)
