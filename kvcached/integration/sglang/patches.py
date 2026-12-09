@@ -4912,7 +4912,7 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         # The first victim could empty the sparsest tile. If a vote only
         # removed references, grow the next step toward the tiles actually
         # touched. A free, new placement, or changed excess starts a new probe.
-        refs, pages_per_run = self.index.storage.shrink_geometry(leases)
+        refs, max_pages_per_run = self.index.storage.shrink_geometry(leases)
         step = min(refs.values())
         previous = self._previous_refs
         packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
@@ -4925,9 +4925,7 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         self._previous_refs = dict(refs)
         self._previous_excess = excess
         self._previous_step = step
-        # A split row can retire extra physical pages depending on the oldest
-        # full ID. Probe one run and observe the new excess before evicting more.
-        runs = -(-excess // pages_per_run) if pages_per_run is not None else 1
+        runs = -(-excess // max_pages_per_run)
         return min(available, runs * min(packed, step) * tokens_per_page)
 
 

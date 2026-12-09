@@ -49,7 +49,7 @@ class _QSAStorage:
             for _ in range(layers):
                 self.planes.append((end, tiles))
                 end += pages * tiles
-        self.pages_per_run = self._fixed_pages_per_run()
+        self.max_pages_per_run = self._max_pages_per_run()
         self.tiles_per_page = end // pages
         total = end * self.tile_bytes
         self.count = -(-total // self.physical)
@@ -72,19 +72,17 @@ class _QSAStorage:
         return {tile for start, count in self.planes for i in ids
                 for tile in range(start + i * count, start + (i + 1) * count)}
 
-    def _fixed_pages_per_run(self) -> int | None:
+    def _max_pages_per_run(self) -> int:
         total = 0
         for start, tiles in self.planes:
             row_bytes = tiles * self.tile_bytes
             # Row starts advance by row_bytes modulo the physical page size.
-            # Compare the two extremes of that cycle before batching votes.
+            # The last reachable offset gives the largest span in this plane.
+            # Their sum bounds a full ID even when the maxima occur on different IDs.
             stride = math.gcd(row_bytes, self.physical)
             first = start * self.tile_bytes % stride
             last = first + self.physical - stride
-            span = (first + row_bytes - 1) // self.physical + 1
-            if (last + row_bytes - 1) // self.physical + 1 != span:
-                return None
-            total += span
+            total += (last + row_bytes - 1) // self.physical + 1
         return total
 
     def shrink_geometry(self, leases):
@@ -92,7 +90,7 @@ class _QSAStorage:
         # physical page overlaps exactly one plane. Count distinct full KV IDs
         # on it, even if either boundary splits a row into partial tile groups.
         if self.single_tile_planes:
-            return leases.refs, self.pages_per_run
+            return leases.refs, self.max_pages_per_run
         owners = {}
         for page, count in leases.refs.items():
             first = page * self.physical // self.tile_bytes
@@ -106,7 +104,7 @@ class _QSAStorage:
             if last in leases.live:
                 count += width - 1 - (last - start) % width
             owners[page] = count // width
-        return owners, self.pages_per_run
+        return owners, self.max_pages_per_run
 
     def padding_pages(self):
         return {physical for tile in self.tiles((0,))

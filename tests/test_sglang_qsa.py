@@ -150,11 +150,14 @@ def test_shrink_counts_distinct_full_pages_across_unequal_planes(monkeypatch, in
         assert owners == Counter(physical for page in live for physical in backing_pages(page))
 
 
-def test_fp4_shrink_stops_after_oldest_id_releases_four_pages(monkeypatch):
+@pytest.mark.parametrize("pages,initial,excess,expected_evictions,expected_steps", [
+    (4097, [1535, 3001], 4, 1, [1]),
+    (32769, list(range(1024, 32768, 1024)), 60, 20, [12, 5, 2, 1]),
+])
+def test_fp4_shrink_batches_split_rows(monkeypatch, pages, initial, excess, expected_evictions, expected_steps):
     from kvcached.integration.sglang.dsv4_backing import SWABacking
 
     physical = 2 << 20
-    pages = 4097
     api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.empty(size, dtype=torch.uint8)])
     monkeypatch.setattr(sglang, "interfaces", api, raising=False)
     monkeypatch.setattr(qsa, "PAGE_SIZE", physical)
@@ -163,18 +166,26 @@ def test_fp4_shrink_stops_after_oldest_id_releases_four_pages(monkeypatch):
     manager = Mock(permanent_block_ids=pins - {0}, page_size=physical, block_mem_size=physical)
     leases = SWABacking(manager, native_pages=pages * storage.tiles_per_page, native_page_bytes=storage.tile_bytes,
                         physical_page_bytes=physical, permanent_pages=pins)
-    victims = [1535, 3001]
+    victims = list(initial)
     assert leases.acquire(storage.tiles(victims))
-    target = len(leases.refs) - 4
+    target = len(leases.refs) - excess
     manager.shrink_excess_pages.side_effect = lambda: max(0, len(leases.refs) - target)
     scheduler = Mock(token_to_kv_pool_allocator=None)
     scheduler.tree_cache = SimpleNamespace(page_size=64, full_evictable_size=lambda: 64 * len(victims))
     reclaimer = patches._QsaIndexShrinkReclaimer(scheduler, SimpleNamespace(leases=leases, storage=storage))
-    assert reclaimer.shrink_tokens() == 64
-    leases.release(storage.tiles([victims.pop(0)]))
-    assert reclaimer.shrink_tokens() == 0
+    steps = []
+    while vote := reclaimer.shrink_tokens():
+        count, remainder = divmod(vote, 64)
+        assert not remainder and 0 < count <= len(victims)
+        leases.release(storage.tiles(victims[:count]))
+        del victims[:count]
+        steps.append(count)
+    assert steps == expected_steps
+    assert len(leases.refs) == target
+    assert victims == initial[expected_evictions:]
     assert leases.live == storage.tiles(victims)
-    manager.free.assert_called_once_with([1, 6, 7, 15])
+    if excess == 4:
+        manager.free.assert_called_once_with([1, 6, 7, 15])
 
 
 def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
