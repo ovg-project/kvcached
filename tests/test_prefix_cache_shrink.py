@@ -1448,7 +1448,7 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     scheduler = sglang_scheduler(tp_size=2, pp_size=2)
     cache = scheduler.tree_cache
     # Two full prefix IDs share a physical index page. A third ID remains
-    # active on a separate page and must survive both eviction rounds.
+    # active on a separate page and must survive the eviction.
     index = mock.Mock(page_size=2, block_mem_size=2, in_shrink=True)
     backing = SWABacking(index, native_pages=8, native_page_bytes=1,
                          physical_page_bytes=2)
@@ -1456,15 +1456,14 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     index.shrink_excess_pages.side_effect = lambda: int(1 in backing.refs)
     cache.cached[:] = [2, 3]
     allocator = scheduler.token_to_kv_pool_allocator
-    allocator._pipeline_index = SimpleNamespace(leases=backing)
+    allocator._pipeline_index = SimpleNamespace(leases=backing, layers=1)
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: backing.release(set(ids)))
 
     reclaimers = patches._register_shrink_reclaimers(scheduler)
     assert any(r.manager is index and not r.swa for r in reclaimers)
-    for _ in range(2):
-        _idle_round(scheduler)
-    assert tp_lockstep.reduces == [[1, 0, 0], [1, 0, 0]]
+    _idle_round(scheduler)
+    assert tp_lockstep.reduces == [[2, 0, 0]]
     assert cache.cached == []
     assert backing.live == {4}
     index.free.assert_called_once_with([1])
@@ -1492,7 +1491,8 @@ def test_qsa_tree_state_reclaim_requires_exact_nonquantized_pool():
     assert patches._qsa_tree_state_manager(cache) is None
 
 
-def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, tp_lockstep, monkeypatch):
+@pytest.mark.parametrize("full_vote", [0, 4])
+def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, tp_lockstep, monkeypatch, full_vote):
     from kvcached.integration.sglang import patches
 
     scheduler = sglang_scheduler(tp_size=2)
@@ -1503,8 +1503,28 @@ def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, 
     manager = SimpleNamespace(page_size=16, block_mem_size=4, shrink_excess_pages=lambda: 3, in_shrink=False)
     reclaimer = patches._QsaMambaShrinkReclaimer(scheduler, manager)
     scheduler._kvcached_lockstep_idle_passes = patches._LOCKSTEP_SHRINK_INTERVAL - 1
+    tp_lockstep.peer.extend([full_vote, 0, 0])
     patches._shrink_in_lockstep(scheduler, [reclaimer], ["group"])
     assert tp_lockstep.reduces == [[0, 0, 2]]
-    assert requests == [FakeEvictParams(num_tokens=0, mamba_num=2)]
+    assert requests == [FakeEvictParams(num_tokens=full_vote, mamba_num=2)]
     monkeypatch.setattr(reclaimer, "_scheduler", lambda: None)
     assert reclaimer.shrink_tokens() == 0
+
+
+@pytest.mark.parametrize(("excess", "refs", "evictable", "expected"), [
+    (1, 64, 512, 256),  # 64 four-token KV pages share a tile in each layer.
+    (3, 64, 512, 256),  # One run also frees its three peer layers' tiles.
+    (5, 2, 512, 16),    # Two sparse runs, two live KV pages per run.
+    (5, 64, 12, 12),    # Other KV pages are active or otherwise protected.
+])
+def test_qsa_index_vote_accounts_for_shared_tiles(sglang_scheduler, excess, refs, evictable, expected):
+    from kvcached.integration.sglang import patches
+
+    scheduler = sglang_scheduler()
+    scheduler.tree_cache.page_size = 4
+    scheduler.tree_cache.full_evictable_size = lambda: evictable
+    manager = SimpleNamespace(page_size=64, block_mem_size=64, shrink_excess_pages=lambda: excess)
+    leases = SimpleNamespace(manager=manager, physical_page_bytes=64, native_page_bytes=1,
+                             refs=dict.fromkeys(range(8), refs))
+    index = SimpleNamespace(layers=4, leases=leases)
+    assert patches._QsaIndexShrinkReclaimer(scheduler, index).shrink_tokens() == expected
