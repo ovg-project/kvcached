@@ -18,6 +18,7 @@ public:
   virtual bool map(void *vaddr, bool set_access = true) = 0;
   virtual void release() {}
   virtual void record_unmap() {}
+  virtual BudgetReceipt *receipt() const { return nullptr; }
   virtual void attach_budget(std::unique_ptr<BudgetReceipt>) {
     throw std::logic_error("budget receipts require a GPU page");
   }
@@ -30,6 +31,7 @@ public:
   ~GPUPage();
   void release() override;
   void record_unmap() override;
+  BudgetReceipt *receipt() const override { return budget_receipt_.get(); }
   void attach_budget(std::unique_ptr<BudgetReceipt> receipt) override;
 
   bool map(void *vaddr, bool set_access = true);
