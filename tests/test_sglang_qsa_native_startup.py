@@ -92,6 +92,12 @@ def _start(storage):
             pages = allocator.PagedTokenToKVPoolAllocator(capacity, 64, dtype, "cuda:0", pool, False)
             if storage == "fp4-empty":
                 full = pool.full_kv_pool
+                from sglang.srt.layers.attention import triton_backend
+
+                backend = NS(runner_ids=NS(window_sub_pools=()), sliding_window_size=None)
+                runner = NS(model_config=NS(v_head_dim=256, swa_v_head_dim=256), token_to_kv_pool=pool)
+                with patch.object(triton_backend, "mambaish_config", return_value=model):
+                    assert triton_backend.TritonAttnBackend._value_widths(backend, runner) == (256, ())
                 assert full.kvcached_allocator is None
                 assert full.k_buffer == full.v_buffer == full.k_scale_buffer == full.v_scale_buffer == []
                 scheduler = NS(pp_group=pipe, model_config=NS(hf_config=model), token_to_kv_pool_allocator=pages)
@@ -157,6 +163,10 @@ def _check_mapped_fp4_page(pages, full, page):
     assert pages.kvcached_allocator.alloc_exact([page]) == [page]
     try:
         assert not index.leases.missing_physical_pages(tiles)
+        # This placement uses four index tiles and one tile per scale plane.
+        # Each newly mapped physical page still has only one full KV owner.
+        owners, _ = arena.shrink_geometry(index.leases)
+        assert missing and all(owners[physical] == 1 for physical in missing)
         loc = torch.tensor([row], device="cuda", dtype=torch.int64)
         k = torch.full((1, 1, 256), 6.0, device="cuda", dtype=torch.float16)
         v = -k

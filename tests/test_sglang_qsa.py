@@ -3,6 +3,7 @@
 """Layer-major compressed index layout and physical ownership, without CUDA."""
 
 import sys
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -114,6 +115,39 @@ def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
     manager.free.assert_called_once_with(sorted(owned17))
     assert backing.available_size() == pages - 1
     assert not backing.leases.live and not backing.leases.refs
+
+
+@pytest.mark.parametrize("index_width,scale_width", [(16, 4), (12, 5), (80, 3)])
+def test_shrink_counts_distinct_full_pages_across_unequal_planes(monkeypatch, index_width, scale_width):
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.empty(size, dtype=torch.uint8)])
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", 64)
+    layers, pages = 2, 67
+    storage = qsa._QSAStorage((layers, pages * index_width), torch.uint8, "cpu", pages,
+                              scale_shape=(pages, 1, scale_width))
+    planes = [*storage.flat.view(layers, pages, index_width).unbind(), *storage.k_scales, *storage.v_scales]
+    pins = frozenset(storage.padding_pages())
+    leases = SWABacking(Mock(permanent_block_ids=pins - {0}), native_pages=pages * storage.tiles_per_page,
+                        native_page_bytes=storage.tile_bytes, physical_page_bytes=storage.physical,
+                        permanent_pages=pins)
+
+    def backing_pages(page):
+        result: set[int] = set()
+        for plane in planes:
+            row = plane[page]
+            start = row.data_ptr() - storage.raw_pages.data_ptr()
+            result.update(range(start // 64, (start + row.nbytes - 1) // 64 + 1))
+        return result - pins
+
+    live = set(range(1, pages))
+    assert leases.acquire(storage.tiles(live))
+    for removed in (set(), set(range(3, pages, 3)), set(range(2, pages))):
+        leases.release(storage.tiles(removed))
+        live -= removed
+        owners, _ = storage.shrink_geometry(leases)
+        assert owners == Counter(physical for page in live for physical in backing_pages(page))
 
 
 def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):

@@ -6,6 +6,7 @@ import functools
 import itertools
 import math
 import weakref
+from bisect import bisect_right
 from typing import Any, Iterable
 
 import torch
@@ -69,6 +70,28 @@ class _QSAStorage:
             return {start + i for start, _ in self.planes for i in ids}
         return {tile for start, count in self.planes for i in ids
                 for tile in range(start + i * count, start + (i + 1) * count)}
+
+    def shrink_geometry(self, leases):
+        # Each plane starts with permanently mapped padding, so a reclaimable
+        # physical page overlaps exactly one plane. Count distinct full KV IDs
+        # on it, even if either boundary splits a row into partial tile groups.
+        if self.single_tile_planes:
+            return leases.refs, len(self.planes)
+        owners = {}
+        for page, count in leases.refs.items():
+            first = page * self.physical // self.tile_bytes
+            start, width = self.planes[bisect_right(self.planes, (first, math.inf)) - 1]
+            last = min(((page + 1) * self.physical - 1) // self.tile_bytes,
+                       start + self.pages * width - 1)
+            # Complete the partial boundary groups only when their ID is live.
+            # Interior live IDs already contribute exactly width references.
+            if first in leases.live:
+                count += (first - start) % width
+            if last in leases.live:
+                count += width - 1 - (last - start) % width
+            owners[page] = count // width
+        pages_per_run = sum(-(-width * self.tile_bytes // self.physical) for _, width in self.planes)
+        return owners, pages_per_run
 
     def padding_pages(self):
         return {physical for tile in self.tiles((0,))
@@ -421,8 +444,11 @@ def qsa_initializer(cls):
         # algorithm. Its draft pool shares target page IDs, not target backing.
         if options.get("enable_kv_cache_copy"):
             raise KVCachedConfigError("Elastic QSA does not support speculative decoding with shared draft page IDs")
+        fp4 = getattr(options.get("quant_method"), "name", None) == "fp4_e4m3_block16"
         if not options["full_attention_layer_ids"]:
             original(pool, **options)
+            if fp4:
+                pool.get_v_head_dim = pool.full_kv_pool.get_v_head_dim
             kvi.register_runtime_owned_reservation(str(pool.qsa_rope_position_buffer.device),
                                                    "qsa.pending_ring", pool.qsa_rope_position_buffer.nbytes,
                                                    owner=pool)
@@ -431,7 +457,6 @@ def qsa_initializer(cls):
             raise KVCachedConfigError("QSA capacity must contain whole full-KV pages")
         if options.get("full_kv_pool_class") not in (None, ElasticMHATokenToKVPool):
             raise KVCachedConfigError("QSA index backing requires the elastic MHA full-KV pool")
-        fp4 = getattr(options.get("quant_method"), "name", None) == "fp4_e4m3_block16"
         options["full_kv_pool_class"] = _fp4_qsa_pool(QSAFullKVPool, options) if fp4 else QSAFullKVPool
         with _CompressedAllocation(pool, options) as allocation:
             original(pool, **options)

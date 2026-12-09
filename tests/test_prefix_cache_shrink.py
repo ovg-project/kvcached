@@ -1456,7 +1456,7 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     index.shrink_excess_pages.side_effect = lambda: int(1 in backing.refs)
     cache.cached[:] = [2, 3]
     allocator = scheduler.token_to_kv_pool_allocator
-    allocator._pipeline_index = SimpleNamespace(leases=backing, storage=SimpleNamespace(tiles_per_page=1))
+    allocator._pipeline_index = SimpleNamespace(leases=backing, storage=SimpleNamespace(shrink_geometry=lambda leases: (leases.refs, 1)))
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: backing.release(set(ids)))
 
@@ -1487,7 +1487,7 @@ def test_qsa_index_shrink_follows_native_eviction_order(
     # satisfy the quota and must not hold a dense-oldest run to one vote per ID.
     assert leases.acquire({*order, 192})
     manager.shrink_excess_pages.side_effect = lambda: max(0, len(leases.refs) - 2)
-    index = SimpleNamespace(leases=leases, storage=SimpleNamespace(tiles_per_page=1))
+    index = SimpleNamespace(leases=leases, storage=SimpleNamespace(shrink_geometry=lambda leases: (leases.refs, 1)))
     scheduler.token_to_kv_pool_allocator._pipeline_index = index
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: leases.release(set(ids)))
@@ -1573,5 +1573,5 @@ def test_qsa_index_vote_accounts_for_shared_tiles(sglang_scheduler, tiles_per_pa
     manager = SimpleNamespace(page_size=64, block_mem_size=64, shrink_excess_pages=lambda: excess)
     leases = SimpleNamespace(manager=manager, physical_page_bytes=64, native_page_bytes=1,
                              refs=dict.fromkeys(range(8), refs))
-    index = SimpleNamespace(storage=SimpleNamespace(tiles_per_page=tiles_per_page), leases=leases)
+    index = SimpleNamespace(storage=SimpleNamespace(shrink_geometry=lambda leases: (leases.refs, tiles_per_page)), leases=leases)
     assert patches._QsaIndexShrinkReclaimer(scheduler, index).shrink_tokens() == expected
