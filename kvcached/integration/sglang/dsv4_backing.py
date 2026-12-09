@@ -8,6 +8,7 @@ straddle those pages; neither their IDs nor SGLang's mappings are rewritten.
 
 import functools
 import inspect
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
@@ -182,6 +183,30 @@ def reclaim_for_exact_retry(pools: tuple[SWABacking, ...], pages: set[int]) -> b
     return True
 
 
+class _PrefixPages:
+    """Missing physical IDs in the order each first appears in the native free list."""
+
+    def __init__(self, backing: SWABacking) -> None:
+        self.backing = backing
+        self.seen: set[int] = set()
+        self.positions: list[int] = []
+        self.ids: list[int] = []
+
+    def extend(self, pages: list[int], offset: int) -> None:
+        for length, page in enumerate(pages, offset + 1):
+            if page in self.backing.live:
+                continue
+            for physical in self.backing._span(page):
+                if physical not in self.backing.refs and physical not in self.seen:
+                    self.seen.add(physical)
+                    self.positions.append(length)
+                    self.ids.append(physical)
+
+    def quote(self, length: int):
+        end = bisect_right(self.positions, length)
+        return self.backing.manager.exact_recovery_quote(sorted(self.ids[:end]))
+
+
 def shared_prefix_capacity(backings: tuple[SWABacking, ...], census: Any, native: int,
                            capacity: int, missed: int, page_size: int) -> tuple[int, bool]:
     # Idle reserves from any sibling can fund an exact retry, even
@@ -191,11 +216,20 @@ def shared_prefix_capacity(backings: tuple[SWABacking, ...], census: Any, native
     if not limit:
         return 0, False
     room = backings[0].manager.page_allocator.get_avail_physical_bytes()
+    prefixes = [_PrefixPages(item) for item in backings]
+    scanned = 0
     sampled: dict[int, Any] = {}
 
     def quote(length: int):
+        nonlocal scanned
+        if length > scanned:
+            pages = census[scanned:length].tolist()
+            for prefix in prefixes:
+                prefix.extend(pages, scanned)
+            scanned = length
         if length not in sampled:
-            sampled[length] = _exact_recovery_plan(backings, set(census[:length].tolist()), room)
+            sampled[length] = plan_reserve_recovery(
+                ((prefix.backing.manager, prefix.quote(length)) for prefix in prefixes), room)
         return sampled[length]
 
     # With selective reclamation smaller prefixes need at most as many

@@ -42,7 +42,9 @@ def check_sibling_reserve_before_first_allocation():
     mla, index = Mock(), Mock()
     for backing in (mla, index):
         backing.live = set()
+        backing.refs = {}
         backing.missing_physical_pages.side_effect = set
+        backing._span.side_effect = lambda page, pool=backing: pool.missing_physical_pages({page})
     mla.available_pages.return_value = 2
     index.available_pages.return_value = 0
     mla.manager.page_allocator.get_num_reserved_pages.return_value = 1
