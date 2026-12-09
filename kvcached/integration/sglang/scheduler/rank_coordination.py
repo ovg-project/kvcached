@@ -1018,30 +1018,46 @@ def patch_rank_coordination(scheduler_module) -> bool:
         runtime = _ACTIVE.get()
         if runtime is None:
             return original_check(self, selected_indices=selected_indices)
-        local, error = (False, None)
-        try:
-            local = original_check(self, selected_indices=selected_indices)
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        indices = range(len(self.reqs)) if selected_indices is None else selected_indices
-        ids = [str(self.reqs[i].rid) for i in indices]
-        states = runtime.exchange(
-            "decode_capacity", {"ids": ids, "can_run": bool(local)}, error=error
-        )
-        if any((s["ids"] != states[0]["ids"] for s in states[1:])):
-            raise RankConsensusError(f"decode retraction membership differs: {states}")
-        accepted = all((s["can_run"] for s in states))
-        if not accepted:
-            rollback_error = None
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        previous = None
+        recounted = False
+        while True:
+            local, error = (False, None)
             try:
-                release = getattr(getattr(self, "token_to_kv_pool_allocator", None),
-                                  "_kvcached_release_decode_reservation", None)
-                if release is not None:
-                    release()
+                local = original_check(self, selected_indices=selected_indices)
             except Exception as exc:
-                rollback_error = f"{type(exc).__name__}: {exc}"
-            runtime.exchange("decode_capacity.release", True, error=rollback_error)
-        return accepted
+                error = f"{type(exc).__name__}: {exc}"
+            indices = range(len(self.reqs)) if selected_indices is None else selected_indices
+            ids = [str(self.reqs[i].rid) for i in indices]
+            states = runtime.exchange(
+                "decode_capacity", {"ids": ids, "can_run": bool(local),
+                                    "retry_eviction": getattr(allocator, "_kvcached_decode_eviction_tokens", 0),
+                                    "budget_miss": getattr(allocator, "_kvcached_decode_budget_miss", False) is True},
+                error=error
+            )
+            if any((s["ids"] != states[0]["ids"] for s in states[1:])):
+                raise RankConsensusError(f"decode retraction membership differs: {states}")
+            accepted = all((s["can_run"] for s in states))
+            if not accepted:
+                rollback_error = None
+                try:
+                    release = getattr(allocator, "_kvcached_release_decode_reservation", None)
+                    if release is not None:
+                        release()
+                except Exception as exc:
+                    rollback_error = f"{type(exc).__name__}: {exc}"
+                runtime.exchange("decode_capacity.release", True, error=rollback_error)
+            remaining = max(s.get("retry_eviction", 0) for s in states)
+            retry_eviction = remaining and (previous is None or remaining < previous)
+            stale_budget = not recounted and any(s.get("budget_miss", False) for s in states)
+            if not accepted and (retry_eviction or stale_budget):
+                # Refresh once for a stale admission snapshot. Further passes
+                # require measurable progress evicting unlocked prefixes.
+                recounted = True
+                previous = remaining if remaining else None
+                runtime.refresh_token_budget("decode_eviction_capacity")
+                continue
+            return accepted
 
     def wrap_prepare(original, name):
 

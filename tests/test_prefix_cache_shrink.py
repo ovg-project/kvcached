@@ -1316,6 +1316,20 @@ def test_component_limit_reclaims_only_its_unprotected_prefix(
     assert cached[component]  # Stop once the physical target is satisfied.
 
 
+def test_full_only_dsa_reclaimer_reads_the_ordinary_radix_counter():
+    from kvcached.integration.sglang import patches
+
+    manager = SimpleNamespace(page_size=16, block_mem_size=16)
+    backing = SimpleNamespace(manager=manager, native_page_bytes=8)
+    cache = SimpleNamespace(page_size=4, evictable_size=lambda: 24,
+                            full_evictable_size=lambda: 0)
+    allocator = SimpleNamespace(page_size=4, _kvcached_native_dsa=True,
+                                _kvcached_dsa_mla_backing=backing)
+    scheduler = type("Scheduler", (), {"tree_cache": cache, "token_to_kv_pool_allocator": allocator})()
+    reclaimer = patches._PrefixCacheShrinkReclaimer(scheduler, manager)
+    assert reclaimer.count_pages() == 3
+
+
 def test_dsv4_reclaimer_converts_physical_bytes_to_native_tokens():
     from kvcached.integration.sglang import patches
     manager = SimpleNamespace(page_size=16, block_mem_size=16)
