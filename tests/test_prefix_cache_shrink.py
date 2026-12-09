@@ -1456,7 +1456,7 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     index.shrink_excess_pages.side_effect = lambda: int(1 in backing.refs)
     cache.cached[:] = [2, 3]
     allocator = scheduler.token_to_kv_pool_allocator
-    allocator._pipeline_index = SimpleNamespace(leases=backing, layers=1)
+    allocator._pipeline_index = SimpleNamespace(leases=backing, storage=SimpleNamespace(tiles_per_page=1))
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: backing.release(set(ids)))
 
@@ -1482,7 +1482,7 @@ def test_qsa_index_shrink_keeps_dense_newer_tile(sglang_scheduler, tp_lockstep, 
     cache.cached[:] = [64, *newer]
     assert leases.acquire(set(cache.cached))
     manager.shrink_excess_pages.side_effect = lambda: int(1 in leases.refs)
-    index = SimpleNamespace(leases=leases, layers=1)
+    index = SimpleNamespace(leases=leases, storage=SimpleNamespace(tiles_per_page=1))
     scheduler.token_to_kv_pool_allocator._pipeline_index = index
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: leases.release(set(ids)))
@@ -1535,13 +1535,14 @@ def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, 
     assert reclaimer.shrink_tokens() == 0
 
 
-@pytest.mark.parametrize(("excess", "refs", "evictable", "expected"), [
-    (1, 64, 512, 256),  # 64 four-token KV pages share a tile in each layer.
-    (3, 64, 512, 256),  # One run also frees its three peer layers' tiles.
-    (5, 2, 512, 16),    # Two sparse runs, two live KV pages per run.
-    (5, 64, 12, 12),    # Other KV pages are active or otherwise protected.
+@pytest.mark.parametrize(("tiles_per_page", "excess", "refs", "evictable", "expected"), [
+    (4, 1, 64, 512, 256),  # 64 four-token KV pages share a tile in each layer.
+    (4, 3, 64, 512, 256),  # One run also frees its three peer layers' tiles.
+    (4, 5, 2, 512, 16),    # Two sparse runs, two live KV pages per run.
+    (6, 6, 64, 512, 256),  # Two FP4 layers, each with index, K-scale and V-scale planes.
+    (4, 5, 64, 12, 12),    # Other KV pages are active or otherwise protected.
 ])
-def test_qsa_index_vote_accounts_for_shared_tiles(sglang_scheduler, excess, refs, evictable, expected):
+def test_qsa_index_vote_accounts_for_shared_tiles(sglang_scheduler, tiles_per_page, excess, refs, evictable, expected):
     from kvcached.integration.sglang import patches
 
     scheduler = sglang_scheduler()
@@ -1550,5 +1551,5 @@ def test_qsa_index_vote_accounts_for_shared_tiles(sglang_scheduler, excess, refs
     manager = SimpleNamespace(page_size=64, block_mem_size=64, shrink_excess_pages=lambda: excess)
     leases = SimpleNamespace(manager=manager, physical_page_bytes=64, native_page_bytes=1,
                              refs=dict.fromkeys(range(8), refs))
-    index = SimpleNamespace(layers=4, leases=leases)
+    index = SimpleNamespace(storage=SimpleNamespace(tiles_per_page=tiles_per_page), leases=leases)
     assert patches._QsaIndexShrinkReclaimer(scheduler, index).shrink_tokens() == expected

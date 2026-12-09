@@ -2238,6 +2238,10 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         self._create_buffers_elastic()
 
                     def _create_quantized_buffers(self):
+                        if self.layer_num == 0 and getattr(self.quant_method, "name", None) == "fp4_e4m3_block16":
+                            # Native FP4 creates its code and scale tensors per layer.
+                            # At zero layers this initializes only the empty buffer lists.
+                            return super()._create_quantized_buffers()
                         # The native dispatch routes here when a quantized
                         # KV cache recipe (quant_method) is configured. The
                         # recipe would allocate native torch buffers outside
@@ -4904,7 +4908,7 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         # last reference on a sparse tile, even if newer tiles are packed.
         packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
         occupied = min(leases.refs.values())
-        runs = -(-excess // self.index.layers)
+        runs = -(-excess // self.index.storage.tiles_per_page)
         return min(int(evictable()), runs * min(packed, occupied) * tokens_per_page)
 
 

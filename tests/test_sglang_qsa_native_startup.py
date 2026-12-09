@@ -18,6 +18,7 @@ import pytest
 @pytest.mark.parametrize(("version", "storage"), [
     ("1.0.0", "bf16"),
     ("0.5.24.dev1+gcd1dc28", "fp4"),
+    ("0.5.24.dev1+gcd1dc28", "fp4-empty"),
 ])
 def test_release_autopatch_creates_qsa_pipeline_index(version, storage):
     torch = pytest.importorskip("torch")
@@ -73,7 +74,7 @@ def _start(storage):
         try:
             quantization = {}
             dtype = torch.bfloat16
-            if storage == "fp4":
+            if storage in ("fp4", "fp4-empty"):
                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
                     FP4E4M3Block16KVCacheMethod,
                 )
@@ -83,11 +84,22 @@ def _start(storage):
             capacity = 262144 if storage == "fp4" else 4096
             pool = QSATokenToKVPool(
                 size=capacity, page_size=64, dtype=dtype, head_num=1, head_dim=256,
-                full_attention_layer_ids=[3, 7], device="cuda:0", mamba_pool=NS(mem_usage=0.0),
+                full_attention_layer_ids=[] if storage == "fp4-empty" else [3, 7],
+                device="cuda:0", mamba_pool=NS(mem_usage=0.0),
                 qsa_index_kv_heads=1, qsa_index_head_dim=128, qsa_compress_ratio=4,
                 qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16, **quantization,
             )
             pages = allocator.PagedTokenToKVPoolAllocator(capacity, 64, dtype, "cuda:0", pool, False)
+            if storage == "fp4-empty":
+                full = pool.full_kv_pool
+                assert full.kvcached_allocator is None
+                assert full.k_buffer == full.v_buffer == full.k_scale_buffer == full.v_scale_buffer == []
+                scheduler = NS(pp_group=pipe, model_config=NS(hf_config=model), token_to_kv_pool_allocator=pages)
+                with patch.object(pipeline, "sum_pipeline_counts", return_value=1) as vote:
+                    with pytest.raises(RuntimeError, match="index storage must be available on every TP/PP rank"):
+                        pipeline.select_rank_coordination(scheduler)
+                vote.assert_called_once_with(scheduler, 0, phase="qsa-index")
+                return
             assert pages._pipeline_index is pool._kvcached_qsa_index
             if storage == "fp4":
                 full = pool.full_kv_pool
