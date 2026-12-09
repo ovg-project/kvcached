@@ -348,24 +348,25 @@ def alloc_kv_cache(
     return k_tensors, v_tensors
 
 
-def alloc_dsv4_swa_cache(
+def alloc_per_layer_page_buffers(
     *,
     num_pages: int,
     bytes_per_page: int,
     num_layers: int,
     device: str,
     group_id: int,
+    allow_subpage: bool = False,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-    """Create per-layer VMM buffers for DeepSeek-V4 SWA KV."""
+    """Reserve a dense byte view of each layer, indexed by native token page."""
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
     if _contiguous_layout:
         raise RuntimeError(
-            "DeepSeek-V4 SWA pooling requires KVCACHED_CONTIGUOUS_LAYOUT=false"
+            "Per-layer pooling requires KVCACHED_CONTIGUOUS_LAYOUT=false"
         )
     if num_pages <= 0 or bytes_per_page <= 0 or num_layers <= 0:
         raise ValueError(
-            "DeepSeek-V4 SWA dimensions must be positive: "
+            "Per-layer pool dimensions must be positive: "
             f"num_pages={num_pages}, bytes_per_page={bytes_per_page}, "
             f"num_layers={num_layers}"
         )
@@ -376,12 +377,12 @@ def alloc_dsv4_swa_cache(
     if geometry_error is not None:
         raise KVCachedConfigError(geometry_error)
     visible_bytes = num_pages * bytes_per_page
-    if visible_bytes < page_size:
+    if visible_bytes < page_size and not allow_subpage:
         raise ValueError(
-            "DeepSeek-V4 SWA pool must span at least one physical page to "
+            "Per-layer pool must span at least one physical page to "
             "reserve its null block: "
             f"pool_bytes={visible_bytes}, page_bytes={page_size}. "
-            "Increase the SWA cache size or reduce KVCACHED_PAGE_SIZE_MB."
+            "Increase the cache size or reduce KVCACHED_PAGE_SIZE_MB."
         )
     per_layer_bytes = ((visible_bytes + page_size - 1) // page_size) * page_size
     raw_tensors = create_kv_tensors(
@@ -396,7 +397,7 @@ def alloc_dsv4_swa_cache(
     )
     if len(raw_tensors) != num_layers:
         raise RuntimeError(
-            "DeepSeek-V4 SWA pooling expected one VMM tensor per layer, "
+            "Expected one VMM tensor per layer, "
             f"got {len(raw_tensors)} for {num_layers} layers"
         )
 
@@ -405,8 +406,11 @@ def alloc_dsv4_swa_cache(
         for tensor in raw_tensors
     ]
     if not all(buffer.is_contiguous() for buffer in buffers):
-        raise RuntimeError("DeepSeek-V4 SWA VMM buffers are not contiguous")
+        raise RuntimeError("Per-layer VMM buffers are not contiguous")
     return buffers, raw_tensors
+
+
+alloc_dsv4_swa_cache = alloc_per_layer_page_buffers
 
 
 def alloc_mamba_states(
