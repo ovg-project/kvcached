@@ -41,8 +41,7 @@ def warmup_rank(monkeypatch):
     events = Mock()
     events.agree.side_effect = lambda local: local
     events.ops.kv_mapping_page_size.return_value = 30
-    monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda _: (100, 100))
-    monkeypatch.setattr(adapter, 'GPU_UTILIZATION', 0.5)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", Mock(side_effect=AssertionError("native owns both headroom reads")))
     events.ops.unmap_from_kv_tensors.return_value = True
     counter = Mock(return_value=1)
     sizing = SimpleNamespace(_WarmupBlockIds=object, _warmup_block_counter=lambda _: counter,
@@ -72,7 +71,7 @@ def test_warmup_prepares_all_ranks_before_native_forward(warmup_rank):
     assert runner.kv_cache_config is config
     assert events.mock_calls == [
         call.ops.kv_mapping_page_size(group_id=0), call.sync(0),
-        call.ops.map_to_kv_tensors_with_result([0, 30, 60], 0, live_headroom=50), call.agree(5),
+        call.ops.map_to_kv_tensors_with_result([0, 30, 60], 0, bounded=True), call.agree(5),
         call.ops.unmap_from_kv_tensors([60], 0), call.agree(1),
         call.execute("prefill"), call.execute("decode"),
         call.sync(0), call.ops.unmap_from_kv_tensors([30], 0),
@@ -97,9 +96,9 @@ def test_denied_grant_retries_before_any_forward(warmup_rank, reason):
     assert runner.kv_cache_config is config
     assert events.mock_calls == [
         call.ops.kv_mapping_page_size(group_id=0), call.sync(0),
-        call.ops.map_to_kv_tensors_with_result([0, 30, 60], 0, live_headroom=50),
+        call.ops.map_to_kv_tensors_with_result([0, 30, 60], 0, bounded=True),
 
-        call.ops.map_to_kv_tensors_with_result([0], 0, live_headroom=50), call.agree(1), call.agree(1),
+        call.ops.map_to_kv_tensors_with_result([0], 0, bounded=True), call.agree(1), call.agree(1),
         call.execute("one request"),
     ]
 
@@ -149,7 +148,7 @@ def test_rc0_consecutive_ids_require_reachable_extent(warmup_rank, redirect, exp
     native = Mock(side_effect=lambda runner, *_: runner.kv_cache_config.num_blocks)
     assert patched_worker(native).warmup_kernels(runner, None, None) == expected
     if redirect:
-        events.ops.map_to_kv_tensors_with_result.assert_called_once_with([0], 0, live_headroom=50)
+        events.ops.map_to_kv_tensors_with_result.assert_called_once_with([0], 0, bounded=True)
         events.ops.unmap_from_kv_tensors.assert_not_called()
 
 
@@ -160,19 +159,18 @@ def test_rc0_rejects_even_one_request_when_only_sentinel_fits(warmup_rank):
     native = Mock()
     with pytest.raises(RuntimeError, match="capacity_exhausted"):
         patched_worker(native).warmup_kernels(runner, None, None)
-    assert events.ops.map_to_kv_tensors_with_result.call_args_list == [call([0, 30, 60], 0, live_headroom=50),
-                                                                    call([0, 30], 0, live_headroom=50)]
+    assert events.ops.map_to_kv_tensors_with_result.call_args_list == [call([0, 30, 60], 0, bounded=True),
+                                                                    call([0, 30], 0, bounded=True)]
     native.assert_not_called()
 
 
-def test_owned_extent_can_be_used_with_no_new_headroom(warmup_rank, monkeypatch):
+def test_owned_extent_uses_bounded_grant(warmup_rank):
     runner, events, _ = warmup_rank
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (49, 100))
     events.ops.map_to_kv_tensors_with_result.return_value = True, []
     native = Mock()
     patched_worker(native).warmup_kernels(runner, None, None)
     native.assert_called_once()
-    events.ops.map_to_kv_tensors_with_result.assert_called_once_with([0, 30, 60], 0, live_headroom=0)
+    events.ops.map_to_kv_tensors_with_result.assert_called_once_with([0, 30, 60], 0, bounded=True)
     events.ops.unmap_from_kv_tensors.assert_not_called()
 
 
@@ -210,20 +208,36 @@ def test_no_collective_after_forward_or_cleanup_failure(warmup_rank, forward_fai
 
 
 @pytest.mark.parametrize("refreshed", [False, True])
-def test_minimum_shared_denial_retries_only_after_refresh(warmup_rank, monkeypatch, refreshed):
+@pytest.mark.parametrize("first", ["shared KV budget", "live GPU headroom"])
+def test_minimum_denial_retries_only_after_refresh(warmup_rank, refreshed, first):
     runner, events, _ = warmup_rank
     runner.kv_cache_config.num_blocks = 1
     events.ops.recalibrate_physical_budget.return_value = refreshed
-    monkeypatch.setattr(torch.cuda, "mem_get_info", Mock(side_effect=[(100, 100), (50, 100)]))
     events.ops.map_to_kv_tensors_with_result.side_effect = [
-        RuntimeError("capacity_exhausted: shared KV budget would be exceeded"),
+        RuntimeError(f"capacity_exhausted: {first} would be exceeded"),
         RuntimeError("capacity_exhausted: live GPU headroom would be crossed"),
     ]
-    with pytest.raises(RuntimeError, match="live GPU headroom" if refreshed else "shared KV budget"):
+    with pytest.raises(RuntimeError, match="live GPU headroom" if refreshed else first):
         patched_worker(events.execute).warmup_kernels(runner, None, None)
     events.ops.recalibrate_physical_budget.assert_called_once_with(group_id=0, wait=True)
-    calls = [call([0], 0, live_headroom=50)]
+    calls = [call([0], 0, bounded=True)]
     if refreshed:
-        calls.append(call([0], 0, live_headroom=0))
+        calls.append(call([0], 0, bounded=True))
     assert events.ops.map_to_kv_tensors_with_result.call_args_list == calls
+    events.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", [
+    "capacity_exhausted: instance limit",
+    "capacity_exhausted: physical page allocation failed in CUDA: out of memory",
+    "state_inconsistency: map rollback failed",
+])
+def test_hard_minimum_failure_does_not_refresh(warmup_rank, reason):
+    runner, events, _ = warmup_rank
+    runner.kv_cache_config.num_blocks = 1
+    events.ops.map_to_kv_tensors_with_result.side_effect = RuntimeError(reason)
+    with pytest.raises(RuntimeError, match=reason):
+        patched_worker(events.execute).warmup_kernels(runner, None, None)
+    events.ops.map_to_kv_tensors_with_result.assert_called_once_with([0], 0, bounded=True)
+    events.ops.recalibrate_physical_budget.assert_not_called()
     events.execute.assert_not_called()

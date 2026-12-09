@@ -22,7 +22,6 @@ from kvcached.kv_geometry import (
 )
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
-    GPU_UTILIZATION,
     PAGE_SIZE,
     KVCachedConfigError,
     get_page_size_for_block,
@@ -564,19 +563,17 @@ def _reserve_warmup_blocks(runner, geometry, stride):
     torch.cuda.synchronize(runner.device)
     refreshed = False
     while blocks >= minimum:
-        # Limit only this grant. Native admission skips existing mappings and
-        # subtracts the current priority watermark under the ledger lock.
-        free, total = torch.cuda.mem_get_info(runner.device)
-        room = max(0, free - int(total * (1 - GPU_UTILIZATION)))
         pages = -(-(blocks * geometry.page_bytes) // geometry.physical_page_size)
         try:
             ok, added = vmm_ops.map_to_kv_tensors_with_result(
-                [i * stride for i in range(pages)], 0, live_headroom=room)
+                [i * stride for i in range(pages)], 0, bounded=True)
         except RuntimeError as error:
             if not str(error).startswith("capacity_exhausted:"):
                 raise
             if pages == -(-(minimum * geometry.page_bytes) // geometry.physical_page_size):
-                if not refreshed and str(error).startswith("capacity_exhausted: shared KV budget"):
+                if not refreshed and str(error).startswith((
+                    "capacity_exhausted: shared KV budget", "capacity_exhausted: live GPU headroom"
+                )):
                     # Another client may already be sampling this GPU.
                     refreshed = vmm_ops.recalibrate_physical_budget(group_id=0, wait=True)
                     if refreshed:
