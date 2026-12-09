@@ -44,10 +44,12 @@ class RwLockedShm {
 public:
   enum LockType { RLOCK = LOCK_SH, WLOCK = LOCK_EX };
 
+  // With wait == false, open() fails with EWOULDBLOCK instead of waiting
+  // when another process holds a conflicting lock.
   RwLockedShm(const std::string &file_path, size_t size, LockType lock_type,
-              bool retain_usage = false)
+              bool retain_usage = false, bool wait = true)
       : file_path_(get_ipc_path(file_path)), size_(size), lock_type_(lock_type),
-        fd_(-1), mapped_(nullptr), retain_usage_(retain_usage) {}
+        fd_(-1), mapped_(nullptr), retain_usage_(retain_usage), wait_(wait) {}
 
   ~RwLockedShm() { close(); }
 
@@ -76,8 +78,10 @@ public:
           continue;
         return false;
       }
-      if (flock(fd_, lock_type_) < 0) {
+      if (flock(fd_, lock_type_ | (wait_ ? 0 : LOCK_NB)) < 0) {
+        const int error = errno;
         close();
+        errno = error;
         return false;
       }
       if (retain_usage_ &&
@@ -167,6 +171,7 @@ private:
   int fd_;
   void *mapped_;
   bool retain_usage_;
+  bool wait_;
 };
 
 // MemInfoTracker: tracks memory usage info via POSIX shared memory
@@ -196,13 +201,27 @@ public:
   MemInfoTracker(const MemInfoTracker &) = delete;
   MemInfoTracker &operator=(const MemInfoTracker &) = delete;
 
-  // Update memory usage info in shared memory
+  // Update memory usage info in shared memory. This runs on every page
+  // allocation and free, so it never waits for the lock: other processes may
+  // read the segment and hold its lock for any length of time. A busy segment
+  // is retried for about a millisecond, then the update is skipped; the next
+  // update writes the current values again.
   void update_memory_usage(int64_t used_size, int64_t prealloc_size) {
-    RwLockedShm shm(ipc_name_, MemInfoStruct::SHM_SIZE, RwLockedShm::WLOCK);
-    if (!shm.open()) {
-      LOGGER(ERROR, "MemInfoTracker: failed to open shm for update: %s",
-             ipc_name_.c_str());
-      return;
+    static constexpr int kBusyRetries = 10;
+    RwLockedShm shm(ipc_name_, MemInfoStruct::SHM_SIZE, RwLockedShm::WLOCK,
+                    false, false);
+    for (int attempt = 0; !shm.open(); ++attempt) {
+      if (errno != EWOULDBLOCK) {
+        LOGGER(ERROR, "MemInfoTracker: failed to open shm for update: %s",
+               ipc_name_.c_str());
+        return;
+      }
+      if (attempt == kBusyRetries) {
+        LOGGER(DEBUG, "MemInfoTracker: shm %s is busy, skipping update",
+               ipc_name_.c_str());
+        return;
+      }
+      usleep(100);
     }
     MemInfoStruct info = shm.read_mem_info();
     info.used_size = used_size;
