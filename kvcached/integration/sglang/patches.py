@@ -4886,6 +4886,28 @@ class _PrefixCacheShrinkReclaimer:
             excess = manager.shrink_excess_pages()
 
 
+class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
+    def __init__(self, scheduler: Any, index: Any) -> None:
+        super().__init__(scheduler, index.leases.manager)
+        self.index = index
+
+    def shrink_tokens(self) -> int:
+        leases = self.index.leases
+        excess = self.manager.shrink_excess_pages()
+        if not excess or not leases.refs:
+            return 0
+        _, evictable, tokens_per_page = self._cache()
+        if evictable is None:
+            return 0
+        # A run of full KV IDs shares an index page in each layer. Retiring
+        # the run can free those pages together. For sparse placement use the
+        # observed references per unpinned page instead of assuming full tiles.
+        packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
+        occupied = -(-sum(leases.refs.values()) // len(leases.refs))
+        runs = -(-excess // self.index.layers)
+        return min(int(evictable()), runs * min(packed, occupied) * tokens_per_page)
+
+
 class _QsaMambaShrinkReclaimer(_PrefixCacheShrinkReclaimer):
     """Vote only for inactive radix-owned state slots backed by this manager."""
 
@@ -5009,7 +5031,7 @@ def _register_shrink_reclaimers(scheduler: Any) -> List[_PrefixCacheShrinkReclai
             # ranks. Paired full-block frees retire its last tile references.
             index = getattr(getattr(scheduler, "token_to_kv_pool_allocator", None), "_pipeline_index", None)
             if lockstep and index is not None:
-                reclaimers.append(_PrefixCacheShrinkReclaimer(scheduler, index.leases.manager))
+                reclaimers.append(_QsaIndexShrinkReclaimer(scheduler, index))
                 if scheduler._kvcached_shrink_hicache is None:
                     state = _qsa_tree_state_manager(scheduler.tree_cache)
                     if state is not None:
@@ -5110,16 +5132,20 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
         agreed = _agreed_shrink_tokens(reclaimers, groups)
         # Pipeline stages share the logical prefix tree even when a stage
         # has no local backing pool for the component that requested space.
-        for slot, tokens in enumerate(agreed):
-            if tokens <= 0:
-                continue
-            if slot == 2:
-                evict_prefix_cache(scheduler.tree_cache, _sglang_evict_params_cls()(num_tokens=0, mamba_num=tokens))
-            elif hicache is None:
-                _evict_shrink_tokens(scheduler.tree_cache, tokens, swa=bool(slot))
-            elif slot == 0:
-                # HiCache victim agreement covers only the full component.
-                hicache_retention.evict_parallel_hicache(hicache, tokens)
+        full, swa, mamba = agreed
+        if hicache is not None:
+            if full:
+                hicache_retention.evict_parallel_hicache(hicache, full)
+        else:
+            if mamba:
+                # Native eviction credits checkpoints freed by full-prefix
+                # victims against the same call's Mamba demand.
+                params = _sglang_evict_params_cls()(num_tokens=full, mamba_num=mamba)
+                evict_prefix_cache(scheduler.tree_cache, params)
+            elif full:
+                _evict_shrink_tokens(scheduler.tree_cache, full, swa=False)
+            if swa:
+                _evict_shrink_tokens(scheduler.tree_cache, swa, swa=True)
     for reclaimer in reclaimers:
         if reclaimer.manager.in_shrink:
             # No reclaimer is registered, so this only releases the pages
