@@ -387,6 +387,36 @@ int main(int argc, char **argv) {
     assert(budget->control_state(slot).status == "converged");
   }
   {
+    // An engine that can no longer evict clears can_shrink: the lower max
+    // then reports unsupported and caps growth, until the engine sets it.
+    auto budget = GpuBudget::connect(path, [] { return 1000; });
+    auto slot = budget->register_pool("held", 0);
+    assert(!budget->set_control_can_shrink(slot, false)); // not ready yet
+    budget->configure_control_pool(slot, 120, 12, true);
+    budget->ready_control_pool(slot);
+    auto grant = budget->grant(slot, 48);
+    auto receipt = grant->take(48);
+    grant->finish();
+    auto lowered = budget->publish_control(
+        "held", 24, budget->query_control("held").generation);
+    assert(budget->control_state(slot).status == "pending");
+    assert(budget->set_control_can_shrink(slot, false));
+    assert(!budget->control_state(slot).can_shrink);
+    assert(budget->control_state(slot).status == "unsupported");
+    bool blocked = false;
+    try {
+      budget->grant(slot, 12);
+    } catch (const std::runtime_error &) {
+      blocked = true;
+    }
+    assert(blocked);
+    assert(budget->set_control_can_shrink(slot, true));
+    assert(budget->control_state(slot).status == "pending");
+    receipt->release();
+    assert(budget->acknowledge_control(slot, lowered.revision));
+    assert(budget->control_state(slot).status == "converged");
+  }
+  {
     auto budget = GpuBudget::connect(path, [] { return 1000; });
     auto slot = budget->register_pool("migration", 0);
     assert(budget->set_instance_limit(slot, 120, 7) == "applied");
@@ -535,6 +565,13 @@ int main(int argc, char **argv) {
                                  first.generation, first.revision));
     assert(budget->acknowledge_control(slot, next.revision));
     assert(writer->query_control("failure").status == "converged");
+  }
+  {
+    auto budget = GpuBudget::connect(path, [] { return 1000; });
+    auto slot = budget->register_pool("permanent-state-pages", 0);
+    budget->configure_control_pool(slot, 120, 12, true, 1, 2);
+    budget->ready_control_pool(slot);
+    assert(budget->control_state(slot).minimum_bytes == 24);
   }
   {
     auto budget = GpuBudget::connect(path, [] { return 1000; });

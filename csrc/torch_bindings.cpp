@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -462,7 +463,8 @@ py::dict control_dict(const InstanceControl &state) {
 
 py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
                                 uint64_t expected_participants,
-                                uint64_t startup_pages, bool reserve_null) {
+                                uint64_t startup_pages, bool reserve_null,
+                                uint64_t minimum_pages) {
   InstanceControl state;
   std::string path, name;
   {
@@ -470,7 +472,7 @@ py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
     auto allocator = FTensorAllocator::global_allocator(group_id);
     state = configure ? allocator->configure_instance_control(
                             *configure, expected_participants, startup_pages,
-                            reserve_null)
+                            std::max<uint64_t>(reserve_null, minimum_pages))
                       : allocator->instance_control_state();
     path = allocator->instance_control_path();
     name = FTensorAllocator::instance_control_name();
@@ -578,6 +580,12 @@ bool acknowledge_instance_control(int64_t group_id, uint64_t revision) {
       ->acknowledge_instance_control(revision);
 }
 
+bool set_instance_control_can_shrink(int64_t group_id, bool can_shrink) {
+  py::gil_scoped_release release;
+  return FTensorAllocator::global_allocator(group_id)
+      ->set_instance_control_can_shrink(can_shrink);
+}
+
 } // namespace kvcached
 
 // Register the KV tensor ops in the "kvcached" dispatcher namespace.
@@ -617,7 +625,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("local_instance_control", &kvcached::local_instance_control,
         py::arg("group_id") = 0, py::arg("configure") = py::none(),
         py::arg("expected_participants") = 0, py::arg("startup_pages") = 0,
-        py::arg("reserve_null") = false);
+        py::arg("reserve_null") = false, py::arg("minimum_pages") = 0);
   m.def("query_instance_control", &kvcached::query_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot") = SIZE_MAX);
   m.def("observe_instance_control", &kvcached::observe_instance_control,
@@ -642,6 +650,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("generation"), py::arg("revision"));
   m.def("acknowledge_instance_control", &kvcached::acknowledge_instance_control,
         py::arg("group_id"), py::arg("revision"));
+  m.def("set_instance_control_can_shrink",
+        &kvcached::set_instance_control_can_shrink, py::arg("group_id"),
+        py::arg("can_shrink"));
   // Torch-free transactional ops (the six core ops are on the stable
   // dispatcher; see STABLE_TORCH_LIBRARY above).
   m.def("map_to_kv_tensors_with_result",
@@ -764,6 +775,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_page_state", &kvcached::page_allocator_get_page_state)
       .def("get_avail_physical_pages",
            &kvcached::page_allocator_get_avail_physical_pages)
+      .def("get_avail_physical_bytes",
+           &kvcached::PageAllocator::get_avail_physical_bytes)
+      .def("exact_recovery_quote",
+           &kvcached::PageAllocator::exact_recovery_quote)
+      .def("trim_selected", &kvcached::PageAllocator::trim_selected,
+           py::call_guard<py::gil_scoped_release>())
       .def("check_and_get_resize_target",
            &kvcached::page_allocator_check_and_get_resize_target)
       .def("get_resize_target", &kvcached::page_allocator_get_resize_target)

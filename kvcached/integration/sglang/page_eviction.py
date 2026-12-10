@@ -7,7 +7,6 @@ from dataclasses import replace
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Dict,
     List,
     NamedTuple,
@@ -15,7 +14,6 @@ from typing import (
     Sequence,
     Set,
     Tuple,
-    Union,
     cast,
 )
 
@@ -42,7 +40,7 @@ def _evictable_size(cache: Any) -> int:
 
 
 def supports_page_aware_eviction(cache: Any) -> bool:
-    """Support native RadixCache and FULL-only Unified caches on one rank."""
+    """Support native RadixCache and FULL / FULL+SWA Unified caches on one rank."""
     import torch.distributed as dist
 
     # Rollback can change physical page placement independently on each rank.
@@ -60,7 +58,9 @@ def supports_page_aware_eviction(cache: Any) -> bool:
     try:
         from sglang.srt.mem_cache.unified_radix_cache import (
             BASE_COMPONENT_TYPE,
+            ComponentType,
             FullComponent,
+            SWAComponent,
             UnifiedRadixCache,
         )
     except ImportError:
@@ -68,10 +68,16 @@ def supports_page_aware_eviction(cache: Any) -> bool:
     if type(cache) is not UnifiedRadixCache:
         return False
 
-    # Hybrid and custom components retain native victim selection.
-    if cache.tree_components != (BASE_COMPONENT_TYPE,):
+    if cache.tree_components not in (
+        (BASE_COMPONENT_TYPE,),
+        (BASE_COMPONENT_TYPE, ComponentType.SWA),
+    ):
         return False
     if type(cache.components.get(BASE_COMPONENT_TYPE)) is not FullComponent:
+        return False
+    if ComponentType.SWA in cache.tree_components and (
+        type(cache.components.get(ComponentType.SWA)) is not SWAComponent
+    ):
         return False
 
     # Host transfers, sessions and external linkers need their native policies.
@@ -96,18 +102,16 @@ def supports_page_aware_eviction(cache: Any) -> bool:
     return type(tree) is UnifiedTreeCore
 
 
-def evict_prefix_cache(cache: Any, params: Union["EvictParams", int]) -> Any:
+def evict_prefix_cache(cache: Any, params: "EvictParams") -> Any:
     """Evict KVCached prefix demands, preserving SGLang's result counters.
 
-    Single-rank FULL-only RadixCache and UnifiedRadixCache requests use
-    page-aware selection. Parallel execution, other caches and component
-    requests keep native victim selection.
-    Integer requests retain native eviction for older SGLang versions.
+    Single-rank FULL demands use page-aware selection. SWA victim selection
+    stays native after accounting for collateral frees from FULL victims.
+    Parallel execution and unsupported caches keep native victim selection.
     """
     if (
-        isinstance(params, int)
-        or params.num_tokens <= 0
-        or params.swa_num_tokens
+        params.num_tokens <= 0
+        or (params.swa_num_tokens and len(getattr(cache, "tree_components", ()) or ()) < 2)
         or params.mamba_num
         or not supports_page_aware_eviction(cache)
     ):
@@ -287,6 +291,8 @@ def _select_page_aware_plan(
         return empty
 
     allocator = getattr(radix_cache, "token_to_kv_pool_allocator", None)
+    # SWA's composite allocator owns separate FULL and SWA token pools.
+    allocator = getattr(allocator, "full_attn_allocator", allocator)
     manager = getattr(allocator, "kvcached_allocator", None)
     if manager is None or getattr(manager, "page_allocator", None) is None:
         return empty
@@ -430,13 +436,6 @@ def _split_eviction_suffixes(
     return suffix_closures
 
 
-def _make_sglang_evict_arg(num_tokens: int, evict_params_cls: Optional[Callable[..., Any]]) -> Any:
-    """Build the eviction argument used by the installed SGLang version."""
-    if evict_params_cls is None:
-        return num_tokens
-    return evict_params_cls(num_tokens=num_tokens)
-
-
 def _sync_radix_block_index(radix_cache: Any) -> None:
     index = getattr(radix_cache, "_kvcached_radix_block_index", None)
     if index is not None:
@@ -465,13 +464,15 @@ def _evict_radix_cache_page_aware(
         has_callback = hasattr(full, "session_ref_eviction_strategy")
         callback = getattr(full, "session_ref_eviction_strategy", None)
         if has_callback:
-            full.session_ref_eviction_strategy = tree.eviction_strategy.get_priority
+            setattr(full, "session_ref_eviction_strategy", tree.eviction_strategy.get_priority)
         try:
-            result = radix_cache.evict(replace(params, num_tokens=token_count))
+            result = radix_cache.evict(
+                replace(params, num_tokens=token_count, swa_num_tokens=0, mamba_num=0)
+            )
         finally:
             tree.eviction_strategy = original_strategy
             if has_callback:
-                full.session_ref_eviction_strategy = callback
+                setattr(full, "session_ref_eviction_strategy", callback)
         if result is not None and result.num_tokens_evicted != token_count:
             raise RuntimeError("SGLang radix eviction did not honor the exact selected-node budget")
         return result
@@ -486,11 +487,20 @@ def _evict_radix_cache_page_aware(
             selected = _split_eviction_suffixes(radix_cache, selection.suffix_plans)
             result = evict_selected(selected, selection.token_count)
 
-        remaining = eviction_budget - selection.token_count
-        if remaining > 0:
+        remaining = eviction_budget - (
+            result.num_tokens_evicted if result is not None else selection.token_count
+        )
+        remaining_swa = max(
+            0, params.swa_num_tokens - (
+                result.swa_num_tokens_evicted if result is not None else 0
+            )
+        )
+        if remaining > 0 or remaining_swa > 0:
             # Let SGLang choose the remaining victims. Native eviction removes
             # complete radix nodes, so the actual count may exceed `remaining`.
-            native_result = radix_cache.evict(replace(params, num_tokens=remaining))
+            native_result = radix_cache.evict(
+                replace(params, num_tokens=max(0, remaining), swa_num_tokens=remaining_swa)
+            )
             if native_result is not None:
                 if result is None:
                     result = native_result

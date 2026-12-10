@@ -8,6 +8,7 @@ This test connects to real vLLM instances running on localhost.
 """
 import asyncio
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List
 from unittest.mock import AsyncMock, Mock
@@ -387,12 +388,12 @@ async def test_concurrent_request_wakeups_both_succeed(manager, monkeypatch, eng
     wakeup_model = manager.wakeup_model
     requests = 0
 
-    async def tracked_wakeup(model_name):
+    async def tracked_wakeup(model_name, **kwargs):
         nonlocal requests
         requests += 1
         if requests == 2:
             second_entered.set()
-        return await wakeup_model(model_name)
+        return await wakeup_model(model_name, **kwargs)
 
     async def wakeup_api(*_args, **_kwargs):
         calls.append("wake")
@@ -439,6 +440,132 @@ async def test_request_wakeup_still_reports_upstream_failure(manager, monkeypatc
     monkeypatch.setattr(manager, "_call_vllm_wakeup_api", failed_wakeup)
     assert not await manager.handle_model_wakeup_on_request("model")
     assert manager.is_model_sleeping("model")
+
+
+async def test_request_during_sleep_transition_waits_then_wakes(manager,
+                                                                monkeypatch):
+    """With no hold configured, a mid-transition request waits, then wakes."""
+    manager.add_vllm_model("model")
+    manager.config.min_sleep_duration = 0
+    sleep_release = asyncio.Event()
+    sleep_calls = []
+    wake_calls = []
+
+    async def sleep_api(*_args, **_kwargs):
+        sleep_calls.append(1)
+        await sleep_release.wait()
+        return True
+
+    async def wake_api(*_args, **_kwargs):
+        wake_calls.append(1)
+        return True
+
+    monkeypatch.setattr(manager, "_call_vllm_sleep_api", sleep_api)
+    monkeypatch.setattr(manager, "_call_vllm_wakeup_api", wake_api)
+
+    sleep_task = asyncio.create_task(manager.put_model_to_sleep("model", manual=True))
+    await asyncio.sleep(0)
+    assert manager.is_model_sleeping_or_transitioning("model")
+    assert not manager.is_model_sleeping("model")
+
+    wake_task = asyncio.create_task(manager.handle_model_wakeup_on_request("model"))
+    await asyncio.sleep(0)
+    assert not wake_task.done(), "wakeup must wait for the sleep transition"
+
+    sleep_release.set()
+    assert await asyncio.gather(sleep_task, wake_task) == [True, True]
+    assert sleep_calls == [1]
+    assert wake_calls == [1]
+    assert not manager.is_model_sleeping("model")
+    assert not manager.is_model_sleeping_or_transitioning("model")
+
+
+async def test_request_overlapping_a_manual_sleep_is_refused(manager,
+                                                             monkeypatch):
+    """A request that queued behind an operator sleep must not undo it.
+
+    The sleep only records itself once its engine call returns, so a hold
+    checked before the lock is stale. The request passes that check, waits for
+    the sleep to land, and then wakes the model the operator just put down.
+    """
+    manager.add_vllm_model("model")
+    manager.config.manual_sleep_hold_seconds = 60
+    sleep_release = asyncio.Event()
+    wake_calls = []
+
+    async def sleep_api(*_args, **_kwargs):
+        await sleep_release.wait()
+        return True
+
+    async def wake_api(*_args, **_kwargs):
+        wake_calls.append(1)
+        return True
+
+    monkeypatch.setattr(manager, "_call_vllm_sleep_api", sleep_api)
+    monkeypatch.setattr(manager, "_call_vllm_wakeup_api", wake_api)
+
+    sleep_task = asyncio.create_task(manager.put_model_to_sleep("model", manual=True))
+    await asyncio.sleep(0)
+    assert manager.is_model_sleeping_or_transitioning("model")
+    assert not manager.is_model_sleeping("model")
+
+    # The request arrives while the sleep API call is still in flight.
+    wake_task = asyncio.create_task(manager.handle_model_wakeup_on_request("model"))
+    await asyncio.sleep(0)
+    assert not wake_task.done(), "wakeup must wait for the sleep transition"
+
+    sleep_release.set()
+    assert await asyncio.gather(sleep_task, wake_task) == [True, False]
+    assert wake_calls == []
+    assert manager.is_model_sleeping("model")
+    assert manager.manual_sleep_remaining("model") > 0
+
+
+async def test_explicit_wake_overlaps_a_manual_sleep(manager, monkeypatch):
+    """The wake-up endpoint still overrides the hold, queued or not."""
+    manager.add_vllm_model("model")
+    manager.config.manual_sleep_hold_seconds = 60
+    sleep_release = asyncio.Event()
+
+    async def sleep_api(*_args, **_kwargs):
+        await sleep_release.wait()
+        return True
+
+    async def wake_api(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(manager, "_call_vllm_sleep_api", sleep_api)
+    monkeypatch.setattr(manager, "_call_vllm_wakeup_api", wake_api)
+
+    sleep_task = asyncio.create_task(manager.put_model_to_sleep("model", manual=True))
+    await asyncio.sleep(0)
+    wake_task = asyncio.create_task(manager.wakeup_model("model"))
+    await asyncio.sleep(0)
+    assert not wake_task.done(), "wakeup must wait for the sleep transition"
+
+    sleep_release.set()
+    assert await asyncio.gather(sleep_task, wake_task) == [True, True]
+    assert not manager.is_model_sleeping("model")
+    assert not manager.is_model_sleeping_or_transitioning("model")
+
+
+async def test_request_wakeup_is_not_rejected_by_min_sleep_duration(
+        manager, monkeypatch):
+    """A request wakes the model however recently it fell asleep (503 before)."""
+    manager.add_vllm_model("model")
+    manager.config.min_sleep_duration = 60
+    manager.sleeping_models["model"] = time.time() - 5
+    wake_calls = []
+
+    async def wake_api(*_args, **_kwargs):
+        wake_calls.append(1)
+        return True
+
+    monkeypatch.setattr(manager, "_call_vllm_wakeup_api", wake_api)
+
+    assert await manager.handle_model_wakeup_on_request("model") is True
+    assert wake_calls == [1]
+    assert not manager.is_model_sleeping("model")
 
 
 async def test_sglang_api_methods_simulation(manager):

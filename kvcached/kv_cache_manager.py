@@ -18,7 +18,7 @@ import time
 import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from kvcached.errors import QuarantinedResizeError, StateConsistencyError
 from kvcached.kv_geometry import check_page_geometry
@@ -120,11 +120,25 @@ def _page_capacity(page_id: int, page_size: int, block_mem_size: int,
     return end - start
 
 
+class BlockBacking(Protocol):
+    """Additional storage addressed by the same logical block IDs."""
+
+    def acquire(self, ids: Iterable[int], *, placement: List[int]) -> bool: ...
+    def can_acquire(self, ids: Iterable[int]) -> bool: ...
+    def release(self, ids: Iterable[int]) -> None: ...
+    def available_size(self) -> int: ...
+    def clear(self) -> None: ...
+    def recover_full(self, count: int, ids: Optional[List[int]]) -> bool: ...
+    def idle_bytes(self) -> int: ...
+    def reserve_decode(self, count: int, *, packed: bool) -> bool: ...
+
+
 class KVCacheManager:
     max_block_id: Optional[int] = None
     # The initializer may reenter resize while reserving the null block; it
     # cannot wait for the completion event it is responsible for publishing.
     _post_init_thread_id: Optional[int] = None
+    _defer_initial_preallocation = False
     # Cached get_avail_physical_pages() result + its monotonic timestamp.
     # Class-level defaults keep the no-__init__ test-stub pattern
     # (tests/test_alloc_rollback.py) working without each stub knowing
@@ -132,6 +146,7 @@ class KVCacheManager:
     _avail_physical_pages_cache: Optional[int] = None
     _avail_physical_pages_ts: float = 0.0
     _page_release_callbacks: tuple[weakref.WeakMethod, ...] = ()
+    _block_backing: Optional[BlockBacking] = None
     _shrink_reclaimers: tuple[weakref.WeakMethod, ...] = ()
     # Prefix caches that higher priorities can reclaim (#585): pairs of bound
     # methods counting and evicting the whole pages they could free.
@@ -162,6 +177,11 @@ class KVCacheManager:
         page_size: Optional[int] = None,
         logical_num_blocks: Optional[int] = None,
         max_block_id: Optional[int] = None,
+        permanent_block_ids: tuple[int, ...] = (),
+        enable_page_prealloc: Optional[bool] = None,
+        defer_prealloc_until_bound: bool = False,
+        contiguous_layout: Optional[bool] = None,
+        defer_initial_preallocation: bool = False,
     ):
         """
         Args:
@@ -193,6 +213,8 @@ class KVCacheManager:
                 ``max_block_id``, it defaults to that ID bound.
             max_block_id: Optional exclusive bound on block IDs returned from
                 backing pages. SGLang Mamba slots use it to hide padding IDs.
+            defer_initial_preallocation: The caller starts optional reserves
+                after all sibling pools have mapped their mandatory pages.
         """
         if max_block_id is not None and not (0 <= max_block_id <= num_blocks):
             raise ValueError("max_block_id must be between 0 and num_blocks")
@@ -219,6 +241,8 @@ class KVCacheManager:
         self.block_mem_size = block_size * cell_size
         self.num_layers = num_layers
         self.num_kv_buffers = num_kv_buffers
+        if contiguous_layout is None:
+            contiguous_layout = CONTIGUOUS_LAYOUT
         self.reserve_null_block = reserve_null_block
         self.group_id = group_id
         self._pool_name = pool_name
@@ -229,6 +253,7 @@ class KVCacheManager:
         self._lifecycle = LifecycleState(
             f"{pool_name}:group{group_id}" if pool_name else f"group{group_id}")
         self.defer_physical_release = defer_physical_release
+        self._defer_initial_preallocation = defer_initial_preallocation
         self.physical_release_barrier: Optional[Callable[[], None]] = None
         self._physical_release_epoch = 0
         self._retired_pages: List[tuple[int, List[int]]] = []
@@ -244,6 +269,15 @@ class KVCacheManager:
 
         # The physical page size used by kvcached page allocator.
         self.page_size = PAGE_SIZE if page_size is None else page_size
+        self._defer_prealloc_until_bound = defer_prealloc_until_bound
+        self.permanent_block_ids = frozenset(permanent_block_ids)
+        if self.permanent_block_ids and (
+            not reserve_null_block or self.block_mem_size != self.page_size
+            or any(b <= 0 or b >= (max_block_id if max_block_id is not None else num_blocks)
+                   for b in self.permanent_block_ids)
+            or (logical_num_blocks is not None and 1 + len(self.permanent_block_ids) > logical_num_blocks)
+        ):
+            raise ValueError("Permanent blocks require addressable whole pages plus the null block")
         # Every page must hold a whole block. A block larger than a page leaves
         # the pool empty (warmup deadlocks); an unfavorable block/page alignment
         # can leave some pages with no block, and such a
@@ -287,8 +321,8 @@ class KVCacheManager:
             self.world_size,
             pp_rank=self.pp_rank,
             async_sched=async_sched,
-            contiguous_layout=CONTIGUOUS_LAYOUT,
-            enable_page_prealloc=PAGE_PREALLOC_ENABLED,
+            contiguous_layout=contiguous_layout,
+            enable_page_prealloc=PAGE_PREALLOC_ENABLED if enable_page_prealloc is None else enable_page_prealloc,
             num_kv_buffers=self.num_kv_buffers,
             group_id=self.group_id,
             ipc_name=self.ipc_name,
@@ -353,7 +387,7 @@ class KVCacheManager:
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
                 offset_stride = self.page_size
-                if CONTIGUOUS_LAYOUT:
+                if contiguous_layout:
                     offset_stride *= self.num_layers * self.num_kv_buffers
 
                 # Wrap Python functions to match C++ callback signature
@@ -452,7 +486,7 @@ class KVCacheManager:
         self._last_error_code: Optional[str] = None
         self._last_error_timestamp_ns: Optional[int] = None
         # NOTE: we use a no-op lock for sync scheduling to avoid overhead
-        self._lock = threading.RLock() if async_sched else NoOpLock()
+        self._lock: threading.RLock | NoOpLock = threading.RLock() if async_sched else NoOpLock()
 
         # Event used to signal that _post_init() has finished.
         self._post_init_done = threading.Event()
@@ -503,7 +537,13 @@ class KVCacheManager:
             # Possibly reserve the first block as null block for padding tokens
             self._reserve_null_block()
 
-            if not self._shutdown_requested.is_set():
+            pins = getattr(self, "permanent_block_ids", ())
+            if pins and not self._shutdown_requested.is_set():
+                with self._lock:
+                    if self._alloc_exact_impl(sorted(pins), apply_resize=False) is None:
+                        raise RuntimeError("Cannot back permanent state pages during initialization")
+            if (not self._shutdown_requested.is_set() and not self._defer_initial_preallocation
+                    and not getattr(self, "_defer_prealloc_until_bound", False)):
                 self.page_allocator.start_prealloc_thread()
         except Exception as e:
             self._record_operation_error(
@@ -747,7 +787,17 @@ class KVCacheManager:
         if counters is not None:
             self._increment_operation_counter("allocation_requests_total")
         try:
-            result = self._alloc_exact_impl(block_ids)
+            backing = getattr(self, "_block_backing", None)
+            if backing is None:
+                result = self._alloc_exact_impl(block_ids)
+            else:
+                ids = list(block_ids)
+                # The joint quote uses live native headroom. A cached zero
+                # from before a peer's release must not veto this claim.
+                self.invalidate_physical_capacity()
+                result = self._alloc_exact_impl(ids)
+                if result is None and backing.recover_full(len(ids), ids):
+                    result = self._alloc_exact_impl(ids)
         except Exception:
             if counters is not None:
                 self._record_operation_error(
@@ -777,10 +827,33 @@ class KVCacheManager:
 
     @synchronized
     def _can_alloc_exact_ready(self, block_ids: Iterable[int]) -> bool:
-        return self._exact_claim_preflight(block_ids, apply_resize=False) is not None
+        backing = getattr(self, "_block_backing", None)
+        if backing is None:
+            return self._exact_claim_preflight(block_ids, apply_resize=False) is not None
+        ids = list(block_ids)
+        claim = self._exact_claim_preflight(ids, apply_resize=False, shared_budget=True)
+        return claim is not None and backing.can_acquire(claim[0])
+
+    @synchronized
+    def exact_recovery_quote(self, ids: List[int]) -> Optional[tuple[int, List[int], int]]:
+        """Price a rolled-back claim and identify unused native reserves."""
+        claim = self._exact_claim_preflight(ids, apply_resize=False, shared_budget=True)
+        if claim is None:
+            return None
+        new = [page for page in claim[1] if page not in self.full_pages and page not in self.avail_pages]
+        return self.page_allocator.exact_recovery_quote(new)
+
+    @synchronized
+    def trim_selected_reserves(self, idle: List[int]) -> None:
+        try:
+            self.page_allocator.trim_selected(idle)
+        except Exception as exc:
+            self._record_native_fatal("trim", exc)
+            raise
+        self._avail_physical_pages_cache = None
 
     def _exact_claim_preflight(
-        self, block_ids: Iterable[int], *, apply_resize: bool
+        self, block_ids: Iterable[int], *, apply_resize: bool, shared_budget: bool = False
     ) -> Optional[tuple[List[int], Dict[int, List[int]], set[int]]]:
         requested: List[int] = []
         for value in block_ids:
@@ -836,9 +909,10 @@ class KVCacheManager:
             for page_id in grouped
         )
         try:
-            capacity = min(self.page_allocator.get_num_free_pages(),
-                           self._get_cached_avail_physical_pages()
-                           + self.page_allocator.get_num_reserved_pages())
+            capacity = self.page_allocator.get_num_free_pages()
+            if not shared_budget:
+                capacity = min(capacity, self._get_cached_avail_physical_pages()
+                               + self.page_allocator.get_num_reserved_pages())
         except Exception as exc:
             self._record_native_fatal("alloc_exact", exc)
             raise
@@ -846,8 +920,8 @@ class KVCacheManager:
             return None
         return requested, grouped, reserved
 
-    def _alloc_exact_impl(self, block_ids: Iterable[int]) -> Optional[List[int]]:
-        claim = self._exact_claim_preflight(block_ids, apply_resize=True)
+    def _alloc_exact_impl(self, block_ids: Iterable[int], *, apply_resize: bool = True) -> Optional[List[int]]:
+        claim = self._exact_claim_preflight(block_ids, apply_resize=apply_resize)
         if claim is None:
             return None
         requested, grouped, reserved = claim
@@ -883,6 +957,11 @@ class KVCacheManager:
             self.num_avail_blocks += page.num_free_blocks()
             created.append(page_id)
 
+        if getattr(self, "_block_backing", None) is not None and not self._acquire_block_backing(
+                (i for i in requested if i not in reserved), requested):
+            self._release_unclaimed_exact_pages(created)
+            return None
+
         # The manager lock and per-page preflight make these claims exclusive.
         for page_id, ids in grouped.items():
             page = self.full_pages.get(page_id) or self.avail_pages[page_id]
@@ -904,6 +983,9 @@ class KVCacheManager:
                 if (remaining := [pid for pid in pages if pid != page_id])
             ]
         claimed = set(requested)
+        step_claims = getattr(self, "_step_exact_claims", None)
+        if step_claims is not None:
+            step_claims.update(claimed - reserved)
         if getattr(self, "logical_num_blocks", None) is not None:
             self._logical_allocated_blocks += len(claimed - reserved)
         self.reserved_blocks = [i for i in self.reserved_blocks if i not in claimed]
@@ -949,6 +1031,9 @@ class KVCacheManager:
         reserved_before = len(self.reserved_blocks)
         try:
             indices = self._alloc_impl(need_size, _skip_wait=_skip_wait, pack_pages=pack_pages)
+            backing = getattr(self, "_block_backing", None)
+            if indices is None and not _skip_wait and backing is not None and backing.recover_full(need_size, None):
+                indices = self._alloc_impl(need_size, pack_pages=pack_pages)
         except Exception:
             if counters is not None:
                 self._record_operation_error(
@@ -1107,6 +1192,10 @@ class KVCacheManager:
             remaining_need -= num_from_page
 
         self._release_bound_empty_pages(bound_empty_pages)
+        if (not _skip_wait and getattr(self, "_block_backing", None) is not None
+                and not self._acquire_block_backing(ret_index[num_from_reserved:], ret_index)):
+            self._rollback_partial_alloc(ret_index, num_from_reserved)
+            return None
         return ret_index
 
     def _release_bound_empty_pages(self, page_ids: List[int]) -> None:
@@ -1188,6 +1277,30 @@ class KVCacheManager:
         assert chosen is not None, "caller guarantees avail_pages is non-empty"
         return self.avail_pages.pop(chosen)
 
+    def _acquire_block_backing(self, ids: Iterable[int], placement: List[int]) -> bool:
+        assert self._block_backing is not None
+        try:
+            return self._block_backing.acquire(ids, placement=placement)
+        except Exception as exc:
+            self._lifecycle.mark_failed("additional block backing acquisition failed", exc)
+            raise
+
+    @_after_post_init
+    @synchronized
+    def bind_block_backing(self, backing: BlockBacking) -> None:
+        """Bind before the first user allocation. Reserved IDs retain both stores."""
+        if (self._block_backing is not None or self.null_block != [0]
+                or self._get_num_alloced_blocks() != 1):
+            raise ValueError("Additional backing needs an unused pool with a reserved null block")
+        self._block_backing = backing
+        self.invalidate_physical_capacity()
+        if getattr(self, "_defer_prealloc_until_bound", False):
+            with self._shutdown_lock:
+                if self._shutdown_requested.is_set():
+                    raise RuntimeError("Pool shut down before companion backing was bound")
+                self.page_allocator.start_prealloc_thread()
+                self._defer_prealloc_until_bound = False
+
     @synchronized
     def _register_page_release_callback(
         self, callback: Callable[[Iterable[int]], None],
@@ -1210,13 +1323,25 @@ class KVCacheManager:
         errors_before = getattr(self, "_operation_error_state", (0, None, None))[0]
         try:
             _, had_inconsistency = self._free(indices, track_freed_blocks=True)
-        except Exception:
+            backing = getattr(self, "_block_backing", None)
+            if backing is not None:
+                if had_inconsistency:
+                    raise StateConsistencyError("Cannot retire additional backing after inconsistent free")
+                backing.release(indices)
+        except Exception as exc:
+            if getattr(self, "_block_backing", None) is not None:
+                self._lifecycle.mark_failed("paired block release failed", exc)
             if counters is not None:
                 counters["free_failures_total"] = counters.get("free_failures_total", 0) + 1
                 if getattr(self, "_operation_error_state", (0, None, None))[0] == errors_before:
                     self._record_operation_error("free_failed", "free_errors_total")
             raise
 
+        step_claims = getattr(self, "_step_exact_claims", None)
+        if step_claims and not had_inconsistency:
+            returned = step_claims.intersection(indices)
+            self._step_alloc_blocks -= len(returned)
+            step_claims.difference_update(returned)
         if counters is not None:
             name = "free_failures_total" if had_inconsistency else "free_successes_total"
             counters[name] = counters.get(name, 0) + 1
@@ -1229,6 +1354,10 @@ class KVCacheManager:
 
         if len(indices) == 0:
             return 0, False  # Nothing to free
+
+        pins = getattr(self, "permanent_block_ids", None)
+        if pins and not pins.isdisjoint(indices):
+            raise ValueError("Permanent state pages cannot be freed")
 
         if SANITY_CHECK:
             for idx in indices:
@@ -1404,14 +1533,18 @@ class KVCacheManager:
                         # cached value so available_size() re-reads the driver.
                         self._avail_physical_pages_cache = None
                         self.target_num_pages = None
+                        self._refused_shrink_target = None
                         control = getattr(self, "_runtime_control", None)
                         if control is not None:
                             control.acknowledge()
                     else:
-                        logger.warning(
-                            "shrink to %d pages refused by allocator "
-                            "(in-use pages above target); keeping shrink pending",
-                            self.target_num_pages)
+                        # A pending shrink may retry many times. Warn once per target.
+                        if getattr(self, "_refused_shrink_target", None) != self.target_num_pages:
+                            logger.warning(
+                                "shrink to %d pages refused by allocator "
+                                "(in-use pages above target); keeping shrink pending",
+                                self.target_num_pages)
+                        self._refused_shrink_target = self.target_num_pages
 
     @synchronized
     def capture_physical_release_marker(self) -> int:
@@ -1584,18 +1717,21 @@ class KVCacheManager:
         return True
 
     @synchronized
-    def take_step_alloc_blocks(self) -> int:
+    def take_step_alloc_blocks(self, *, track_exact: bool = False) -> int:
         """Blocks allocated since the last call, and restart the count.
 
         Engines call it at each scheduling step's boundary. Blocks handed out
         from ``try_to_reserve()``'s reservation count once, when reserved.
         """
+        # DSV4 can return an exact claim when another backing or TP rank misses.
+        # Only cancel IDs freshly charged in this round, never an older reservation.
+        self._step_exact_claims: Optional[set[int]] = set() if track_exact else None
         taken = getattr(self, "_step_alloc_blocks", 0)
         self._step_alloc_blocks = 0
         return taken
 
     @synchronized
-    def demand_pages(self, need_blocks: int) -> int:
+    def demand_pages(self, need_blocks: int, *, include_reserves: bool = True) -> int:
         """Pages that ``need_blocks`` more blocks would have to map.
 
         Free blocks in mapped pages, reserved blocks and pre-mapped pages need
@@ -1616,7 +1752,7 @@ class KVCacheManager:
                 reusable -= page.num_free_blocks()
         reserved = max(0, self.page_allocator.get_num_reserved_pages()
                        - getattr(self, "_priority_reserve_debt", 0))
-        held = reusable + reserved * blocks_per_page
+        held = reusable + (reserved * blocks_per_page if include_reserves else 0)
         missing = need_blocks - held
         return -(-missing // blocks_per_page) if missing > 0 else 0
 
@@ -2056,7 +2192,8 @@ class KVCacheManager:
         # The permanent null block pins one page. Keep the control limit
         # unchanged, but give the allocator a reachable physical target so
         # it reclaims every other page before background preallocation resumes.
-        target_pages = max(int(getattr(self, "null_block", None) is not None),
+        minimum_pages = int(getattr(self, "null_block", None) is not None) + len(getattr(self, "permanent_block_ids", ()))
+        target_pages = max(minimum_pages,
                            new_mem_size // self.page_size)
         try:
             resized = self.page_allocator.resize(target_pages * self.page_size)
@@ -2167,6 +2304,10 @@ class KVCacheManager:
                 blocks_from_free_pages = 0
             else:
                 physical_free_pages = self._get_cached_avail_physical_pages()
+                backing = getattr(self, "_block_backing", None)
+                if backing is not None and (idle_bytes := backing.idle_bytes()):
+                    room = self._avail_physical_bytes + idle_bytes
+                    physical_free_pages = max(physical_free_pages, room // self._memory_limit_page_bundle_bytes())
                 if self.page_size % self.block_mem_size == 0:
                     free_pages = min(
                         virtual_free_pages,
@@ -2202,7 +2343,15 @@ class KVCacheManager:
                 + len(self.reserved_blocks)
             )
             available = min(available, logical_available)
+        backing = getattr(self, "_block_backing", None)
+        if backing is not None and self.null_block is not None:
+            available = min(available, len(self.reserved_blocks) + backing.available_size())
         return available
+
+    @synchronized
+    def invalidate_physical_capacity(self) -> None:
+        """A sibling pool changed the driver headroom during this admission."""
+        self._avail_physical_pages_cache = None
 
     def _get_cached_avail_physical_pages(self) -> int:
         """Return get_avail_physical_pages(), TTL-cached for available_size().
@@ -2231,7 +2380,11 @@ class KVCacheManager:
                 and now - self._avail_physical_pages_ts
                 < _AVAIL_PHYSICAL_PAGES_TTL_S):
             return cached
-        result: int = self.page_allocator.get_avail_physical_pages()
+        if getattr(self, "_block_backing", None) is None:
+            result: int = self.page_allocator.get_avail_physical_pages()
+        else:
+            self._avail_physical_bytes = self.page_allocator.get_avail_physical_bytes()
+            result = max(0, self._avail_physical_bytes) // self._memory_limit_page_bundle_bytes()
         control = self._worker_control()
         if control is not None:
             # The ledgers are the workers'. Each GPU's state carries what this
@@ -2403,7 +2556,8 @@ class KVCacheManager:
                 if self._shutdown_requested.is_set():
                     self._lifecycle.mark_failed("clear() cancelled by shutdown")
                 else:
-                    self.page_allocator.start_prealloc_thread()
+                    if not getattr(self, "_defer_prealloc_until_bound", False):
+                        self.page_allocator.start_prealloc_thread()
                     self._lifecycle.mark_ready()
         except Exception as e:
             self._lifecycle.mark_failed("clear() failed", e)
@@ -2414,6 +2568,11 @@ class KVCacheManager:
             # clear() releases every page, including those a pending KV copy
             # still uses; only SGLang calls it, and SGLang never pins pages.
             raise StateConsistencyError("clear() while KV copy jobs are pending")
+        barrier = getattr(self, "physical_release_barrier", None)
+        if getattr(self, "defer_physical_release", False) and barrier is not None:
+            # clear() also releases live pages, bypassing the retirement queue.
+            # Fence before mutating ownership or the allocator's free lists.
+            barrier()
         # Stop the prealloc thread first — it runs on the PageAllocator's
         # lock and can grab pages between our trim/reset/reserve steps,
         # causing the null-block reservation to get a non-zero block.
@@ -2423,13 +2582,19 @@ class KVCacheManager:
 
         # Clear reserved blocks
         self.free_reserved()
+        backing = getattr(self, "_block_backing", None)
+        if backing is not None:
+            backing.clear()
 
-        # A runtime zero cap forbids new physical grants. Keep the mandatory
-        # null page charged across clear(), rather than temporarily overriding
-        # the instance cap to rebuild it.
+        # Keep padding mapped across clear(), including before runtime control
+        # takes ownership. Releasing it would discard its contents and require
+        # a new physical grant that another instance could consume first.
         retained_null_page = None
-        if getattr(self, "_runtime_control", None) is not None and self.null_block == [0]:
+        if self.null_block == [0]:
             retained_null_page = self.avail_pages.get(0, self.full_pages.get(0))
+        # State sentinels can be read or cleared by the engine at any time.
+        # They each own one whole page and must stay mapped across clear().
+        retained_pins = {i: self.full_pages[i] for i in getattr(self, "permanent_block_ids", ())}
 
         # Free all blocks from avail_pages and full_pages
         pages_to_free: List[int] = [
@@ -2443,6 +2608,8 @@ class KVCacheManager:
             pages_to_free.append(page.page_id)
         if retained_null_page is not None:
             pages_to_free = [page_id for page_id in pages_to_free if page_id != 0]
+        if retained_pins:
+            pages_to_free = [page_id for page_id in pages_to_free if page_id not in retained_pins]
         if pages_to_free:
             pages_to_free = list(dict.fromkeys(pages_to_free))
             self.page_allocator.free_pages(pages_to_free)
@@ -2503,6 +2670,8 @@ class KVCacheManager:
             self.num_avail_blocks = retained_null_page.num_free_blocks()
             target = self.avail_pages if self.num_avail_blocks else self.full_pages
             target[0] = retained_null_page
+        self.full_pages.update(retained_pins)
+        self._logical_allocated_blocks += len(retained_pins)
         # Reapply the accepted revision after clear reset the execution state.
         runtime = getattr(self, "_runtime_control", None)
         if runtime is not None:

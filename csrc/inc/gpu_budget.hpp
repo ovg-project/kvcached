@@ -213,8 +213,12 @@ public:
   void configure_control_pool(size_t slot, uint64_t capacity,
                               uint64_t page_bundle, bool can_shrink,
                               uint64_t expected_participants = 0,
-                              bool reserve_null = false);
+                              uint64_t minimum_pages = 0);
   void ready_control_pool(size_t slot);
+  // Whether a ready pool can shrink now. An engine that can no longer evict
+  // what a lower max needs clears it, so the max reports unsupported and
+  // only caps growth; setting it again resumes the shrink.
+  bool set_control_can_shrink(size_t slot, bool can_shrink);
   InstanceControl query_control(const std::string &instance,
                                 size_t slot = SIZE_MAX);
   InstanceControl observe_control(const std::string &instance);

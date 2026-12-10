@@ -189,12 +189,6 @@ def _install_sglang_utils(monkeypatch, num_new_pages: int) -> None:
 def _make_allocator_module() -> Any:
     alloc_mod: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     alloc_mod.BaseTokenToKVPoolAllocator = FakeBaseTokenToKVPoolAllocator
-    alloc_mod.alloc_extend_kernel = FakeTritonKernel(FakeKernelFn((
-        "pre_lens_ptr", "seq_lens_ptr", "last_loc_ptr", "free_page_ptr",
-        "out_indices", "bs_upper", "page_size")))
-    alloc_mod.alloc_decode_kernel = FakeTritonKernel(FakeKernelFn((
-        "seq_lens_ptr", "last_loc_ptr", "free_page_ptr", "out_indices",
-        "bs_upper", "page_size")))
     return alloc_mod
 
 
@@ -217,6 +211,15 @@ def _token_allocator(manager_size: int):
 def _paged_allocator(monkeypatch, manager_size: int, page_size: int,
                      num_new_pages: int):
     _install_sglang_utils(monkeypatch, num_new_pages)
+    kernels: Any = types.ModuleType("allocator_kernels")
+    kernels.alloc_extend_kernel = FakeTritonKernel(FakeKernelFn((
+        "pre_lens_ptr", "seq_lens_ptr", "last_loc_ptr", "free_page_ptr",
+        "out_indices", "bs_upper", "page_size")))
+    kernels.alloc_decode_kernel = FakeTritonKernel(FakeKernelFn((
+        "seq_lens_ptr", "last_loc_ptr", "free_page_ptr", "out_indices",
+        "bs_upper", "page_size")))
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
     alloc_mod = _make_allocator_module()
     assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod)
     kvcache = types.SimpleNamespace(kvcached_allocator=FakeManager(manager_size))
@@ -1204,8 +1207,11 @@ def test_token_miss_returns_rows_and_mamba_slots(
     pipeline.enqueue(*reqs)
     before = pipeline.free_state()
 
-    assert pipeline.round() == (None, pipeline.running_batch)
-
+    with patches._sglang_demand_round(pipeline.scheduler):
+        assert pipeline.round() == (None, pipeline.running_batch)
+        failed = patches._SGLANG_DEMAND.allocation_miss
+        assert failed.pool is pipeline.token_manager and failed.requests == tuple(reqs)
+    assert patches._SGLANG_DEMAND.allocation_miss is None
     assert pipeline.free_state() == before
     assert pipeline.pool.freed == [3, 4]
     assert pipeline.scheduler.waiting_queue == reqs
