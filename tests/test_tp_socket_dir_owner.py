@@ -91,3 +91,32 @@ def test_symlink_in_place_of_directory_is_refused(socket_root):
     with pytest.raises(RuntimeError, match="Refusing to use"):
         tp_ipc_util.start_worker_listener_thread(0)
     assert os.listdir(target) == []
+
+
+def test_stage_directory_does_not_recreate_missing_root(socket_root):
+    previous = os.umask(0)
+    try:
+        with pytest.raises(FileNotFoundError):
+            tp_ipc_util._ensure_private_socket_dir(
+                os.path.join(tp_ipc_util.SOCKET_DIR, "pp1"))
+    finally:
+        os.umask(previous)
+    assert not os.path.exists(tp_ipc_util.SOCKET_DIR)
+
+
+def test_root_replaced_before_stage_directory_is_refused(socket_root, monkeypatch):
+    ensure = tp_ipc_util._ensure_private_socket_dir
+    stage = os.path.join(tp_ipc_util.SOCKET_DIR, "pp1")
+
+    def root_replaced_in_between(path):
+        if path == stage:
+            # The empty root is removed and re-created writable by others.
+            os.rmdir(tp_ipc_util.SOCKET_DIR)
+            os.mkdir(tp_ipc_util.SOCKET_DIR)
+            os.chmod(tp_ipc_util.SOCKET_DIR, 0o777)
+        ensure(path)
+
+    monkeypatch.setattr(tp_ipc_util, "_ensure_private_socket_dir", root_replaced_in_between)
+    with pytest.raises(RuntimeError, match="Refusing to use"):
+        tp_ipc_util.start_worker_listener_thread(0, pp_rank=1)
+    assert not os.path.exists(tp_ipc_util.get_worker_socket_path(0, pp_rank=1))

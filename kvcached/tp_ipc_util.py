@@ -302,14 +302,17 @@ def _ensure_private_socket_dir(path: str) -> None:
 
     The directory lives under /tmp with a predictable name, and the engine
     trusts the worker sockets inside it, so it must not be shared with another
-    user.
+    user. The parent is not created: if it has gone, this fails.
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         os.mkdir(path, 0o700)
         return
     except FileExistsError:
         pass
+    _check_private_socket_dir(path)
+
+
+def _check_private_socket_dir(path: str) -> None:
     info = os.lstat(path)
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
             or info.st_mode & 0o022):
@@ -359,6 +362,10 @@ def _start_worker_listener_thread(
     _ensure_private_socket_dir(root_dir)
     if socket_dir != root_dir:
         _ensure_private_socket_dir(socket_dir)
+        # Another worker's stop() can remove the empty root between the two
+        # calls. The stage directory now keeps the root from being removed,
+        # so check that it is still ours.
+        _check_private_socket_dir(root_dir)
     socket_path = get_worker_socket_path(rank, pp_rank)
 
     if os.path.exists(socket_path):
