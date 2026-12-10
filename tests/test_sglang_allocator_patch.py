@@ -64,10 +64,12 @@ class FakeTritonKernel:
     def __init__(self, fn):
         self.fn = fn
         self.calls = []
+        self.arg_names = tuple(inspect.signature(fn).parameters)
 
     def __getitem__(self, grid):
         def launch(*args, **kwargs):
             if args:
+                inspect.signature(self.fn).bind(*args, **kwargs)
                 self.calls.append({"grid": grid, "args": args, "kwargs": kwargs})
                 return
             expected_names = tuple(inspect.signature(self.fn).parameters)
@@ -111,7 +113,7 @@ def _install_fake_torch(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", torch)
 
 
-def _install_fake_sglang_utils(monkeypatch):
+def _install_fake_sglang_utils(monkeypatch, *, fixed_scan=False, new_pages=0):
     sglang: Any = types.ModuleType("sglang")
     srt: Any = types.ModuleType("sglang.srt")
     utils: Any = types.ModuleType("sglang.srt.utils")
@@ -119,7 +121,10 @@ def _install_fake_sglang_utils(monkeypatch):
     def next_power_of_2(value):
         return 1 << (value - 1).bit_length()
 
-    utils.get_num_new_pages = lambda **kwargs: 0
+    page_utils = types.ModuleType("sglang.srt.mem_cache.utils") if fixed_scan else utils
+    setattr(page_utils, "get_num_new_pages", lambda **kwargs: new_pages)
+    if fixed_scan:
+        monkeypatch.setitem(sys.modules, page_utils.__name__, page_utils)
     utils.next_power_of_2 = next_power_of_2
     sglang.srt = srt
     srt.utils = utils
@@ -220,13 +225,16 @@ def test_paged_allocator_resolves_versioned_kernel_module(monkeypatch, module_na
     assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
     assert hasattr(alloc_mod, "ElasticPagedTokenToKVPoolAllocator")
 
-def test_alloc_extend_kernel(monkeypatch):
-    parameter_names = (
+@pytest.mark.parametrize("fixed_scan", [False, True])
+def test_alloc_extend_kernel(monkeypatch, fixed_scan):
+    parameter_names: tuple[str, ...] = (
         "pre_lens_ptr", "seq_lens_ptr", "last_loc_ptr", "free_page_ptr",
         "out_indices", "bs_upper", "page_size",
     )
+    if fixed_scan:
+        parameter_names = tuple(name for name in parameter_names if name != "bs_upper")
     _install_fake_torch(monkeypatch)
-    _install_fake_sglang_utils(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch, fixed_scan=fixed_scan)
     alloc_extend_kernel = FakeTritonKernel(FakeKernelFn(parameter_names))
     alloc_mod = _make_allocator_module(monkeypatch, alloc_extend_kernel)
 
@@ -256,17 +264,18 @@ def test_alloc_extend_kernel(monkeypatch):
     call = alloc_extend_kernel.calls[0]
     kwargs = call["kwargs"]
     assert call["grid"] == (2,)
-    assert kwargs["bs_upper"] == 2
+    if not fixed_scan:
+        assert kwargs["bs_upper"] == 2
     assert kwargs["page_size"] == 4
     assert kwargs["free_page_ptr"].data == [0, 1]
     assert kwargs["out_indices"] is out_indices
     assert set(kwargs) == set(parameter_names)
 
 
-def test_paged_decode_uses_packed_allocation(monkeypatch):
+@pytest.mark.parametrize("fixed_scan", [False, True])
+def test_paged_decode_uses_packed_allocation(monkeypatch, fixed_scan):
     _install_fake_torch(monkeypatch)
-    _install_fake_sglang_utils(monkeypatch)
-    setattr(sys.modules["sglang.srt.utils"], "get_num_new_pages", lambda **kwargs: 2)
+    _install_fake_sglang_utils(monkeypatch, fixed_scan=fixed_scan, new_pages=2)
     alloc_mod = _make_allocator_module(
         monkeypatch,
         FakeTritonKernel(
@@ -284,6 +293,11 @@ def test_paged_decode_uses_packed_allocation(monkeypatch):
         )
     )
 
+    kernels: Any = sys.modules["sglang.kernels.ops.memory.allocator"]
+    if fixed_scan:
+        kernels.alloc_decode_kernel = FakeTritonKernel(FakeKernelFn(
+            ("seq_lens_ptr", "last_loc_ptr", "free_page_ptr", "out_indices", "page_size")
+        ))
     assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
 
     kv_cache = FakeKVCache()
@@ -303,6 +317,7 @@ def test_paged_decode_uses_packed_allocation(monkeypatch):
 
     assert kv_cache.kvcached_allocator.alloc_calls == []
     assert kv_cache.kvcached_allocator.packed_calls == [2]
+    assert kernels.alloc_decode_kernel.calls[0]["kwargs"]["page_size"] == 4
 
 
 def test_paged_allocator_caps_backing_capacity_at_logical_size(monkeypatch):
