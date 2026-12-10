@@ -3035,6 +3035,8 @@ def _should_profile_cudagraph_memory(worker: Any, encoder_graphs_supported: bool
     try:
         from vllm.platforms import current_platform
 
+        if encoder_graphs_supported:
+            return current_platform.is_cuda_alike()
         is_cuda = getattr(current_platform, "is_cuda", None)
         if callable(is_cuda) and not bool(is_cuda()):
             return False

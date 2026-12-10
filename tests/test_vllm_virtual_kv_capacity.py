@@ -439,6 +439,7 @@ def test_determine_available_memory_records_but_ignores_cudagraph_estimate(
         types.SimpleNamespace(
             is_cuda=lambda: True,
             is_rocm=lambda: False,
+            is_cuda_alike=lambda: True,
         ),
     )
     monkeypatch.setitem(sys.modules, "vllm", vllm)
@@ -528,9 +529,11 @@ def test_warmup_accounting_preserves_process_local_capacity(
     (True, True, False, False, False),
     (True, True, True, True, False),
 ])
-def test_cudagraph_profile_respects_none_mode(monkeypatch, patches, supported, v2, encoder, eager, expected):
+@pytest.mark.parametrize("rocm", [False, True])
+def test_cudagraph_profile_respects_none_mode(monkeypatch, patches, supported, v2, encoder, eager, expected, rocm):
     platforms = types.ModuleType("vllm.platforms")
-    setattr(platforms, "current_platform", types.SimpleNamespace(is_cuda=lambda: True, is_rocm=lambda: False))
+    setattr(platforms, "current_platform", types.SimpleNamespace(
+        is_cuda=lambda: not rocm, is_rocm=lambda: rocm, is_cuda_alike=lambda: True))
     monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
     worker = types.SimpleNamespace(
         use_v2_model_runner=v2,
