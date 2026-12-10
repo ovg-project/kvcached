@@ -5202,7 +5202,7 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                                    # HiCache victim agreement covers only the full component.
                                    if not (reclaimer.swa and sched_self._kvcached_shrink_hicache is not None)]
                                   if sched_self._kvcached_shrink_lockstep_groups else [])
-                    hicache = sched_self._kvcached_shrink_hicache
+                    hicache = getattr(sched_self, "_kvcached_shrink_hicache", None)
                     if hicache is not None:
                         # Publish capability only after every rank has checked
                         # its layout and policy, even if the server never idles.
