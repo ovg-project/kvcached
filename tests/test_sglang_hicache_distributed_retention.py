@@ -73,12 +73,12 @@ def _priority_cache(parent_locked):
 def _poll_to_limit(cache, limit):
     """Drive the scheduler's bounded victim plan to a verdict for protocol tests."""
     plan = retention._VictimPlan()
-    demand, _, proposer = retention._group_demand(cache, limit, True)
+    demand, _, proposer, _ = retention._group_demand(cache, limit, True)
     while demand:
         result = plan.poll(cache, demand, proposer, False)
         if result is not None:
             return result
-        demand, _, proposer = retention._group_demand(cache, limit, False)
+        demand, _, proposer, _ = retention._group_demand(cache, limit, False)
     return True
 
 
@@ -115,9 +115,9 @@ def test_limit_shrink_polls_once_per_call(monkeypatch):
     limits = []
     group_demand = retention._group_demand
 
-    def count_demand(cache, limit, changed):
+    def count_demand(cache, limit, changed, **kwargs):
         limits.append(limit)
-        return group_demand(cache, limit, changed)
+        return group_demand(cache, limit, changed, **kwargs)
 
     monkeypatch.setattr(retention, "_group_demand", count_demand)
     target = cache.evictable_size_ - 2
@@ -129,6 +129,29 @@ def test_limit_shrink_polls_once_per_call(monkeypatch):
         assert len(limits) == calls
     assert result and order == [11, 10]
     assert set(limits) == {target}
+
+
+def test_write_back_full_host_keeps_scanning_device_victims():
+    cache, _, _ = _priority_cache(False)
+    root = cache.root_node
+    leaves = [Leaf(token, root) for token in range(retention._VICTIMS_PER_BATCH + 1)]
+    for node in leaves:
+        root.children[node.key[0]] = node
+        node.backuped = node is leaves[-1]
+    cache.evictable_leaves = set(leaves)
+    cache.evictable_size_ = len(leaves)
+    cache.evictable_host_leaves = set()
+    cache.cache_controller = SimpleNamespace(write_policy="write_back",
+                                             mem_pool_host=SimpleNamespace(available_size=lambda: 0))
+    cache.eviction_strategy.get_priority = lambda node: node.key[0]
+    retention._track_device_leaves(cache)
+    result = retention.evict_parallel_hicache(cache, 1)
+    for _ in range(12):
+        if result is not None:
+            break
+        result = retention.evict_parallel_hicache(cache, 0)
+    assert result is True
+    assert [node for node in leaves if node.evicted] == leaves[-1:]
 
 
 @pytest.mark.parametrize("still_needed", [0, 32])
@@ -556,7 +579,7 @@ def test_locked_parents_allow_full_victim_pages(monkeypatch, unified):
     accepted = []
     def count(vote, op):
         if op == dist.ReduceOp.MIN:
-            accepted.append(vote.numel())
+            accepted.append(vote.numel() - 1)  # Minus the host room.
 
     monkeypatch.setattr(retention, "_reduce_victims", count)
     cache.evictable_leaves = leaves

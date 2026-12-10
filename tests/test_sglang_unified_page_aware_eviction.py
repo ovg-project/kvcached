@@ -853,3 +853,28 @@ def test_cuda_page_release_preserves_retained_kv(native, pools, attention, buffe
         assert swa_manager.operation_snapshot().operation_errors_total == 0
     assert manager.operation_snapshot().operation_errors_total == 0
     check_tree(cache)
+
+
+def test_agreed_host_victim_frees_its_host_copy(native, monkeypatch):
+    """A write-back shrink whose host is full drops an agreed host-only leaf
+    through the native per-leaf path."""
+    from unittest.mock import Mock
+
+    from kvcached.integration.sglang.hicache_retention import _evict_host
+
+    cache, _ = make_cache(native, range(8))
+    insert(native, cache, range(8), range(8))
+    tree = cache.tree_core
+    node = next(iter(tree.root_node.children.values()))
+    node.component_data[native.unified.BASE_COMPONENT_TYPE].host_value = torch.arange(100, 108)
+    demoted = tree.demote(node.id)
+    cache._free_values(demoted.device_frees, demoted.host_frees)
+    assert node in tree.evictable_host_leaves
+    free_host = Mock()
+    monkeypatch.setattr(cache.components[native.unified.BASE_COMPONENT_TYPE], "free_host_values", free_host)
+
+    _evict_host(cache, [node])
+
+    assert not tree.root_node.children and not tree.evictable_host_leaves
+    assert free_host.call_args.args[0][0].tolist() == list(range(100, 108))
+    check_tree(cache)
