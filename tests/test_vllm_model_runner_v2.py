@@ -6,6 +6,7 @@
 import copy
 import dataclasses
 import importlib.metadata
+import inspect
 import logging
 import sys
 import types
@@ -39,7 +40,7 @@ from kvcached.integration.vllm import model_runner_v2 as adapter
 if hasattr(kv_cache_utils, "get_kv_cache_configs"):
     planning = kv_cache_utils
 else:
-    from vllm.v1.core import kv_cache_planning as planning
+    planning = importlib.import_module("vllm.v1.core.kv_cache_planning")
 
 
 def uniform_config(contiguous):
@@ -186,9 +187,7 @@ def plan_three_blocks(layout_name, groups):
         from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
         return DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 3)
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
-
-    return get_kv_cache_config_from_groups(config, groups, available_memory=384)
+    return planning.get_kv_cache_config_from_groups(config, groups, available_memory=384)
 
 
 def mixed_config(layout_name):
@@ -387,6 +386,7 @@ def test_extensible_cache_resolves_before_native_configuration(monkeypatch, enab
 
         def __init__(self):
             self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=requested)
+            self.kv_transfer_config = None
 
         def _resolve_extensible_kv_cache(self):
             if self.cache_config.enable_extensible_kv_cache is None:
@@ -404,6 +404,33 @@ def test_extensible_cache_resolves_before_native_configuration(monkeypatch, enab
     else:
         config._resolve_extensible_kv_cache()
         assert config.cache_config.enable_extensible_kv_cache is expected
+
+
+@pytest.mark.skipif(not importlib.metadata.version("vllm").startswith("0.34."),
+                    reason="requires the vLLM 0.34 connector access declarations")
+@pytest.mark.parametrize("requested", [None, False])
+def test_extensible_cache_explains_native_fd_export_rejection(monkeypatch, requested):
+    from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+
+    class Config:
+        _resolve_extensible_kv_cache = VllmConfig._resolve_extensible_kv_cache
+        _post_init_kv_transfer_config = VllmConfig._post_init_kv_transfer_config
+
+        def __init__(self):
+            self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=requested,
+                                                     _extensible_kv_cache_resolved=False,
+                                                     kv_cache_memory_bytes=None,
+                                                     num_gpu_blocks_override=None)
+            self.parallel_config = types.SimpleNamespace(enable_elastic_ep=False)
+            self.kv_transfer_config = KVTransferConfig()
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    monkeypatch.setattr(KVTransferConfig, "kv_cache_access", lambda self: KVCacheAccess.EXPORTS_FD)
+    assert adapter.ExtensibleKVConfigPatch().apply(types.SimpleNamespace(VllmConfig=Config))
+    with pytest.raises(adapter.KVCachedConfigError, match="host-staged transfer mode, or disable KVCached") as error:
+        Config()._resolve_extensible_kv_cache()
+    assert "file descriptors" in str(error.value.__cause__)
 
 
 @pytest.mark.skipif(not importlib.metadata.version("vllm").startswith("0.34."),
@@ -701,9 +728,10 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     # One null and one request-private ring leave 94 token blocks.
     limit = 94 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
-    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    if planning is not kv_cache_utils:
-        args += (planning.get_kv_cache_groups(engine, specs),)
+    group_args = (planning.get_kv_cache_groups(engine, specs),) if (
+        "global_kv_cache_groups" in inspect.signature(planning.get_kv_cache_configs).parameters
+    ) else ()
+    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes], *group_args)
     assert planning.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
