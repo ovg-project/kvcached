@@ -205,8 +205,25 @@ def test_named_window_shrink_queries_and_evicts_the_allocators_pool(monkeypatch)
     assert tokens == {"draft": 20, "target": 4}
 
 
-def test_collateral_window_frees_reduce_only_the_matching_window(monkeypatch):
+@pytest.mark.parametrize("two_windows", [False, True])
+def test_evict_prefix_cache_routes_named_windows(monkeypatch, two_windows):
     from kvcached.integration.sglang import page_eviction
+
+    class UnifiedRadixCache:
+        pass
+
+    class FullComponent:
+        pass
+
+    class SWAComponent:
+        pass
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.radix_cache",
+                        types.SimpleNamespace(RadixCache=type("RadixCache", (), {})))
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.unified_radix_cache", types.SimpleNamespace(
+        UnifiedRadixCache=UnifiedRadixCache, FullComponent=FullComponent, SWAComponent=SWAComponent,
+        BASE_COMPONENT_TYPE="full", ComponentType=types.SimpleNamespace(SWA="target"),
+    ))
 
     @dataclass
     class Result:
@@ -220,22 +237,34 @@ def test_collateral_window_frees_reduce_only_the_matching_window(monkeypatch):
 
     calls: list[NamedEvictParams] = []
     def evict(params):
+        if two_windows:
+            assert params == NamedEvictParams(6, window_num_tokens={"target": 8, "draft": 3})
         calls.append(params)
         if len(calls) == 1:
-            return Result(4, {"target": 5, "draft": 2})
-        return Result(2, {"draft": 6})
+            return Result(4, {"target": 2})
+        return Result(2, {"target": 6})
 
-    cache = types.SimpleNamespace(evict=evict, eviction_strategy=FakeStrategy())
+    cache: Any = UnifiedRadixCache()
+    cache.evict = evict
+    cache.eviction_strategy = FakeStrategy()
+    cache.cache_controller = None
+    cache.evictable_device_leaves = set()
+    cache.components = {"full": FullComponent(), "target": SWAComponent()}
+    cache.tree_components = ("full", "target", "draft") if two_windows else ("full", "target")
     monkeypatch.setattr(page_eviction, "_evictable_size", lambda _: 32)
     monkeypatch.setattr(page_eviction, "_align_radix_eviction_budget", lambda cache, n: n)
     monkeypatch.setattr(page_eviction, "_select_page_aware_plan",
                         lambda *args: types.SimpleNamespace(suffix_plans=[(object(), 0)], token_count=4))
     monkeypatch.setattr(page_eviction, "_split_eviction_suffixes", lambda *args: set())
-    params: Any = NamedEvictParams(6, window_num_tokens={"target": 3, "draft": 8})
-    result = _evict_radix_cache_page_aware(cache, params)
-    assert calls == [NamedEvictParams(4), NamedEvictParams(2, window_num_tokens={"draft": 6})]
+    demand = {"target": 8, "draft": 3} if two_windows else {"target": 8}
+    params: Any = NamedEvictParams(6, window_num_tokens=demand)
+    result = evict_prefix_cache(cache, params)
+    if two_windows:
+        assert len(calls) == 1 and calls[0] is params
+        return
+    assert calls == [NamedEvictParams(4), NamedEvictParams(2, window_num_tokens={"target": 6})]
     assert result.num_tokens_evicted == 6
-    assert result.window_num_tokens_evicted == {"target": 5, "draft": 8}
+    assert result.window_num_tokens_evicted == {"target": 8}
 
 
 def test_evict_prefix_cache_keeps_unsupported_full_swa_native(monkeypatch):
