@@ -451,17 +451,31 @@ class ExtensibleKVConfigPatch(BasePatch):
         if self._is_already_patched(original):
             return True
         finalize_transfer = config._post_init_kv_transfer_config
+        external_backing_error = (
+            "This KV connector registers or exports GPU memory that KVCached can remap. "
+            "Use an in-process or host-staged transfer mode, or disable KVCached."
+        )
 
         @wraps(original)
         def resolve(self):
-            if enable_kvcached():
-                if self.cache_config.enable_extensible_kv_cache is True:
-                    raise KVCachedConfigError(
-                        "KVCached provides the physical KV backing; remove --enable-extensible-kv-cache "
-                        "or disable KVCached to use the native allocator"
-                    )
-                self.cache_config.enable_extensible_kv_cache = False
-            return original(self)
+            if not enable_kvcached():
+                return original(self)
+            if self.cache_config.enable_extensible_kv_cache is True:
+                raise KVCachedConfigError(
+                    "KVCached provides the physical KV backing; remove --enable-extensible-kv-cache "
+                    "or disable KVCached to use the native allocator"
+                )
+            self.cache_config.enable_extensible_kv_cache = False
+            try:
+                return original(self)
+            except ValueError as exc:
+                transfer = self.kv_transfer_config
+                if transfer is not None:
+                    from vllm.config.kv_transfer import KVCacheAccess
+
+                    if KVCacheAccess.EXPORTS_FD in transfer.kv_cache_access():
+                        raise KVCachedConfigError(external_backing_error) from exc
+                raise
 
         @wraps(finalize_transfer)
         def check_transfer(self):
@@ -476,10 +490,7 @@ class ExtensibleKVConfigPatch(BasePatch):
                         "remove custom_mem_pool or disable KVCached"
                     )
                 if transfer.kv_cache_access() != KVCacheAccess.IN_PROCESS:
-                    raise KVCachedConfigError(
-                        "This KV connector registers or exports GPU memory that KVCached can remap. "
-                        "Use an in-process or host-staged transfer mode, or disable KVCached."
-                    )
+                    raise KVCachedConfigError(external_backing_error)
             return result
 
         self._mark_as_patched(resolve)
