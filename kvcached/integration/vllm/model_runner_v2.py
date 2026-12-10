@@ -221,14 +221,27 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
     ]
     if min(budgets) <= 0:
         raise KVCachedConfigError("QSA pool needs a whole block in addition to its reserved null block")
-    if vllm_config.model_config.original_max_model_len == -1:
-        kv_cache_utils._auto_fit_max_model_len(vllm_config, groups, budgets)
+    sizing_args: tuple[Any, ...]
+    if hasattr(kv_cache_utils, "_auto_fit_max_model_len"):
+        planner = kv_cache_utils
+        sizing_args = (vllm_config,)
     else:
+        from vllm.v1.core import kv_cache_planning
+        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+        planner = kv_cache_planning
+        sizing_args = (get_kv_cache_config_builder(vllm_config), vllm_config)
+    if vllm_config.model_config.original_max_model_len == -1:
+        planner._auto_fit_max_model_len(*sizing_args, groups, budgets)
+    else:
+        more_memory_hint = getattr(planner, "_more_kv_cache_memory_hint", None)
+        hint = {"hint": more_memory_hint(vllm_config)} if more_memory_hint else {}
         for worker_groups, budget in zip(groups, budgets):
-            kv_cache_utils._check_enough_kv_cache_memory(
-                budget, partial(kv_cache_utils._max_memory_usage_bytes_from_groups, vllm_config, worker_groups),
+            planner._check_enough_kv_cache_memory(
+                budget, partial(planner._max_memory_usage_bytes_from_groups, *sizing_args, worker_groups),
                 vllm_config.model_config.max_model_len,
-                partial(kv_cache_utils._estimate_max_model_len_from_groups, vllm_config, worker_groups),
+                partial(planner._estimate_max_model_len_from_groups, *sizing_args, worker_groups),
+                **hint,
             )
 
 
