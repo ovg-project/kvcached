@@ -9,6 +9,7 @@ stubs, which cannot validate inherited metadata methods.
 from __future__ import annotations
 
 import importlib
+import inspect
 import sys
 import types
 from importlib.metadata import PackageNotFoundError, version as distribution_version
@@ -154,7 +155,7 @@ def test_qsa_ring_keeps_one_private_block_until_request_free(native_pool_factory
     assert first.block_id != second.block_id
     assert physical.allocated == {first.block_id, second.block_id}
     # vLLM 0.30 added a required keyword to the cache publication hook.
-    if distribution_version("vllm").startswith("0.30."):
+    if "replay_boundaries" in inspect.signature(manager.cache_blocks).parameters:
         manager.cache_blocks(request(), 128, replay_boundaries=[])
     else:
         manager.cache_blocks(request(), 128)
