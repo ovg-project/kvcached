@@ -263,6 +263,10 @@ public:
   // ledger, so all pick the same victims. Nothing is stored: once that fits,
   // the plan asks for nothing.
   ReclaimPlan reclaim_plan(size_t slot);
+  // Reserve GPU-wide headroom for an uncharged startup allocation while its
+  // driver call runs. Ordinary grants can still use the remaining capacity.
+  void allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &sampler,
+                          const std::function<void()> &allocate);
   bool recalibrate(const Sampler &sampler, size_t slot = SIZE_MAX,
                    BudgetSnapshot *startup = nullptr);
   void begin_mutation();
@@ -295,6 +299,8 @@ private:
   void check_owner() const;
   void reclaim_instances_locked();
   void retire_dead_pools();
+  bool recalibrate_with_lease(int calibration_fd, const Sampler &sampler,
+                              size_t slot, BudgetSnapshot *startup);
   void invalidate_pool_reclaimable_locked(size_t instance);
   BudgetSnapshot snapshot_locked(size_t slot) const;
   bool pool_alive(size_t slot, const Shared *data) const;

@@ -28,7 +28,7 @@ from kvcached.utils import (
 )
 
 _persistent_allocation: ContextVar[bool] = ContextVar("kvcached_mrv2_allocation", default=False)
-_pipeline_dsa_strides: ContextVar[dict[tuple[int, int], int] | None] = ContextVar(
+_pipeline_dsa_strides: ContextVar[dict[tuple[int, int], tuple[int, int]] | None] = ContextVar(
     "kvcached_pipeline_dsa_strides", default=None)
 _pipeline_engine: ContextVar[Any] = ContextVar("kvcached_pipeline_engine")
 
@@ -52,7 +52,7 @@ def _worker_dsa_memory(worker):
     return _get_worker_total_memory_bytes(worker), max(0, room), max(0, allowance)
 
 
-def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model_len):
+def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model_len, auto_fit):
     """Choose stage strides with matching usable IDs before vLLM budgets the pipeline."""
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -88,22 +88,25 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
     # At this upper bound every stage has one identical VMM unit per owner.
     upper_unit = max((size + count * alignment - 1) // (count * alignment)
                      for size, count in budgets) * alignment
-    choices: dict[tuple[int, int], dict[Fraction, int]] = {}
+    choices: dict[tuple[int, int], dict[Fraction, tuple[int, int]]] = {}
     for size, count in budgets:
-        by_ratio: dict[Fraction, int] = {}
+        by_ratio: dict[Fraction, tuple[int, int]] = {}
         start = (size + alignment - 1) // alignment * alignment
         for stride in range(start, upper_unit * count + 1, alignment):
-            unit = stride // _packed_pool_count(stride // block_size, count)
-            page = get_page_size_for_block(unit, PAGE_SIZE)
-            if not has_zero_capacity_pages(unit, page):
-                by_ratio.setdefault(Fraction(page, unit), stride)
+            for pools in range(count, 0, -1):
+                if stride // block_size % pools:
+                    continue
+                unit = stride // pools
+                page = get_page_size_for_block(unit, PAGE_SIZE)
+                if not has_zero_capacity_pages(unit, page):
+                    by_ratio.setdefault(Fraction(page, unit), (stride, pools))
         choices[size, count] = by_ratio
     ratios = set.intersection(*(set(options) for options in choices.values()))
     if not ratios:
         raise KVCachedConfigError("No common physical page geometry for packed FP8 MLA pipeline stages")
 
     def compound_bytes(key, ratio):
-        return choices[key][ratio] * ratio.numerator // ratio.denominator
+        return choices[key][ratio][0] * ratio.numerator // ratio.denominator
 
     def reservation_limit(key, ratio):
         return (devices[key] // compound_bytes(key, ratio)) * ratio.numerator // ratio.denominator
@@ -111,7 +114,7 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
     def capacity(ratio):
         blocks = block_override
         if blocks is None:
-            blocks = min(min(budgets[k] // options[ratio], reservation_limit(k, ratio))
+            blocks = min(min(budgets[k] // options[ratio][0], reservation_limit(k, ratio))
                          for k, options in choices.items())
         pages = max(0, blocks) * ratio.denominator // ratio.numerator
         # An override sets the virtual block count but does not fund physical
@@ -125,10 +128,12 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
         shortfall = max(max(0, 2 * size - headroom[k], size - allowances[k]) for k, size in bundles.items())
         required = 1 + (max(0, max_model_len) + block_size - 1) // block_size
         funded_blocks = whole_blocks_in_pages(funded, ratio.denominator, ratio.numerator)
-        return (blocks >= required, -shortfall, funded_blocks >= required,
+        whole = whole_blocks_in_pages(pages, ratio.denominator, ratio.numerator)
+        return (all(bundles[k] <= allowances[k] for k in choices), auto_fit or whole >= required,
+                -shortfall, whole >= required, funded_blocks >= required,
                 whole_blocks_in_pages(startup, ratio.denominator, ratio.numerator),
                 funded_blocks,
-                whole_blocks_in_pages(pages, ratio.denominator, ratio.numerator), blocks)
+                whole, blocks)
 
     if block_override is not None:
         ratios = {r for r in ratios if all(block_override <= reservation_limit(k, r) for k in choices)}
@@ -136,7 +141,7 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
             raise KVCachedConfigError("Configured KV block override exceeds the pipeline workers' virtual reservation")
     best = max(sorted(ratios), key=capacity)
     strides = {key: options[best] for key, options in choices.items()}
-    limits = {key: reservation_limit(key, best) * stride for key, stride in strides.items()}
+    limits = {key: reservation_limit(key, best) * stride for key, (stride, _) in strides.items()}
     return strides, [min(budget, limits.get(key, budget)) for key, budget in zip(worker_keys, available_memory)]
 
 
@@ -156,12 +161,36 @@ def with_pipeline_dsa_geometry(plan):
     def wrapped(vllm_config, kv_cache_specs, available_memory):
         if not (CONTIGUOUS_LAYOUT and enable_kvcached() and vllm_config.parallel_config.pipeline_parallel_size > 1):
             return plan(vllm_config, kv_cache_specs, available_memory)
+        dcp = vllm_config.parallel_config.decode_context_parallel_size
+        model = vllm_config.model_config
         strides, available_memory = _pipeline_dsa_plan(
             kv_cache_specs, available_memory, vllm_config.cache_config.num_gpu_blocks_override,
-            vllm_config.model_config.max_model_len)
+            (model.max_model_len + dcp - 1) // dcp, model.original_max_model_len == -1)
         token = _pipeline_dsa_strides.set(strides)
         try:
-            return plan(vllm_config, kv_cache_specs, available_memory)
+            configs = plan(vllm_config, kv_cache_specs, available_memory)
+            if strides:
+                limits = []
+                for config, specs in zip(configs, kv_cache_specs):
+                    if not specs:
+                        continue
+                    stride, pools = strides[sum(s.page_size_bytes for s in specs.values()), len(specs)]
+                    tensor = config.kv_cache_tensors[0]
+                    if tensor.block_stride != stride:
+                        raise KVCachedConfigError("Native DSA placement disagrees with the pipeline plan")
+                    # The native scheduler deep-copies the worker descriptors.
+                    # The tensor also survives replacement of the worker's layer groups.
+                    tensor._kvcached_dsa_pool_count = pools
+                    geometry = cache_geometry(config)
+                    limits.append(geometry.allocatable_blocks(config.num_blocks) * geometry.block_size * dcp)
+                limit = min(limits)
+                if limit <= 0 or (model.original_max_model_len != -1 and model.max_model_len > limit):
+                    raise KVCachedConfigError(
+                        f"Packed DSA pipeline supports at most {limit} tokens after reserving its null block"
+                    )
+                if model.original_max_model_len == -1:
+                    model.max_model_len = min(model.max_model_len, limit)
+            return configs
         finally:
             _pipeline_dsa_strides.reset(token)
 
@@ -184,9 +213,9 @@ def packed_dsa_block_bytes(groups, native_bytes: int) -> int:
     group = groups[0].kv_cache_spec
     pipeline = _pipeline_dsa_strides.get()
     if pipeline:
-        stride = pipeline.get((native_bytes, len(groups[0].layer_names)))
-        if stride is not None:
-            return stride
+        placement = pipeline.get((native_bytes, len(groups[0].layer_names)))
+        if placement is not None:
+            return placement[0]
     if not isinstance(group, UniformTypeKVCacheSpecs):
         return native_bytes
     specs = group.kv_cache_specs.values()
@@ -336,7 +365,8 @@ def cache_geometry(config: Any) -> CacheGeometry:
         # A contiguous allocation has one address range. Its physical pool
         # count need not match the number of views (e.g. DSA layers that
         # share top-k). Keep the largest count that gives equal whole cells.
-        num_pools = _packed_pool_count(cell_bytes, num_pools)
+        planned_pools = getattr(config.kv_cache_tensors[0], "_kvcached_dsa_pool_count", None)
+        num_pools = planned_pools if planned_pools is not None else _packed_pool_count(cell_bytes, num_pools)
         page_bytes = packed_bytes // num_pools
         for tensor in config.kv_cache_tensors:
             if (tensor.block_stride != packed_bytes or tensor.offset < 0

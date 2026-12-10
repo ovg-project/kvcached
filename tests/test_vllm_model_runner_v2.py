@@ -266,7 +266,7 @@ def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypa
     ((10, 10), 1025, None, 2048, 80), ((10, 10), 1024, None, 2048, 68),
     ((10, 10), 1024, None, 1, 40), ((6, 6), 1024, 1024, 1, 18),
     ((10, 10), 1024, None, 1, 16), ((10, 10), 1024, None, 2056, 2048),
-    ((10, 10), 1024, None, 1, 0),
+    ((10, 10), 1024, None, 1, 0), ((30, 30), 1024, None, 1, 64),
 ])
 def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budget_mib, override, min_usable, room_mib):
     from vllm.v1.core import kv_cache_utils
@@ -294,22 +294,29 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         rpc.append(method.__name__)
         room = room_mib * 1024**2
         budget = budget_mib * 1024**2
-        return [(device_bytes, room, device_bytes), (device_bytes, budget, device_bytes)]
+        allowance = 64 * 1024**2 if counts == (30, 30) and room_mib == 64 else device_bytes
+        return [(device_bytes, room, allowance), (device_bytes, budget, allowance)]
+
+    config = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=1),
+        model_config=types.SimpleNamespace(original_max_model_len=-1,
+                                           max_model_len=131072 if counts == (10, 10) and override is None else 4096),
+        cache_config=types.SimpleNamespace(num_gpu_blocks_override=override))
 
     @adapter.with_pipeline_executor
     def initialize(engine):
-        config = types.SimpleNamespace(parallel_config=types.SimpleNamespace(pipeline_parallel_size=2),
-                                       model_config=types.SimpleNamespace(
-                                           max_model_len=131072 if counts == (10, 10) and override is None else 4096),
-                                       cache_config=types.SimpleNamespace(num_gpu_blocks_override=override))
         return plan(config, specs, [budget_mib * 1024**2] * len(specs))
 
-    stages = initialize(types.SimpleNamespace(model_executor=types.SimpleNamespace(collective_rpc=worker_memory)))
+    engine = types.SimpleNamespace(model_executor=types.SimpleNamespace(collective_rpc=worker_memory))
+    stages = initialize(engine)
     assert rpc == ["_worker_dsa_memory"]
     adapter.check_worker_geometry(stages)
     blocks = min(stage.num_blocks for stage in stages)
     for stage in stages:
         geometry = adapter.cache_geometry(stage)
+        assert adapter.cache_geometry(generate_scheduler_kv_cache_config([stage])) == geometry
+        if counts == (30, 30) and room_mib == 64:
+            assert geometry.physical_page_size * geometry.num_pools <= 32 * 1024**2
         unit = geometry.page_bytes
         page = adapter.PAGE_SIZE
         assert blocks * unit <= device_bytes // geometry.num_pools // page * page
@@ -317,6 +324,7 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         usable = sum(block * unit // page == ((block + 1) * unit - 1) // page
                      for block in range(1, end // unit))
         assert usable >= min_usable
+        assert config.model_config.max_model_len <= usable * geometry.block_size
         # With an opaque legacy grant the lower bound may be zero. Select
         # the smallest startup footprint, which fits the 16 MiB left here.
         startup_pages = (room_mib or 16) * 1024**2 // (page * geometry.num_pools) - 1
@@ -331,6 +339,22 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         assert blocks == override
     if counts == (30, 30) and budget_mib == 1024:
         assert blocks >= (44000 + 63) // 64
+        # Request more than the backing can ever serve and check both native
+        # model-length modes against an independent count of whole block IDs.
+        config.model_config.max_model_len = config.model_config.original_max_model_len = 65536
+        with pytest.raises(adapter.KVCachedConfigError, match="after reserving its null block"):
+            initialize(engine)
+        config.model_config.original_max_model_len = -1
+        stages = initialize(engine)
+        bounds = []
+        for stage in stages:
+            g = adapter.cache_geometry(stage)
+            span = stage.num_blocks * g.page_bytes // g.physical_page_size * g.physical_page_size
+            whole = sum(i * g.page_bytes // g.physical_page_size
+                        == ((i + 1) * g.page_bytes - 1) // g.physical_page_size
+                        for i in range(1, span // g.page_bytes))
+            bounds.append(whole * g.block_size)
+        assert config.model_config.max_model_len == min(bounds)
     if counts == (10, 10) and override is None:
         assert (blocks - 1) * 64 >= 131072
 

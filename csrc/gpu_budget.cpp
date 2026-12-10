@@ -1462,19 +1462,58 @@ uint64_t GpuBudget::pending_grants_locked(bool opaque) const {
   return total;
 }
 
+void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &sampler,
+                                   const std::function<void()> &allocate) {
+  CalibrationLease calibration(path_);
+  if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
+    throw system_error("lock zero-page calibration lease");
+  auto reserve = [&] {
+    Locked lock(*this);
+    struct stat held{}, selected{};
+    if (fstat(fd_, &held) < 0 || fstat(calibration.fd, &selected) < 0 ||
+        held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
+      throw std::runtime_error("KV budget calibration segment was replaced");
+    const auto state = snapshot_locked(slot);
+    const auto previous = state.budget_bytes;
+    if (state.charged_bytes > previous ||
+        bytes > previous - state.charged_bytes ||
+        state.watermark_bytes > previous - state.charged_bytes - bytes)
+      return false;
+    publish(shared_->budget, previous - bytes);
+    return true;
+  };
+  if (!reserve()) {
+    BudgetSnapshot refreshed;
+    if (!recalibrate_with_lease(calibration.fd, sampler, slot, &refreshed) || !reserve())
+      throw std::runtime_error("capacity_exhausted: no headroom for KV zero page");
+  }
+  try {
+    allocate();
+  } catch (...) {
+    Locked lock(*this);
+    publish(shared_->budget, add(shared_->budget, bytes));
+    throw;
+  }
+}
+
 bool GpuBudget::recalibrate(const Sampler &sampler, size_t slot,
                             BudgetSnapshot *startup) {
   CalibrationLease calibration(path_);
+  return recalibrate_with_lease(calibration.fd, sampler, slot, startup);
+}
+
+bool GpuBudget::recalibrate_with_lease(int calibration_fd, const Sampler &sampler,
+                                       size_t slot, BudgetSnapshot *startup) {
   for (unsigned attempt = 0;; ++attempt) {
     uint64_t issued = 0;
     uint64_t pending = 0;
     {
       Locked lock(*this);
       struct stat held{}, selected{};
-      if (fstat(fd_, &held) < 0 || fstat(calibration.fd, &selected) < 0 ||
+      if (fstat(fd_, &held) < 0 || fstat(calibration_fd, &selected) < 0 ||
           held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
         throw std::runtime_error("KV budget calibration segment was replaced");
-      if (lease(calibration.fd, F_WRLCK, false, 1) < 0) {
+      if (lease(calibration_fd, F_WRLCK, false, 1) < 0) {
         if (errno == EAGAIN || errno == EACCES)
           return false;
         throw system_error("lock calibration lease");
