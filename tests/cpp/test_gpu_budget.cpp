@@ -407,7 +407,9 @@ static void check_startup_grants(const std::string &path) {
   BudgetSnapshot state;
   auto room = [&] { return state.budget_bytes - state.charged_bytes; };
   assert(worker->recalibrate([] { return 64 * mib; }, a, &state));
-  const auto no_sample = []() -> int64_t { throw std::logic_error("unexpected sampling"); };
+  const auto no_sample = []() -> int64_t {
+    throw std::logic_error("unexpected sampling");
+  };
   worker->allocate_zero_page(a, 16 * mib, no_sample, [&] {
     assert(!peer->recalibrate([] { return 64 * mib; }));
     rejected([&] { peer->grant(b, 49 * mib); });
@@ -415,7 +417,9 @@ static void check_startup_grants(const std::string &path) {
   });
   assert(peer->snapshot(b).budget_bytes == 48 * mib);
   try {
-    worker->allocate_zero_page(a, 8 * mib, no_sample, [] { throw std::logic_error("driver allocation failed"); });
+    worker->allocate_zero_page(a, 8 * mib, no_sample, [] {
+      throw std::logic_error("driver allocation failed");
+    });
     assert(false);
   } catch (const std::logic_error &) {
     assert(peer->snapshot(b).budget_bytes == 48 * mib);
@@ -427,7 +431,8 @@ static void check_startup_grants(const std::string &path) {
   assert(departed >= 0);
   if (!departed) {
     auto owner = GpuBudget::connect(path, [] { return 0; });
-    auto grant = owner->grant(owner->register_pool("zero-page-peer", 0), 3 * mib);
+    auto grant =
+        owner->grant(owner->register_pool("zero-page-peer", 0), 3 * mib);
     auto receipt = grant->take(3 * mib);
     grant->materialized(3 * mib);
     grant->finish();

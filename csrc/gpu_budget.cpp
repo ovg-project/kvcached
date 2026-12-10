@@ -1462,7 +1462,8 @@ uint64_t GpuBudget::pending_grants_locked(bool opaque) const {
   return total;
 }
 
-void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &sampler,
+void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes,
+                                   const Sampler &sampler,
                                    const std::function<void()> &allocate) {
   CalibrationLease calibration(path_);
   if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
@@ -1484,8 +1485,10 @@ void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &s
   };
   if (!reserve()) {
     BudgetSnapshot refreshed;
-    if (!recalibrate_with_lease(calibration.fd, sampler, slot, &refreshed) || !reserve())
-      throw std::runtime_error("capacity_exhausted: no headroom for KV zero page");
+    if (!recalibrate_with_lease(calibration.fd, sampler, slot, &refreshed) ||
+        !reserve())
+      throw std::runtime_error(
+          "capacity_exhausted: no headroom for KV zero page");
   }
   try {
     allocate();
@@ -1502,8 +1505,9 @@ bool GpuBudget::recalibrate(const Sampler &sampler, size_t slot,
   return recalibrate_with_lease(calibration.fd, sampler, slot, startup);
 }
 
-bool GpuBudget::recalibrate_with_lease(int calibration_fd, const Sampler &sampler,
-                                       size_t slot, BudgetSnapshot *startup) {
+bool GpuBudget::recalibrate_with_lease(int calibration_fd,
+                                       const Sampler &sampler, size_t slot,
+                                       BudgetSnapshot *startup) {
   for (unsigned attempt = 0;; ++attempt) {
     uint64_t issued = 0;
     uint64_t pending = 0;

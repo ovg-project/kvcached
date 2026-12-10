@@ -370,12 +370,16 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
       checked_transaction_bytes(page_size_, static_cast<size_t>(num_layers)),
       static_cast<size_t>(num_kv_buffers));
 
-  const size_t zero_bytes = contiguous_layout_ ? physical_bytes_per_offset_ : page_size_;
-  auto allocate = [&] { zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, zero_bytes); };
+  const size_t zero_bytes =
+      contiguous_layout_ ? physical_bytes_per_offset_ : page_size_;
+  auto allocate = [&] {
+    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, zero_bytes);
+  };
   ensure_budget_locked_();
   if (budget_)
-    budget_->allocate_zero_page(budget_slot_, zero_bytes,
-                                [this] { return sample_budget_capacity_(); }, allocate);
+    budget_->allocate_zero_page(
+        budget_slot_, zero_bytes, [this] { return sample_budget_capacity_(); },
+        allocate);
   else
     allocate();
   if (contiguous_layout_) {
