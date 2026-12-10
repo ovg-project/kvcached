@@ -51,8 +51,11 @@ python -m sglang.launch_server --model <model> --disable-radix-cache
 
 ## Update the bound at runtime
 
-`KVCACHED_MAX_CACHED_TOKENS` only sets the initial bound. A controller can
-publish a new bound to a running instance from another process:
+`KVCACHED_MAX_CACHED_TOKENS` sets the initial bound. To update it from a
+controller, start the engine with `KVCACHED_IPC_NAME=my-model` and wait for
+all runtime-control participants to register. The controller needs read/write
+access to the same ledger directory (`KVCACHED_PHYSICAL_GROWTH_LOCK_DIR`,
+default `/dev/shm`). Across containers, mount the same directory in both.
 
 ```python
 from kvcached.control import set_prefix_cache_retention_limit
@@ -60,18 +63,20 @@ from kvcached.control import set_prefix_cache_retention_limit
 result = set_prefix_cache_retention_limit(4000, instance_name="my-model")
 ```
 
-`instance_name` is the engine's `KVCACHED_IPC_NAME`, and the engine must finish
-initialization first. Limits use the same values as the environment variable:
-`-1` for unlimited, `0` to drop cached prefixes as soon as they become
-evictable, or a token count.
+Pass the engine's registered IPC name as `instance_name`. Use `-1` for
+unlimited retention, `0` to drop prefixes as soon as they become evictable,
+or a positive token count. vLLM enforces positive limits in whole blocks.
+A limit smaller than one block permits one block per KV cache group.
 
-The engine applies the bound on its engine or scheduler thread, including
-while idle, and evicts cached prefixes above it. SGLang tensor-parallel ranks
-apply the update together. With pipeline parallelism, publication may still be
-accepted, but the scheduler keeps the existing bound.
+An `accepted` status confirms publication. The engine or scheduler thread
+applies the bound asynchronously, including while idle. SGLang TP ranks
+apply it together when `pp_size=1`. With `pp_size>1`, SGLang keeps the
+existing bound even if publication succeeds.
 
-The returned `status` has the same meaning as for `set_instance_memory_limit`;
-see [Memory control](../02_memory_control/README.md#embedding-revisioned-limits-in-a-production-controller).
+On `partial`, call `set_prefix_cache_retention_limit` again with the desired
+limit for the whole instance. The engine consumes the update once all GPUs
+report the same retention revision and value. Publication status definitions
+are in [Memory control](../02_memory_control/README.md#embedding-revisioned-limits-in-a-production-controller).
 
 ## Read the bound in the engine
 
