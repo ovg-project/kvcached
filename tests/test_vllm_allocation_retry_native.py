@@ -227,13 +227,16 @@ def test_external_computed_blocks_survive_repeated_admission_miss(
 
 @pytest.mark.parametrize("boundary", [8, 12, 24])
 def test_async_decode_does_not_republish_producer_boundary(manager_factory, boundary):
+    import vllm
+    from packaging.version import Version
     from vllm.v1.request import RequestStatus
 
     manager = manager_factory(mamba_first=True)
     req = request()
-    # The last prompt token must be recomputed on replay. Finish one chunk
-    # at the preceding hash boundary so all versions can reuse its state.
-    req.num_prompt_tokens = req.num_tokens = boundary + 1
+    # 0.32 recomputes the final prompt token on replay, so the reusable
+    # boundary is the end of a prefill chunk. Older runners publish prompt end.
+    chunked = Version(vllm.__version__).release >= (0, 32)
+    req.num_prompt_tokens = req.num_tokens = boundary + int(chunked)
     group = manager.coordinator.single_type_managers[0]
     assert manager.allocate_slots(req, boundary) is not None
     req.status = RequestStatus.RUNNING
