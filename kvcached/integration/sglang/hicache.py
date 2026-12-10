@@ -424,8 +424,8 @@ class _HiCacheMLARefusalPatch(VersionAwarePatch, BasePatch):
         def _patched_init(host: Any, device_pool: Any, *args: Any, **kwargs: Any) -> None:
             if enable_kvcached() and _interleaved_mla(device_pool):
                 raise KVCachedConfigError(
-                    "kvcached supports HiCache with MLA models only on SGLang >= 0.5.18; "
-                    "set KVCACHED_CONTIGUOUS_LAYOUT=false " + _REMEDY)
+                    "Copying interleaved MLA cache rows to host memory requires SGLang >= 0.5.18. "
+                    "Set KVCACHED_CONTIGUOUS_LAYOUT=false to use dense per-layer buffers.")
             original_init(host, device_pool, *args, **kwargs)
 
         self._mark_as_patched(_patched_init)

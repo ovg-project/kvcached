@@ -388,7 +388,7 @@ def test_interleaved_mla_is_refused_without_the_strided_backup(monkeypatch, patc
     base = torch.randn(TOKENS, LAYERS, 1, DIM)
     interleaved = types.SimpleNamespace(kv_buffer=[base[:, layer] for layer in range(LAYERS)],
                                         kvcached_allocator=object())
-    with pytest.raises(KVCachedConfigError, match="SGLang >= 0.5.18"):
+    with pytest.raises(KVCachedConfigError, match=r"interleaved MLA.*SGLang >= 0\.5\.18.*KVCACHED_CONTIGUOUS_LAYOUT=false"):
         MLATokenToKVPoolHost(interleaved, 2.0)
     dense = types.SimpleNamespace(kv_buffer=[base[:, layer].clone() for layer in range(LAYERS)],
                                   kvcached_allocator=object())
