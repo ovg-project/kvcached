@@ -35,6 +35,26 @@ def tracker():
     return tracker_module.MemInfoTracker(4096)
 
 
+@pytest.mark.skipif(os.uname().machine not in ("x86_64", "aarch64"), reason="Linux OFD ABI")
+def test_ofd_locks_without_python_constants(tmp_path):
+    script = """
+import fcntl
+import sys
+for name in ("F_OFD_GETLK", "F_OFD_SETLK"):
+    if hasattr(fcntl, name):
+        delattr(fcntl, name)
+from kvcached import control_segment as protocol
+path = sys.argv[1]
+with open(path, "w+b") as owner:
+    protocol.lock(owner.fileno())
+    protocol.publish(owner.fileno())
+    assert protocol.active(path) is True
+assert protocol.active(path) is False
+assert protocol.delete(path)
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path / "segment")], check=True)
+
+
 def test_live_hidden_after_close_and_explicit_delete(segment, capsys):
     owner = tracker()
     owner.update_memory_usage(128, 64)
