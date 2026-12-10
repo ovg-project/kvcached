@@ -929,7 +929,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 runtime.priority_sorted = True
                 leading = self.chunked_req if self.chunked_req is not None else next(iter(queue), None)
                 limit = getattr(leading, "_kvcached_qsa_retry", None)
-                retry = (str(leading.rid), limit) if limit is not None else None
+                retry = (str(leading.rid), limit) if leading is not None and limit is not None else None
                 backoff_states = runtime.exchange(
                     "prefill_backoff", {"active": runtime.prefill_backoff_active(), "retry": retry}
                 )
@@ -1015,7 +1015,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
                             restore = None
                         runtime.token_budget = previous_budget
                         backing._kvcached_update_budget(previous_budget)
-            if applied_limit is not None and runtime.prefill_plan is None and not runtime.other_pipeline_work(leading):
+            if (applied_limit is not None and leading is not None and runtime.prefill_plan is None
+                    and not runtime.other_pipeline_work(leading)):
                 # A matched prefix can require more replay rows than the
                 # smaller cut permits. Avoid parking the same idle head forever.
                 step = runtime.retry_alignment()
