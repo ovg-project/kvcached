@@ -3504,11 +3504,13 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     target_module = "vllm.v1.core.single_type_kv_cache_manager"
     target_class = "MambaManager"
     patch_name = "mamba_partial_tail"
+    # From 0.32 the native reusable checkpoint precedes the prompt end.
+    supported_versions = ">=0.28.0,<0.32.0.dev0"
 
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.35.0.dev0").contains(self.detected_version or "0"):
+        if not VersionRange(self.supported_versions).contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
