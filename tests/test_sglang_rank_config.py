@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Unsupported runtime settings reject before backing constructors are called."""
+"""Select managed or native backing before constructing a multi-rank pool."""
 
 import importlib
+import importlib.metadata
 import sys
-from types import SimpleNamespace as NS
+from types import ModuleType, SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import test_sglang_rank_coordination as consensus
@@ -15,13 +17,15 @@ config = importlib.import_module(consensus.package.__name__ + ".config")
 @pytest.fixture
 def runtime(monkeypatch):
     values = dict(
-        parallel=NS(pp_size=1, enable_dp_attention=False, pp_async_batch_depth=0),
+        parallel=NS(pp_size=1, enable_dp_attention=False, pp_async_batch_depth=0,
+                    attn_cp_size=1, dcp_size=1, enable_prefill_cp=False),
         device=NS(device="cuda"),
         spec=NS(speculative_algorithm=None),
         disagg=NS(disaggregation_mode="null"),
         exec=NS(dllm=NS(dllm_algorithm=None)),
         lora=NS(enable_lora=False),
-        memory=NS(hicache_storage_backend=None, enable_hisparse=False, enable_hierarchical_cache=False),
+        memory=NS(hicache_storage_backend=None, enable_hisparse=False, enable_hierarchical_cache=False,
+                  disable_radix_cache=False),
         schedule=NS(
             enable_mixed_chunk=False,
             enable_dynamic_chunking=False,
@@ -42,82 +46,185 @@ def runtime(monkeypatch):
     "section,field,value",
     [
         ("parallel", "enable_dp_attention", True),
+        ("parallel", "attn_cp_size", 2),
+        ("parallel", "dcp_size", 2),
+        ("parallel", "enable_prefill_cp", True),
+        ("device", "device", "cpu"),
         ("spec", "speculative_algorithm", "EAGLE"),
         ("disagg", "disaggregation_mode", "prefill"),
         ("lora", "enable_lora", True),
         ("memory", "hicache_storage_backend", "configured"),
         ("memory", "enable_hisparse", True),
+        ("memory", "disable_radix_cache", True),
         ("schedule", "enable_mixed_chunk", True),
         ("schedule", "enable_dynamic_chunking", True),
         ("schedule", "enable_prefill_delayer", True),
         ("schedule", "min_free_slots_delay", 2),
     ],
 )
-def test_unsupported_config_has_native_fallback_instruction(runtime, section, field, value):
+def test_unsupported_configuration_stays_native(runtime, section, field, value):
     setattr(runtime[section], field, value)
-    with pytest.raises(ValueError, match="unset KVCACHED_RANK_COORDINATION_ENABLE"):
-        config.validate_runtime_config()
+    assert config.rank_coordination_fallback_reason()
 
 
 def test_supported_configuration(runtime):
-    config.validate_runtime_config()
+    assert config.rank_coordination_fallback_reason() is None
 
 
 @pytest.mark.parametrize("delay,limit", [(None, None), (0, None), (1, None), (8, 1)])
 def test_disabled_slot_delay_preserves_supported_configuration(runtime, delay, limit):
     runtime["schedule"].min_free_slots_delay = delay
     runtime["schedule"].max_running_requests = limit
-    config.validate_runtime_config()
+    assert config.rank_coordination_fallback_reason() is None
 
 
-@pytest.mark.parametrize("section,field,value", [
-    ("parallel", "enable_dp_attention", True),
-    ("schedule", "enable_prefill_delayer", True),
-    ("schedule", "min_free_slots_delay", 2),
+@pytest.mark.parametrize("section,field,value,reason", [
+    ("parallel", "enable_dp_attention", True, "DP attention"),
+    ("spec", "speculative_algorithm", "EAGLE", "EAGLE"),
+    ("schedule", "enable_prefill_delayer", True, "prefill delay"),
+    ("schedule", "min_free_slots_delay", 2, "free-slot delay"),
+    ("memory", "disable_radix_cache", True, "radix cache"),
 ])
-def test_unsupported_opt_in_rejects_before_managed_pool_construction(
-    runtime, monkeypatch, section, field, value
+def test_unsupported_config_keeps_native_pool(
+    runtime, monkeypatch, section, field, value, reason
 ):
     from test_sglang_dsv4_kv_pool_patch import _load_modules, _make_dsv4_module
 
     interfaces, patches, _ = _load_modules(monkeypatch)
-    monkeypatch.setenv("KVCACHED_RANK_COORDINATION_ENABLE", "true")
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination._PATCHED", True)
     distributed = sys.modules["sglang.srt.distributed"]
     monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 4)
     setattr(runtime[section], field, value)
     monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache",
-                        lambda **kwargs: pytest.fail("allocated before configuration rejection"))
+                        lambda **kwargs: pytest.fail("unsupported launch allocated managed SWA"))
     module = _make_dsv4_module()
     assert patches.DeepSeekV4KVPoolPatch().inject_dsv4_swa_pool(module)
-    with pytest.raises(ValueError, match="unset KVCACHED_RANK_COORDINATION_ENABLE"):
-        module.DeepSeekV4TokenToKVPool()
+    pool = module.DeepSeekV4TokenToKVPool()
+    assert reason in pool._kvcached_dsv4_native_reason
+    assert not hasattr(pool.swa_kv_pool, "_kvcached_managed")
 
 
-def test_enable_flag_does_not_override_disabled_library(monkeypatch):
-    monkeypatch.setenv("KVCACHED_RANK_COORDINATION_ENABLE", "true")
+@pytest.mark.parametrize("tp,pp", [(2, 1), (2, 2), (1, 4)])
+def test_supported_pool_requires_installed_scheduler_hooks(runtime, monkeypatch, tp, pp):
+    from test_sglang_dsv4_kv_pool_patch import FakeTensor, _load_modules, _make_dsv4_module
+
+    from kvcached.integration.sglang.scheduler import rank_coordination
+
+    interfaces, patches, _ = _load_modules(monkeypatch)
+    distributed = sys.modules["sglang.srt.distributed"]
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(distributed, "get_pipeline_model_parallel_world_size", lambda: pp)
+    runtime["parallel"].pp_size = pp
+    monkeypatch.setattr(rank_coordination, "_PATCHED", False)
+    module = _make_dsv4_module()
+    assert patches.DeepSeekV4KVPoolPatch().inject_dsv4_swa_pool(module)
+    assert module.DeepSeekV4TokenToKVPool()._kvcached_dsv4_native_reason == "rank coordination hooks are unavailable"
+    monkeypatch.setattr(rank_coordination, "_PATCHED", True)
+    monkeypatch.setattr(interfaces, "init_kvcached", lambda **kwargs: None)
+    monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache",
+                        lambda **kwargs: ([FakeTensor(), FakeTensor()], []))
+    monkeypatch.setattr(patches, "_new_tp_scoped_kvcached_allocator", lambda *a, **kw: object())
+    pool = module.DeepSeekV4TokenToKVPool()
+    assert pool._kvcached_dsv4_native_reason is None
+    assert pool.swa_kv_pool._kvcached_managed
+
+
+def test_disabled_library_skips_coordination(monkeypatch):
     monkeypatch.setenv("ENABLE_KVCACHED", "false")
     monkeypatch.setattr(consensus.coord, "_PATCHED", False)
-    assert consensus.coord.patch_rank_coordination() == []
+    assert not consensus.coord.patch_rank_coordination(None)
 
 
-@pytest.mark.parametrize("section,field,value", [
-    ("parallel", "pp_async_batch_depth", 1),
-    ("device", "device", "xpu"),
-    ("memory", "enable_hierarchical_cache", True),
+@pytest.mark.parametrize("section,field,value,reason", [
+    ("parallel", "pp_async_batch_depth", 1, "--pp-async-batch-depth=0"),
+    ("device", "device", "xpu", "CUDA is required"),
+    ("memory", "enable_hierarchical_cache", True, "hierarchical caching"),
 ])
-def test_pipeline_restrictions_before_backing(runtime, monkeypatch, section, field, value):
+def test_pipeline_restrictions_before_backing(runtime, monkeypatch, section, field, value, reason):
     runtime["parallel"].pp_size = 2
-    test_unsupported_opt_in_rejects_before_managed_pool_construction(
-        runtime, monkeypatch, section, field, value)
+    test_unsupported_config_keeps_native_pool(
+        runtime, monkeypatch, section, field, value, reason)
 
 
 def test_pipeline_configuration(runtime):
     runtime["parallel"].pp_size = 4
-    config.validate_runtime_config()
+    assert config.rank_coordination_fallback_reason() is None
 
 
 def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     runtime["parallel"].pp_size = 2
     monkeypatch.setattr(sys.modules["sglang.srt.utils.common"], "is_cuda", lambda: False)
-    with pytest.raises(ValueError, match="PP additionally requires CUDA"):
-        config.validate_runtime_config()
+    assert config.rank_coordination_fallback_reason()
+
+
+@pytest.mark.parametrize("version,enabled", [
+    ("0.0.0.dev0", False), ("0.5.17", False), ("0.5.20rc1", False),
+    ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", False),
+])
+def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, version, enabled):
+    from kvcached.integration.sglang import autopatch
+    from kvcached.integration.sglang.scheduler import rank_coordination
+    from kvcached.integration.version_utils import VersionManager
+
+    engine = ModuleType("sglang")
+    monkeypatch.setattr(engine, "__version__", version, raising=False)
+    monkeypatch.setitem(sys.modules, "sglang", engine)
+    monkeypatch.setattr(VersionManager.get_instance(), "_version_cache", {})
+    metadata = Mock(side_effect=importlib.metadata.PackageNotFoundError("sglang"))
+    monkeypatch.setattr(importlib.metadata, "version", metadata)
+    monkeypatch.setenv("ENABLE_KVCACHED", "1")
+    monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
+    monkeypatch.setattr(autopatch.PatchManager, "apply_all_patches", lambda self: {})
+    register, install = Mock(), Mock()
+    monkeypatch.setattr(autopatch, "when_imported", register)
+    monkeypatch.setattr(rank_coordination, "patch_rank_coordination", install)
+    autopatch._patch_sglang(engine)
+    metadata.assert_not_called()
+    install.assert_not_called()
+    if enabled:
+        register.assert_called_once_with("sglang.srt.managers.scheduler")
+        register.return_value.assert_called_once_with(install)
+    else:
+        register.assert_not_called()
+
+
+@pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
+def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hooks, priority, uses_native):
+    import torch
+
+    from kvcached.integration import sglang
+    from kvcached.integration.sglang import dsa_pool
+    from kvcached.integration.sglang.scheduler import rank_coordination
+
+    class Pool:
+        def _create_buffers(self):
+            pass
+
+        def _create_index_key_cache(self):
+            pass
+
+    class Configurator:
+        device = "cuda"
+        is_draft_worker = False
+        spec_algorithm = NS(is_none=lambda: True)
+        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+
+        def _build_dsa_kv_pool(self):
+            return Pool()
+
+    runtime["parallel"].tp_size = 2
+    runtime["parallel"].attn_dp_size = runtime["parallel"].attn_dcp_size = 1
+    runtime["memory"].enable_unified_cache_external_linker = False
+    runtime["exec"].features = NS(enable_memory_saver=False)
+    runtime["schedule"].enable_priority_scheduling = priority
+    runtime["schedule"].disable_priority_preemption = False
+    module = NS(KVCacheConfigurator=Configurator, DSATokenToKVPool=Pool,
+                **{f"get_{k}": lambda value=v: value for k, v in runtime.items()})
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(dsa_pool, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(sglang, "interfaces", NS(per_layer_layout_available=lambda: True), raising=False)
+    monkeypatch.setattr(rank_coordination, "installed", lambda: hooks)
+    assert dsa_pool.ResidentDSAPoolPatch().patch_resident_dsa(module)
+    config = module.KVCacheConfigurator()
+    assert config._kvcached_use_native_dsa() is uses_native
+    assert getattr(config._build_dsa_kv_pool(), "_kvcached_dsa_native_allocator", False) is uses_native

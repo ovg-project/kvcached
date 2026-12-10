@@ -13,7 +13,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from test_sglang_rank_coordination_gloo import ProcessWorld
+from test_sglang_rank_coordination_gloo import ProcessWorld, check_startup
 
 
 class PipelineWorld(ProcessWorld):
@@ -29,7 +29,7 @@ class PipelineWorld(ProcessWorld):
     def configure_scheduler(self, scheduler, running):
         tp, pp = self.tp_size, 4 // self.tp_size
         stage, column = divmod(self.rank, tp)
-        scheduler.ps = NS(tp_size=tp, pp_size=pp)
+        scheduler.ps = NS(tp_size=tp, pp_size=pp, tp_rank=column, pp_rank=stage)
         scheduler.tp_group = NS(
             world_size=tp, rank_in_group=column, ranks=list(range(stage * tp, (stage + 1) * tp))
         )
@@ -54,6 +54,7 @@ def _exercise(rank, tp_size, world):
     startup = NS()
     world.configure_scheduler(startup, None)
     assert pipeline.sum_pipeline_counts(startup, rank) == sum(range(4))
+    check_startup(rank, startup)
 
     for failed in (0, 3):
         for chunk in (False, True):

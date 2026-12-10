@@ -4,22 +4,25 @@
 from __future__ import annotations
 
 import ast
+import gc
 import logging
 import os
 import sys
+import weakref
 from collections import defaultdict, deque
 from collections.abc import Collection
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
+from typing import Any
 
 import pytest
 import torch
 import torch.distributed as dist
 from test_sglang_hicache_distributed_retention import Leaf, _use_groups
 
-from kvcached.integration.sglang import hicache_retention as retention
+from kvcached.integration.sglang import hicache_retention as retention, rank_groups
 
 
 def _native_loop(path, depth):
@@ -39,7 +42,7 @@ def _native_loop(path, depth):
     def skip(batch):
         return batch.skip_output
 
-    ns = dict(torch=torch, deque=deque, defaultdict=defaultdict, ScheduleBatch=NS, logger=logging.getLogger(__name__),
+    ns: dict[str, Any] = dict(torch=torch, deque=deque, defaultdict=defaultdict, ScheduleBatch=NS, logger=logging.getLogger(__name__),
               PPProxyTensors=lambda t: NS(tensors=t), _is_npu=False, is_xpu=lambda: False,
               _pp_can_skip_output_comm=skip,
               get_parallel=lambda: NS(pp_async_batch_depth=depth, enable_dsa_prefill_context_parallel=False))
@@ -247,25 +250,41 @@ def _run_loop(path, depth, attention, pipeline, dp_stage=None, follower_pressure
         scheduler._pp_commit_comm_work(work)
 
 
+def _exercise_schedule(rank, path, groups, dp_attention):
+    stage, lane = divmod(rank, 2)
+    tp_stage = groups[(2 * stage, 2 * stage + 1)]
+    pipeline = groups[(lane, lane + 2)]
+    if dp_attention:
+        # TP=DP=2 gives each replica an attention group of size one.
+        _run_loop(path, 0, None, pipeline, dp_stage=tp_stage)
+        return
+    for depth in (0, 1):
+        _run_loop(path, depth, None, dist.group.WORLD)
+        _run_loop(path, depth, tp_stage, pipeline)
+    _run_loop(path, 1, None, dist.group.WORLD, follower_pressure=True)
+    _run_loop(path, 1, tp_stage, pipeline, follower_pressure=True, disputed=True)
+
+
 def _worker(rank, uri, path, dp_attention):
     timeout = timedelta(seconds=15) if dp_attention else timedelta(seconds=30)
+    original_state = rank_groups._parallel_state
+    groups = {}
     dist.init_process_group("gloo", init_method=uri, rank=rank, world_size=4, timeout=timeout)
     try:
         groups = {r: dist.new_group(list(r), timeout=timeout) for r in ((0, 1), (2, 3), (0, 2), (1, 3))}
-        stage, lane = divmod(rank, 2)
-        tp_stage = groups[(2 * stage, 2 * stage + 1)]
-        pipeline = groups[(lane, lane + 2)]
-        if dp_attention:
-            # TP=DP=2 gives each replica an attention group of size one.
-            _run_loop(path, 0, None, pipeline, dp_stage=tp_stage)
-            return
-        for depth in (0, 1):
-            _run_loop(path, depth, None, dist.group.WORLD)
-            _run_loop(path, depth, tp_stage, pipeline)
-        _run_loop(path, 1, None, dist.group.WORLD, follower_pressure=True)
-        _run_loop(path, 1, tp_stage, pipeline, follower_pressure=True, disputed=True)
+        refs = [weakref.ref(group) for group in groups.values() if group != dist.GroupMember.NON_GROUP_MEMBER]
+        refs.append(weakref.ref(dist.group.WORLD))
+        _exercise_schedule(rank, path, groups, dp_attention)
+        dist.barrier()
     finally:
+        # _use_groups installs a process-wide closure over the final TP/PP pair.
+        # Release it and scheduler cycles while Python can still service Gloo.
+        rank_groups._parallel_state = original_state
+        groups.clear()
+        gc.collect()
         dist.destroy_process_group()
+        gc.collect()
+    assert all(ref() is None for ref in refs)
 
 
 @pytest.fixture

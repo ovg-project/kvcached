@@ -66,7 +66,6 @@ def native(monkeypatch):
 
     monkeypatch.setenv("ENABLE_KVCACHED", "1")
     monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
-    monkeypatch.setenv("KVCACHED_RANK_COORDINATION_ENABLE", "0")
     monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda library: "0.5.20")
     monkeypatch.setattr(PatchManager, "apply_all_patches", apply_cache_patches)
     monkeypatch.setattr(retention, "_policy", retention._PrefixCacheRetentionPolicy(-1))
