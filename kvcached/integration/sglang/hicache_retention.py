@@ -165,13 +165,8 @@ def _releasable(node: Any, write_back: bool) -> bool:
     return write_back or node.backuped or not node.children
 
 
-def _host_room(cache: Any) -> Optional[int]:
-    """Free tokens of the one KV host pool write-back backups go to.
-
-    None when backups would also need side pools (SWA, Mamba, indexer), when
-    the pool rounds allocations up, or in buffer-only mode: only victims
-    already on host can then be released.
-    """
+def _backup_host_pool(cache: Any) -> Optional[Any]:
+    """Return the single KV pool whose free tokens bound a write-back copy."""
     if getattr(cache, "buffer_pipeline", None) is not None:
         return None
     host = getattr(cache.cache_controller, "mem_pool_host", None)
@@ -182,7 +177,12 @@ def _host_room(cache: Any) -> Optional[int]:
         host = entries[0].host_pool
     if host is None or hasattr(host, "slot_page_size"):
         return None
-    return int(host.available_size())
+    return host
+
+
+def _host_room(cache: Any) -> Optional[int]:
+    pool = _backup_host_pool(cache)
+    return None if pool is None else int(pool.available_size())
 
 
 def _host_evictable(node: Any) -> bool:
@@ -568,6 +568,7 @@ class _VictimPlan:
 
         proposing = not dist.is_initialized() or dist.get_rank() == proposer
         width = hashlib.sha256().digest_size
+        host_target = host
         hosting = host > 0
         while True:
             write_back = not _write_through(cache)
@@ -587,6 +588,7 @@ class _VictimPlan:
             self.search_changed = False
             progressed = False
             reindex = False
+            host_exhausted = False
             while True:
                 leaves, priority = _eviction_order(cache, hosting)
                 paths: Dict[Any, Tuple[Any, Any]] = {}
@@ -675,7 +677,6 @@ class _VictimPlan:
                     votes.append(vote)
                     nodes.append(node)
                 paths.clear()
-                shortfall = 0
                 if count:
                     # The last entry carries the smallest host room, -1 if a
                     # rank cannot count it. Agreed victims share a signature,
@@ -690,6 +691,7 @@ class _VictimPlan:
                     # Vote on its parent before re-indexing discarded leaves.
                     more = more or (last_may_promote and votes[-1] == 2)
                     agreed = []
+                    skipped_sizes = []
                     for i, (node, vote) in enumerate(zip(nodes, votes)):
                         if vote == 2:
                             assert node is not None  # Local membership participated in MIN.
@@ -697,8 +699,8 @@ class _VictimPlan:
                                 if len(node.key) > room:
                                     # Every rank skips it alike; retry after a host phase.
                                     votes[i] = 0
-                                    if room >= 0 and shortfall < self.remaining:
-                                        shortfall += len(node.key)
+                                    if room >= 0:
+                                        skipped_sizes.append(len(node.key))
                                     continue
                                 room -= len(node.key)
                             agreed.append(node)
@@ -709,6 +711,7 @@ class _VictimPlan:
                             if (host if hosting else self.remaining) <= 0:
                                 break
                     if agreed:
+                        host_exhausted = False
                         parents = {node.parent for node in agreed if node.parent.parent is not None}
                         if hosting:
                             _evict_host(cache, agreed)
@@ -724,26 +727,36 @@ class _VictimPlan:
                                     heapq.heappush(keys, (priority(parent), parent_key))
                                 by_signature[parent_key] = ref(parent)
                         paths.clear()
-                    shortfall = max(0, shortfall - room) if room >= 0 else 0
-                    if shortfall > 0 and self.remaining > 0:
+                    # Later backed victims may already have satisfied most of
+                    # the demand. Reserve room only for the remaining prefix.
+                    shortfall = 0
+                    for size in skipped_sizes:
+                        if shortfall >= self.remaining:
+                            break
+                        shortfall += size
+                    shortfall -= max(0, room)
+                    if shortfall > 0 and self.remaining > 0 and not host_exhausted:
                         # A rank's host cannot back up the rest of this page.
                         # Free the same host leaves on every rank, then retry.
                         freeing = self._shared_victims(cache, proposer, shortfall)
                         yield None
                         while (host_freed := next(freeing)) is None:
                             yield None
-                        if not host_freed:
-                            yield False
-                            return
-                        for item, vote in zip(page, votes):
-                            if vote != 2:
-                                heapq.heappush(keys, item)
-                        more = True
+                        if host_freed:
+                            for item, vote in zip(page, votes):
+                                if vote != 2:
+                                    heapq.heappush(keys, item)
+                            more = True
+                        else:
+                            # Later device victims can already have a backup
+                            # or fit the room left by a partial host sweep.
+                            host_exhausted = True
                 if (host if hosting else self.remaining) <= 0:
                     yield True
                     return
                 if not more and not progressed and not reindex:
-                    yield False
+                    # Even a partial host release can make a device victim fit.
+                    yield hosting and host < host_target
                     return
                 yield None
                 if not more:

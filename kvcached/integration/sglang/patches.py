@@ -4906,33 +4906,33 @@ def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
     Counts go by component, not by position: pipeline stages hold different
     layers and need not have the same pools. Every rank reduces, even one
     without a reclaimer, so the collective always matches. With HiCache
-    two flags follow: some rank is write-through, and some rank is
-    write-back.
+    the group also agrees on write policy and backup-pool support.
     """
     counts = [0, 0]
     for reclaimer in reclaimers:
         slot = int(reclaimer.swa)
         counts[slot] = max(counts[slot], reclaimer.shrink_tokens())
     if hicache is not None:
-        from kvcached.integration.sglang.hicache_retention import _write_through
+        from kvcached.integration.sglang.hicache_retention import _backup_host_pool, _write_through
 
         through = _write_through(hicache)
-        counts += [int(through), int(not through)]
+        counts += [int(through), int(not through), int(not through and _backup_host_pool(hicache) is None)]
     return reduce_counts(counts, groups, "MAX")
 
 
 def _hold_hicache_shrink(scheduler: Any, agreed: Sequence[int]) -> bool:
-    """Whether the ranks hold HiCache shrinks: their write policies differ.
+    """Hold HiCache shrinks when ranks cannot agree on safe write-back victims.
 
     Ranks on different policies cannot agree on what a victim is. The flags
     come from one reduce, so every rank decides alike. While they hold, the
     pools report a lower max unsupported to kvctl and only cap growth.
     """
-    hold = bool(agreed[2] and agreed[3])
+    hold = bool((agreed[2] and agreed[3]) or agreed[4])
     if hold != getattr(scheduler, "_kvcached_hicache_shrink_held", False):
         scheduler._kvcached_hicache_shrink_held = hold
         if hold:
-            logger.warning("Holding KV pool shrinks: the ranks use different HiCache write policies")
+            reason = "unsupported write-back host pool" if agreed[4] else "different HiCache write policies"
+            logger.warning("Holding KV pool shrinks: %s", reason)
         for manager in getattr(scheduler, "_kvcached_control_managers", ()):
             control = getattr(manager, "_runtime_control", None)
             if control is not None:
@@ -5202,6 +5202,12 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                                    # HiCache victim agreement covers only the full component.
                                    if not (reclaimer.swa and sched_self._kvcached_shrink_hicache is not None)]
                                   if sched_self._kvcached_shrink_lockstep_groups else [])
+                    hicache = sched_self._kvcached_shrink_hicache
+                    if hicache is not None:
+                        # Publish capability only after every rank has checked
+                        # its layout and policy, even if the server never idles.
+                        agreed = _agreed_shrink_tokens((), sched_self._kvcached_shrink_lockstep_groups, hicache)
+                        control_options["initially_held"] = _hold_hicache_shrink(sched_self, agreed)
                     sched_self._kvcached_control_managers = initialize_runtime_controls(
                         "sglang", ranks=ranks, **control_options,
                         can_shrink=lambda manager: any(

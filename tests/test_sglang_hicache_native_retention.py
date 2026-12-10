@@ -10,6 +10,7 @@ import heapq
 import logging
 import os
 import sys
+import threading
 import time
 from array import array
 from collections import defaultdict
@@ -241,7 +242,7 @@ def test_retention_hook_skipped_when_kvcached_disabled(native, monkeypatch):
     assert not hasattr(cache, "_kvcached_hicache_retention_depth")
 
 
-def _write_back_rank(native, host_room, pinned):
+def _write_back_rank(native, host_room, pinned, second_host_leaf=False):
     """One TP rank's write-back HiCache: device leaves A (older) and B, and
     A's host-only child C, which a storage operation may pin."""
     from kvcached.integration.sglang.hicache_retention import _DeviceLeaves
@@ -291,13 +292,76 @@ def _write_back_rank(native, host_room, pinned):
         return child
 
     a, b = node(cache.root_node, 0, 1.0), node(cache.root_node, 8, 2.0)
-    c = node(a, 16, 0.5, on_device=False)
+    c = node(cache.root_node if second_host_leaf else a, 16, 0.5, on_device=False)
+    if second_host_leaf:
+        cache._update_host_leaf_status(node(cache.root_node, 24, 0.6, on_device=False))
     if pinned:
         c.protect_host()
     for leaf in (a, b):
         cache._update_leaf_status(leaf)
     cache._update_host_leaf_status(c)
     return cache, {"A": a, "B": b}
+
+
+@pytest.mark.parametrize("second_host_leaf, batches", [(True, [2]), (False, [1, 1])])
+def test_write_back_reuses_full_or_partial_host_batch(native, monkeypatch, second_host_leaf, batches):
+    from kvcached.integration.sglang import hicache_retention as retention
+
+    cache, nodes = _write_back_rank(native, 0, False, second_host_leaf)
+    release = Mock(wraps=retention._evict_host)
+    monkeypatch.setattr(retention, "_evict_host", release)
+    result = retention.evict_parallel_hicache(cache, 16)
+    for _ in range(20):
+        if result is not None:
+            break
+        result = retention.evict_parallel_hicache(cache, 0)
+    assert result is True and all(node.evicted for node in nodes.values())
+    assert [len(call.args[1]) for call in release.call_args_list] == batches
+
+
+def test_write_back_counts_backed_victims_before_reclaiming_host(native):
+    from kvcached.integration.sglang import hicache_retention as retention
+
+    cache, nodes = _write_back_rank(native, 0, False, second_host_leaf=True)
+    backed = native.TreeNode()
+    backed.parent, backed.last_access_time = cache.root_node, 3.0
+    backed.key = native.RadixKey(array("q", range(32, 40)))
+    backed.value, backed.host_value = torch.arange(32, 40), torch.arange(132, 140)
+    cache.root_node.children[backed.key.child_key()] = backed
+    cache.evictable_size_ += 8
+    cache._update_leaf_status(backed)
+
+    result = retention.evict_parallel_hicache(cache, 16)
+    for _ in range(20):
+        if result is not None:
+            break
+        result = retention.evict_parallel_hicache(cache, 0)
+    assert result is True
+    assert backed.evicted and nodes["A"].evicted and not nodes["B"].evicted
+    assert cache.cache_controller.evict_host.call_count == 1
+
+
+@pytest.fixture
+def tp_ranks(monkeypatch):
+    import torch.distributed as dist
+
+    from kvcached.integration.sglang import hicache_retention
+
+    barrier = threading.Barrier(2, timeout=10)
+    slots = [None, None]
+    local = threading.local()
+
+    def reduce(data, op):
+        slots[local.rank] = data.clone()
+        barrier.wait()
+        combine = torch.minimum if op == dist.ReduceOp.MIN else torch.maximum
+        data.copy_(combine(slots[0], slots[1]))
+        barrier.wait()
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: local.rank)
+    monkeypatch.setattr(hicache_retention, "_reduce_victims", reduce)
+    return local, barrier
 
 
 @pytest.mark.parametrize("rooms, pinned, busy, verdict, evicted", [
@@ -311,28 +375,12 @@ def _write_back_rank(native, host_room, pinned):
     ((8, 8), True, True, True, ["B"]),
 ])
 def test_lockstep_write_back_evicts_only_victims_every_rank_can_back_up(
-        native, monkeypatch, rooms, pinned, busy, verdict, evicted):
+        native, tp_ranks, rooms, pinned, busy, verdict, evicted):
     """Two TP ranks trim 8 tokens through victim agreement. A rank accepts a
     write-back victim only if its host can back it up; a full host first
     frees host leaves every rank agrees on. The ranks keep the same tree."""
-    import threading
-
-    import torch.distributed as dist
-
     from kvcached.integration.sglang import hicache_retention
-
-    barrier = threading.Barrier(2)
-    slots = [None, None]
-    local = threading.local()
-
-    def reduce(data, op):
-        slots[local.rank] = data.clone()
-        barrier.wait()
-        combine = torch.minimum if op == dist.ReduceOp.MIN else torch.maximum
-        data.copy_(combine(slots[0], slots[1]))
-        barrier.wait()
-
-    monkeypatch.setattr(hicache_retention, "_reduce_victims", reduce)
+    local, _ = tp_ranks
     ranks = [_write_back_rank(native, room, pinned) for room in rooms]
     if busy:
         ranks[1][0].evictable_leaves.discard(ranks[1][1]["A"])
@@ -361,29 +409,13 @@ def test_lockstep_write_back_evicts_only_victims_every_rank_can_back_up(
         assert len(nodes["A"].children) == int(pinned)
 
 
-def test_lockstep_trim_cancelled_when_write_policy_changes_mid_sweep(native, monkeypatch):
+def test_lockstep_trim_cancelled_when_write_policy_changes_mid_sweep(native, monkeypatch, tp_ranks):
     """Both ranks switch from write-back to write-through while a trim is
     still indexing. Native eviction reads the current policy, so the old plan
     could delete unbacked A and orphan its host-only child C. Every rank
     cancels the trim instead; a fresh one picks B under write-through rules."""
-    import threading
-
-    import torch.distributed as dist
-
     from kvcached.integration.sglang import hicache_retention
-
-    barrier = threading.Barrier(2)
-    slots = [None, None]
-    local = threading.local()
-
-    def reduce(data, op):
-        slots[local.rank] = data.clone()
-        barrier.wait()
-        combine = torch.minimum if op == dist.ReduceOp.MIN else torch.maximum
-        data.copy_(combine(slots[0], slots[1]))
-        barrier.wait()
-
-    monkeypatch.setattr(hicache_retention, "_reduce_victims", reduce)
+    local, barrier = tp_ranks
     # Index one edge in the first poll, so the sweep spans idle passes, then
     # restore the budget so the old plan could commit its ballot.
     budget = hicache_retention._INDEX_PER_POLL

@@ -131,6 +131,29 @@ def test_limit_shrink_polls_once_per_call(monkeypatch):
     assert set(limits) == {target}
 
 
+def test_write_back_full_host_keeps_scanning_device_victims():
+    cache, _, _ = _priority_cache(False)
+    root = cache.root_node
+    leaves = [Leaf(token, root) for token in range(retention._VICTIMS_PER_BATCH + 1)]
+    for node in leaves:
+        root.children[node.key[0]] = node
+        node.backuped = node is leaves[-1]
+    cache.evictable_leaves = set(leaves)
+    cache.evictable_size_ = len(leaves)
+    cache.evictable_host_leaves = set()
+    cache.cache_controller = SimpleNamespace(write_policy="write_back",
+                                             mem_pool_host=SimpleNamespace(available_size=lambda: 0))
+    cache.eviction_strategy.get_priority = lambda node: node.key[0]
+    retention._track_device_leaves(cache)
+    result = retention.evict_parallel_hicache(cache, 1)
+    for _ in range(12):
+        if result is not None:
+            break
+        result = retention.evict_parallel_hicache(cache, 0)
+    assert result is True
+    assert [node for node in leaves if node.evicted] == leaves[-1:]
+
+
 @pytest.mark.parametrize("still_needed", [0, 32])
 def test_lockstep_trim_stops_once_no_rank_needs_space(monkeypatch, still_needed):
     """kvctl raises the limit after a 32-token trim indexed its first page.

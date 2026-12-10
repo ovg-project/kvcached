@@ -70,6 +70,9 @@ class FakeAllocator:
     def get_num_free_pages(self):
         return max(0, self.total_pages - self.inuse_pages)
 
+    def get_num_total_pages(self):
+        return self.total_pages
+
     def get_num_reserved_pages(self):
         return self.reserved_pages
 
@@ -350,6 +353,32 @@ def test_unsupported_pool_does_not_execute_shrink(controls):
     assert manager.page_allocator.resize_calls == [] and native.acks == []
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_held_shrink_can_regrow_and_supersede_an_older_target(controls, pending):
+    manager, native, control = controls
+    bundle = manager._memory_limit_page_bundle_bytes()
+
+    def publish(pages):
+        control.set_instance_memory_limit(pages * bundle)
+        manager._runtime_control.poll(force=True)
+        manager.apply_resize_target()
+
+    manager.page_allocator.inuse_pages = 6 if pending else 2
+    publish(4)
+    assert manager.in_shrink is pending
+    native.states["gpu-a"]["can_shrink"] = False
+    publish(8)
+    assert not manager.in_shrink
+    assert manager.page_allocator.total_pages == (16 if pending else 8)
+    manager.page_allocator.inuse_pages = 0
+    manager._maybe_finish_shrink()
+    assert manager.page_allocator.total_pages == (16 if pending else 8)
+    native.states["gpu-a"]["can_shrink"] = True
+    manager._runtime_control.poll(force=True)
+    manager.apply_resize_target()
+    assert manager.page_allocator.total_pages == 8
+
+
 def test_shared_logical_pool_uses_minimum_rank_page_target(controls):
     manager, native, control = controls
     runtime = manager._runtime_control
@@ -385,7 +414,8 @@ def test_invalid_generation_validated_before_any_gpu_write(controls, generation)
 
 
 @pytest.mark.parametrize("buffers", [1, 2])
-def test_runtime_uses_manager_startup_pages(controls, monkeypatch, buffers):
+@pytest.mark.parametrize("initially_held", [False, True])
+def test_runtime_uses_manager_startup_pages(controls, monkeypatch, buffers, initially_held):
     from kvcached.runtime_control import RuntimeControl
     manager, native, _ = controls
     manager.num_kv_buffers = buffers
@@ -394,8 +424,10 @@ def test_runtime_uses_manager_startup_pages(controls, monkeypatch, buffers):
         calls.append((group, shrink, participants, pages, reserve_null))
         return dict(native.states["gpu-a"], gpu="gpu-a", instance="model")
     monkeypatch.setattr(native, "local_instance_control", configure)
-    RuntimeControl(manager, worker_ipc=False, can_shrink=True, expected_participants=2)
-    assert calls == [(0, True, 2, 16, False)]
+    runtime = RuntimeControl(manager, worker_ipc=False, can_shrink=True, expected_participants=2,
+                             initially_held=initially_held)
+    assert calls == [(0, not initially_held, 2, 16, False)]
+    assert runtime.can_shrink
 
 
 @pytest.mark.parametrize("segment,exact,expected", [

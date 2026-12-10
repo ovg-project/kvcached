@@ -138,6 +138,9 @@ class ShrinkablePageAllocator:
     def get_num_free_pages(self) -> int:
         return max(0, self.total_pages - len(self.inuse))
 
+    def get_num_total_pages(self) -> int:
+        return self.total_pages
+
     def get_avail_physical_pages(self) -> int:
         return MAX_PAGES
 
@@ -659,7 +662,8 @@ def sglang_scheduler(monkeypatch):
                         lambda scheduler, count: count)
     def initialize(*args, **kwargs):
         control = getattr(manager, "_runtime_control")
-        control.can_shrink = control.test_state["can_shrink"] = kwargs["can_shrink"](manager)
+        control.can_shrink = kwargs["can_shrink"](manager)
+        control.test_state["can_shrink"] = control.can_shrink and not kwargs.get("initially_held", False)
         state = control.test_state
         if "count_participants" in kwargs:
             state["expected_participants"] = kwargs["count_participants"](1)
@@ -859,7 +863,8 @@ def test_sglang_tensor_parallel_hicache_evicts_agreed_victims(
 
     excess_tokens = (9 - LIMIT_PAGES) * BLOCKS_PER_PAGE
     through = write_policy == "write_through"
-    assert tp_lockstep.reduces[0] == [excess_tokens, 0, int(through), int(not through)]
+    assert tp_lockstep.reduces == [[tokens, 0, int(through), int(not through), 0]
+                                  for tokens in (0, excess_tokens)]
     assert trims == [excess_tokens]
     assert fake.evicting_threads == []  # native evict() never ran
     assert fake.manager._runtime_control.test_state["can_shrink"] is True
@@ -869,7 +874,8 @@ def _hicache(write_policy: str) -> SimpleNamespace:
     """A HiCache whose device leaves the victim protocol (#641) tracks."""
     from kvcached.integration.sglang.hicache_retention import _DeviceLeaves
 
-    return SimpleNamespace(cache_controller=SimpleNamespace(write_policy=write_policy),
+    return SimpleNamespace(cache_controller=SimpleNamespace(write_policy=write_policy,
+                                                            mem_pool_host=SimpleNamespace(available_size=lambda: 32)),
                            evictable_leaves=_DeviceLeaves())
 
 
@@ -973,7 +979,7 @@ def test_sglang_tensor_parallel_continues_a_hicache_trim_every_pass(
     scheduler.on_idle()
     # Continued on the next two passes, each after the group still needs space.
     assert calls[1:] == [0, 0]
-    assert len(tp_lockstep.reduces) == 3
+    assert len(tp_lockstep.reduces) == 4  # startup agreement and three trim polls
     scheduler.on_idle()
     assert len(calls) == 3
 
@@ -1035,12 +1041,13 @@ def test_lockstep_evicts_once_per_component(monkeypatch):
     assert reclaimed == [0, 1, 2]
 
 
-def _hicache_scheduler(sglang_scheduler, monkeypatch, write_policy):
+def _hicache_scheduler(sglang_scheduler, monkeypatch, write_policy, *, hicache=None):
     """A TP2 scheduler over a fake HiCache whose agreed trims free the
     oldest cached tokens. Returns the scheduler and the trims requested."""
     from kvcached.integration.sglang import hicache_retention
 
-    hicache = _hicache(write_policy)
+    if hicache is None:
+        hicache = _hicache(write_policy)
     trims: List[int] = []
 
     def evict_agreed(cache, tokens):
@@ -1086,6 +1093,24 @@ def test_sglang_tensor_parallel_hicache_holds_while_write_policies_differ(
             break
         _idle_round(scheduler)
     _assert_sglang_within_limit(scheduler)
+
+
+@pytest.mark.parametrize("unsupported_peer", [False, True])
+def test_sglang_holds_write_back_for_unsupported_host_pool(
+        sglang_scheduler, tp_lockstep, monkeypatch, unsupported_peer):
+    hicache = _hicache("write_back")
+    if unsupported_peer:
+        tp_lockstep.peer[:] = [0, 0, 0, 1, 1]
+    else:
+        hicache.cache_controller.mem_pool_host = SimpleNamespace(entries=[object(), object()])
+    scheduler, _, trims = _hicache_scheduler(sglang_scheduler, monkeypatch, "write_back", hicache=hicache)
+    manager = scheduler.tree_cache.manager
+    assert manager.memory_limit_state()["status"] == "unsupported"
+    manager.alloc(0)
+    assert not manager.in_shrink
+    _idle_round(scheduler)
+    assert trims == []
+    assert manager.memory_limit_state()["status"] == "unsupported"
 
 
 def test_sglang_tensor_parallel_hicache_trim_stops_once_write_policies_differ(
