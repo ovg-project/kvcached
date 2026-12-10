@@ -1301,7 +1301,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 need = manager.take_step_alloc_blocks() + unfit
                 if self._dense_blocks is not None:
                     need = self._dense_blocks.missing_pages(self._dense_blocks.step_blocks + unfit)
-                manager.post_demand(manager.demand_pages(need))
+                    manager.post_demand(manager.dense_demand_pages(need))
+                else:
+                    manager.post_demand(manager.demand_pages(need))
 
             def get_usage(self) -> float:
                 capacity = self.num_gpu_blocks if self._qsa_allocatable_blocks is None else self._qsa_allocatable_blocks

@@ -3,6 +3,7 @@
 
 """Resident DSA blocks spanning differently sized native layer pages."""
 
+import copy
 import random
 import sys
 from collections import defaultdict
@@ -22,6 +23,12 @@ class PageBudget:
 
     def wait_ready(self):
         pass
+
+    def quarantined_exact_pages(self):
+        return set()
+
+    def dense_page_availability(self):
+        return self.available_size(), frozenset(), self.available_size()
 
     def apply_resize_target(self):
         pass
@@ -101,19 +108,24 @@ def test_fragmentation_and_admission_match_native_byte_ranges():
                 if len(required_pages(live | set(affordable) | {block})) <= blocks.manager.limit:
                     affordable.append(block)
             resident = [b for b in affordable if required_pages(live | {b}) == required_pages(live)]
-            affordable = resident + [b for b in affordable if b not in resident]
-            assert blocks.available_size() == len(affordable)
+            available = blocks.available_size()
+            # Every quote must fit the byte-range oracle and do at least as
+            # well as first-fit, even when it chooses different logical IDs.
+            assert available >= len(affordable)
+            quoted = copy.deepcopy(blocks).alloc(available)
+            assert len(set(quoted)) == available
+            assert len(required_pages(live | set(quoted))) <= blocks.manager.limit
             n = rng.randint(0, 32)
-            if n <= len(affordable):
-                assert blocks.missing_pages(n) == len(required_pages(live | set(affordable[:n]))
-                                                      - required_pages(live))
+            forecast = blocks.missing_pages(n) if n <= available else None
             result = blocks.alloc(n)
-            if n <= len(affordable):
+            if n <= available:
                 assert len(set(result)) == n
+                assert set(result).isdisjoint(live)
+                assert forecast == len(required_pages(live | set(result)) - required_pages(live))
                 if n <= len(resident):
                     assert set(result) <= set(resident)
                 else:
-                    assert set(result) == set(affordable[:n])
+                    assert set(resident) <= set(result)
                 live.update(result)
             else:
                 assert result is None
@@ -135,13 +147,132 @@ def test_forecast_grant_admits_the_request_at_its_new_budget():
     assert len(blocks.alloc(5)) == 5
 
 
+def test_quarantined_page_is_skipped_on_the_next_exact_claim(monkeypatch):
+    blocks = make_blocks()
+    bad = {1}  # First plane, offset 1; blocks 5 through 10 intersect it.
+    original = blocks.manager.alloc_exact
+    monkeypatch.setattr(blocks.manager, "quarantined_exact_pages", lambda: bad)
+    monkeypatch.setattr(blocks.manager, "alloc_exact",
+                        lambda pages: None if bad.intersection(pages) else original(pages))
+    assert blocks.alloc(12) is None
+    ids = blocks.alloc(12)
+    assert len(ids) == 12 and set(ids).isdisjoint(range(5, 11))
+    assert bad.isdisjoint(blocks.manager.pages)
+
+
+def test_retained_pages_at_zero_headroom_are_priced_by_exact_id(monkeypatch):
+    blocks = make_blocks()
+    keep = required_pages({24}) - required_pages(set())
+    monkeypatch.setattr(blocks.manager, "dense_page_availability", lambda: (0, frozenset(keep), len(keep)))
+    def claim(pages):
+        assert set(pages) <= keep
+        return pages
+    monkeypatch.setattr(blocks.manager, "alloc_exact", claim)
+    n = blocks.available_size()
+    assert n > len(blocks.resident)
+    assert blocks.missing_pages(n) == 0
+    ids = blocks.alloc(n)
+    assert 24 in ids and required_pages(set(ids)) == blocks.manager.pages | keep
+
+
+def test_fragmented_batch_uses_more_ids_at_the_same_physical_cost():
+    page = 2**21
+    layout = DenseLayout(1024, 64, page, (Region(0, 8448, 5, 60), Region(300, 41984, 21, 60)))
+    blocks = DenseBlocks(layout, PageBudget(layout))
+    blocks.alloc(1023)
+    blocks.free([*range(200, 600), *range(700, 900)])
+    before = set(blocks.manager.pages)
+    blocks.manager.limit = len(before) + 60
+    assert blocks.available_size() >= 147
+    assert blocks.missing_pages(147) == 60
+    assert len(blocks.alloc(147)) == 147
+    assert len(blocks.manager.pages - before) == 60
+
+
+def test_unchanged_eviction_count_does_not_walk_cached_offsets(monkeypatch):
+    blocks = make_blocks()
+    ids = blocks.alloc(20)
+    index = DenseEvictionIndex(blocks)
+    for block in ids:
+        index.add(block)
+    expected = len(required_pages(set(ids)) - required_pages(set()))
+    monkeypatch.setattr(index, "_candidates", lambda: pytest.fail("scanned unchanged owners"))
+    assert index.whole_pages() == index.whole_pages() == expected
+    index.remove(10)
+    blocks.free([10])
+    index.changed([10])
+    assert index.whole_pages() == len(blocks.manager.pages - required_pages(set()))
+
+
+@pytest.mark.parametrize("holes, retained_region, retained_offset, budget, requested, expected", [
+    ([(495, 912)], 1, None, 60, 63, 60),
+    ([(495, 912)], 0, 2, 60, 63, 60),
+    ([], 1, 2, 60, 98, 60),
+    ([], 1, 2, 60, 49, 1),
+    ([], 1, 2, 120, 49, 1),
+    ([(200, 600), (700, 900)], 1, 11, 0, 147, 1),
+    ([(200, 600), (700, 900)], 1, 11, 300, 297, 181),
+])
+def test_batch_demand_with_one_hole_or_partial_retention(monkeypatch, holes, retained_region, retained_offset,
+                                                          budget, requested, expected):
+    layout = DenseLayout(1024, 64, 2**21, (Region(0, 8448, 5, 60), Region(300, 41984, 21, 60)))
+    blocks = DenseBlocks(layout, PageBudget(layout))
+    if holes:
+        blocks.alloc(1023)
+        blocks.free([block for start, stop in holes for block in range(start, stop)])
+    region = layout.regions[retained_region]
+    retained = (frozenset() if retained_offset is None else frozenset(
+        region.start + region.pages_per_layer * layer + retained_offset for layer in range(59)))
+    assert retained.isdisjoint(blocks.manager.pages)
+    monkeypatch.setattr(blocks.manager, "dense_page_availability", lambda: (budget, retained, budget + len(retained)))
+    assert blocks.missing_pages(requested) == expected
+    budget = max(budget, expected)
+    before = blocks.manager.pages.copy()
+    blocks.manager.pages.update(retained)
+    def claim(pages):
+        new = set(pages) - blocks.manager.pages
+        assert len(new) <= budget
+        blocks.manager.pages.update(new)
+        return pages
+    monkeypatch.setattr(blocks.manager, "alloc_exact", claim)
+    assert len(blocks.alloc(requested)) == requested
+    assert len(blocks.manager.pages - before - retained) == expected
+
+
+def test_narrow_retention_cannot_discount_wide_layer_shortfall(monkeypatch):
+    layout = DenseLayout(1024, 64, 2**21, (Region(0, 8448, 5, 60), Region(300, 41984, 21, 60)))
+    blocks = DenseBlocks(layout, PageBudget(layout))
+    retained = frozenset(5 * layer + offset for layer in range(60) for offset in range(1, 5)) - {1}
+    monkeypatch.setattr(blocks.manager, "dense_page_availability", lambda: (0, retained, len(retained)))
+    blocks.available_size()
+    affordable = blocks._affordable_runs
+    def probe(budget):
+        assert budget >= 420
+        return affordable(budget)
+    monkeypatch.setattr(blocks, "_affordable_runs", probe)
+    assert blocks.missing_pages(350) == 420
+
+
+def test_resident_only_operations_reuse_the_cold_plans(monkeypatch):
+    blocks = make_blocks()
+    retained = frozenset({4})
+    monkeypatch.setattr(blocks.manager, "dense_page_availability", lambda: (1, retained, 2))
+    initial = blocks.available_size()
+    monkeypatch.setattr(blocks, "_ranked_runs", lambda _: pytest.fail("unchanged cold plan was rebuilt"))
+    for _ in range(5):
+        ids = blocks.alloc(1)
+        assert blocks.available_size() == initial - 1
+        blocks.free(ids)
+        assert blocks.available_size() == initial
+
+
 def test_forecast_finds_a_smaller_grant_even_if_an_intermediate_grant_fails():
     blocks = make_blocks()
     ids = blocks.alloc(30)
     blocks.free([block for block in ids if block not in {3, 6, 8, 12, 29}])
     held = len(blocks.manager.pages)
     blocks.manager.limit = held + 6
-    assert blocks.available_size() == 19
+    assert blocks.available_size() == 20
     blocks.manager.limit = held + 1
     assert blocks.missing_pages(20) == 5
     blocks.manager.limit = held + 5
@@ -319,7 +450,7 @@ def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypat
     # A smaller batch can reuse the LRU prefix without a new physical page.
     manager.limit = len(before)
     manager.take_step_alloc_blocks = lambda: 0
-    manager.demand_pages = lambda n: n
+    manager.dense_demand_pages = lambda n: n
     demand: list[int] = []
     manager.post_demand = demand.append
     pool.begin_demand_step()
@@ -329,6 +460,13 @@ def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypat
     pool.post_demand_blocks(0)
     assert demand == [pool._dense_blocks.missing_pages(len(reused))]
     assert demand[0] > 0
+
+    layout = DenseLayout(1024, 64, 2**21, (Region(0, 8448, 5, 60), Region(300, 41984, 21, 60)))
+    retained = frozenset(301 + 21 * layer for layer in range(59))
+    pool._dense_blocks = DenseBlocks(layout, manager)
+    manager.dense_page_availability = lambda: (0, retained, len(retained))
+    pool.post_demand_blocks(49)
+    assert demand[-1] == 1
 
 
 def test_priority_targets_require_all_owners_of_a_physical_page():

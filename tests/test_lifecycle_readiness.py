@@ -860,6 +860,30 @@ def _assert_phase_matches_native(manager: kcm.KVCacheManager) -> None:
     assert (manager.lifecycle_phase is LifecyclePhase.FAILED) == native_failed
 
 
+def test_dense_capacity_retains_deferred_ids_until_release(monkeypatch):
+    manager = _make_manager(monkeypatch)
+    manager.wait_ready(timeout=5)
+    manager.avail_pages = dict.fromkeys([3, 7, 8], object())
+    manager._retired_pages = [(1, [3, 7])]
+    manager._priority_retired_ids = {7}
+    manager.reserved_blocks = [11]
+    monkeypatch.setattr(manager.page_allocator, "get_num_free_pages", lambda: 4)
+    monkeypatch.setattr(manager, "_get_cached_avail_physical_pages", lambda: 0)
+    monkeypatch.setattr(manager.page_allocator, "get_num_reserved_pages", lambda: 0)
+    fresh, retained, total = manager.dense_page_availability()
+    assert (fresh, retained, total) == (0, {3, 8, 11}, 3)
+    manager._claim_priority_retired_pages([3])
+    assert manager.dense_page_availability()[1] is retained
+    assert manager.dense_demand_pages(1) == 1
+    monkeypatch.setattr(manager.page_allocator, "get_num_reserved_pages", lambda: 1)
+    assert manager.dense_demand_pages(1) == 0
+    monkeypatch.setattr(manager.page_allocator, "get_num_free_pages", _raise_broadcast("capacity failed"))
+    monkeypatch.setattr(manager.page_allocator, "get_transaction_state", lambda: {"state": "FAILED"}, raising=False)
+    with pytest.raises(RuntimeError, match="capacity failed"):
+        manager.dense_page_availability()
+    assert manager.lifecycle_phase is LifecyclePhase.FAILED
+
+
 @pytest.mark.parametrize("defer_release", [False, True])
 def test_untyped_unmap_failure_through_free_fails_the_pool(monkeypatch, defer_release):
     """The #478 review's real-VMM repro: an untyped unmap callback failure

@@ -199,10 +199,14 @@ class DenseBlocks:
         self.resident: OrderedDict[int, None] = OrderedDict.fromkeys(range(1, null_slots))
         self.unclaimed_pages = layout.num_pages - len(layout.null_pages())
         self._quote = None
+        self._cold_choices = []
         self._forecast = None
         self._page_unit = gcd(*(region.layers for region in layout.regions))
         self._grant_capacity: dict[int, int] = {}
         self._mapped_offsets = Counter({r: 1 for r in layout.regions})  # Permanent null pages.
+        self._quarantined: set[tuple[Region, int]] = set()
+        self._retained: Counter[tuple[Region, int]] = Counter()
+        self._page_state = None
 
     @staticmethod
     def _prefix(runs, n):
@@ -229,6 +233,9 @@ class DenseBlocks:
                     missing -= 1
                 total += missing * region.layers
                 counted = last
+        if self._retained:
+            keys = {key for start, end in runs for key in self.layout.keys(start, end)}
+            total -= sum(self._retained[key] for key in keys if key not in self.refs)
         return total
 
     def missing_pages(self, n):
@@ -241,28 +248,30 @@ class DenseBlocks:
         budget = self._quote[0]
         if self._forecast is not None and self._forecast[:2] == (n, budget):
             return self._forecast[2]
-        resident = list(_runs(self.resident))
         if n <= available:
-            current = _subtract(self._quote[2], resident)
-            return self._cost(list(self._prefix(current, fresh)))
+            return self._cost(self._cold_batch(fresh))
+        resident = list(_runs(self.resident))
         cold = _subtract(self.free_runs, resident)
         grant = self._cost(list(self._prefix(cold, fresh)))
         # The remaining suffix has no live neighbor at the far end. Only a
         # fragmented cold arena can trade an expensive hole for cheaper IDs.
-        if len(cold) > 1 or cold[0][1] != self.layout.num_blocks:
-            unit = self._page_unit
+        if self._retained or len(cold) > 1 or cold[0][1] != self.layout.num_blocks:
+            unit = gcd(self._page_unit, *self._retained.values())
             occupied = 1 + len(self.live) + n  # Include the null block.
             page = self.layout.page_size
             # Spare MLA pages cannot cover an index shortfall, or vice versa.
-            minimum = sum(max(0, (occupied * r.width + page - 1) // page - self._mapped_offsets[r]) * r.layers
-                          for r in self.layout.regions)
+            retained_by_region: Counter[Region] = Counter()
+            for (region, _), count in self._retained.items():
+                retained_by_region[region] += count
+            minimum = sum(max(0, ((occupied * r.width + page - 1) // page - self._mapped_offsets[r])
+                              * r.layers - retained_by_region[r]) for r in self.layout.regions)
             start = max(budget // unit + 1, minimum // unit)
             smallest_group = min(r.layers for r in self.layout.regions)
             # Increasing the budget can buy an earlier hole and strand a
             # cheaper placement. Check attainable units in order, retaining
             # capacities for other request sizes until the placement changes.
             for candidate in range(start * unit, grant, unit):
-                if 0 < candidate - minimum < smallest_group:
+                if not self._retained and 0 < candidate - minimum < smallest_group:
                     continue  # A further physical offset costs at least one group.
                 if candidate not in self._grant_capacity:
                     runs = self._affordable_runs(candidate)
@@ -273,7 +282,97 @@ class DenseBlocks:
         self._forecast = (n, budget, grant)
         return grant
 
+    def _cold_batch(self, count):
+        if self._retained:
+            # Preserve purchase order: the cheapest few IDs can come from
+            # a placement that cannot hold the largest affordable batch.
+            candidates = (_coalesce(sorted(self._prefix(runs, count)))
+                          for size, runs in self._cold_choices if size >= count)
+            return min(candidates, key=self._cost)
+        assert self._quote is not None
+        return list(self._prefix(_subtract(self._quote[2], list(_runs(self.resident))), count))
+
     def _affordable_runs(self, budget):
+        if self._retained:
+            return self._ranked_runs(budget)
+        runs = self._prefix_affordable_runs(budget)
+        if (runs is self.free_runs or not budget or not self.free_runs
+                or (len(self.free_runs) == 1 and self.free_runs[0][1] == self.layout.num_blocks)):
+            return runs
+        # A prefix can buy a page that covers one block while another page
+        # at the same cost would make an entire run available.
+        ranked = self._ranked_runs(budget)
+        if sum(b - a for a, b in ranked) > sum(b - a for a, b in runs):
+            return ranked
+        return runs
+
+    def _ranked_runs(self, budget):
+        # Group adjacent IDs with an identical set of unmapped page offsets.
+        # At most two boundaries per physical offset can split a free run.
+        groups: dict[frozenset, list] = {}
+        page = self.layout.page_size
+        for start, stop in self.free_runs:
+            while start < stop:
+                end = stop
+                for r in self.layout.regions:
+                    first, last = start * r.width // page, ((start + 1) * r.width - 1) // page
+                    end = min(end, ((first + 1) * page + r.width - 1) // r.width,
+                              (last + 1) * page // r.width)
+                keys = frozenset(key for key in self.layout.keys(start, start + 1) if key not in self.refs)
+                groups.setdefault(keys, []).append((start, end))
+                start = end
+        def cost(keys):
+            return sum(r.layers - self._retained[r, offset] for r, offset in keys)
+
+        sizes = {keys: sum(b - a for a, b in runs) for keys, runs in groups.items()}
+        ordered = sorted(groups, key=lambda keys: cost(keys) / sizes[keys])
+        # Retained IDs still consume one logical claim each even when no
+        # new physical mapping is needed.
+        claims = self.layout.num_pages
+        if self._retained and self._page_state is not None:
+            current, _, total = self._page_state
+            claims = total + max(0, budget - current)
+        current = self._retained and self._page_state is not None and budget == self._page_state[0]
+        if current:
+            self._cold_choices = []
+
+        def select(order, *, discount=True):
+            available = []
+            cold = []
+            purchased: set[tuple[Region, int]] = set()
+            remaining, claimable = budget, claims
+            for keys in order:
+                missing = keys - purchased
+                count = sum(r.layers for r, _ in missing)
+                price = cost(missing) if discount else count
+                if price <= remaining and count <= claimable:
+                    available.extend(groups[keys])
+                    if current and keys:
+                        cold.extend(groups[keys])
+                    purchased.update(missing)
+                    remaining -= price
+                    claimable -= count
+            if current:
+                size = sum(b - a for a, b in cold)
+                self._cold_choices.append((size, cold))
+                by_id = sorted(cold)
+                if by_id != cold:
+                    self._cold_choices.append((size, by_id))
+            return _coalesce(sorted(available))
+
+        ranked = select(ordered)
+        if self._retained:
+            # A cheap partially backed group can spend the last page needed
+            # for a longer adjacent range. Both plans honor the exact-ID cap.
+            prefix = select(groups)
+            gross_order = sorted(groups, key=lambda keys: sum(r.layers for r, _ in keys) / sizes[keys])
+            # Every placement that fit without retained pages still fits
+            # with them. Keep those choices when discounts reorder a purchase.
+            plans = (prefix, ranked, select(groups, discount=False), select(gross_order, discount=False))
+            return max(plans, key=lambda runs: sum(b - a for a, b in runs))
+        return ranked
+
+    def _prefix_affordable_runs(self, budget):
         """Visit ranges with the same page footprint. Skip expensive holes,
         so free IDs in a still-mapped page remain usable at zero headroom.
         """
@@ -342,9 +441,20 @@ class DenseBlocks:
 
     def available_size(self):
         self.manager.wait_ready()
-        pages = self.manager.available_size()
+        state = self.manager.dense_page_availability()
+        pages, retained, _ = state
+        if self._page_state != state:
+            if self._page_state is None or self._page_state[1] != retained:
+                self._retained.clear()
+                for r in self.layout.regions:
+                    for page in retained:
+                        if r.start <= page < r.start + r.layers * r.pages_per_layer:
+                            self._retained[r, (page - r.start) % r.pages_per_layer] += 1
+            self._quote = self._forecast = None
+            self._grant_capacity.clear()
+        self._page_state = state
         if self._quote is None or self._quote[0] != pages:
-            if pages == 0:
+            if pages == 0 and not retained:
                 self._quote = (0, len(self.resident), [])
             else:
                 runs = self._affordable_runs(pages)
@@ -363,6 +473,35 @@ class DenseBlocks:
             if all(key in self.refs for key in self.layout.keys(block, block + 1)):
                 self.resident[block] = None
 
+    def _exclude_quarantined(self, pages):
+        excluded = set()
+        for r in self.layout.regions:
+            for page in pages:
+                if r.start <= page < r.start + r.layers * r.pages_per_layer:
+                    excluded.add((r, (page - r.start) % r.pages_per_layer))
+        changed = excluded - self._quarantined
+        if not changed:
+            return
+        self._quarantined.update(changed)
+        unsafe = self._affected_ranges(changed)
+        # _subtract expects selected subranges to be contained in the input.
+        removed = []
+        index = 0
+        for start, stop in self.free_runs:
+            while index < len(unsafe) and unsafe[index][1] <= start:
+                index += 1
+            i = index
+            while i < len(unsafe) and unsafe[i][0] < stop:
+                removed.append((max(start, unsafe[i][0]), min(stop, unsafe[i][1])))
+                i += 1
+        self.free_runs = _subtract(self.free_runs, removed)
+        self.num_free -= sum(end - start for start, end in removed)
+        for start, end in removed:
+            for block in range(start, end):
+                self.resident.pop(block, None)
+        self._forecast = None
+        self._grant_capacity.clear()
+
     def alloc(self, n):
         if not n:
             return []
@@ -371,14 +510,15 @@ class DenseBlocks:
         assert self._quote is not None
         ids = list(islice(self.resident, n))
         if len(ids) < n:
-            fresh = (block for start, stop in self._quote[2] for block in range(start, stop)
-                     if block not in self.resident)
+            runs = self._cold_batch(n - len(ids)) if self._retained else self._quote[2]
+            fresh = (block for start, stop in runs for block in range(start, stop) if block not in self.resident)
             ids.extend(islice(fresh, n - len(ids)))
         refs = Counter(key for block in ids for key in self.layout.keys(block, block + 1))
         added = [key for key in refs if key not in self.refs]
         pages = self.layout.physical_pages(added)
         if pages and self.manager.alloc_exact(pages) is None:
             self._quote = None
+            self._exclude_quarantined(self.manager.quarantined_exact_pages())
             return None
         runs = list(_runs(ids))
         self._forecast = None
@@ -399,10 +539,10 @@ class DenseBlocks:
             self._quote = None
         else:
             budget, count, eligible = self._quote
-            if budget and count - n == self.num_free:
+            if (budget or self._retained) and count - n == self.num_free:
                 remaining = self.free_runs
             else:
-                remaining = _subtract(eligible, runs) if budget else []
+                remaining = _subtract(eligible, runs) if budget or self._retained else []
             self._quote = (budget, count - n, remaining)
         return ids
 
@@ -433,10 +573,10 @@ class DenseBlocks:
         self.num_free += len(ids)
         if self._quote is not None and not dropped:
             budget, count, eligible = self._quote
-            if budget and count + len(ids) == self.num_free:
+            if (budget or self._retained) and count + len(ids) == self.num_free:
                 runs = self.free_runs
             else:
-                runs = _coalesce(merge(eligible, freed)) if budget else []
+                runs = _coalesce(merge(eligible, freed)) if budget or self._retained else []
             self._quote = (budget, count + len(ids), runs)
         else:
             self._quote = None
@@ -448,10 +588,23 @@ class DenseEvictionIndex:
     def __init__(self, blocks):
         self.blocks = blocks
         self.cached = {}
+        self._whole: dict[tuple[Region, int], None] = {}
+        self._whole_pages = 0
+
+    def _refresh(self, key):
+        owners = self.cached.get(key)
+        whole = owners is not None and len(owners) == self.blocks.refs[key]
+        if whole and key not in self._whole:
+            self._whole[key] = None
+            self._whole_pages += key[0].layers
+        elif not whole and key in self._whole:
+            del self._whole[key]
+            self._whole_pages -= key[0].layers
 
     def add(self, block):
         for key in self.blocks.layout.keys(block, block + 1):
             self.cached.setdefault(key, {})[block] = None
+            self._refresh(key)
 
     def remove(self, block):
         for key in self.blocks.layout.keys(block, block + 1):
@@ -460,19 +613,22 @@ class DenseEvictionIndex:
                 owners.pop(block, None)
                 if not owners:
                     del self.cached[key]
+                self._refresh(key)
 
     def changed(self, ids):
-        pass  # Occupancy is read from the live backing leases.
+        for key in {key for block in ids for key in self.blocks.layout.keys(block, block + 1)}:
+            self._refresh(key)
 
     def clear(self):
         self.cached.clear()
+        self._whole.clear()
+        self._whole_pages = 0
 
     def _candidates(self):
-        return ((key, owners) for key, owners in self.cached.items()
-                if len(owners) == self.blocks.refs[key])
+        return ((key, self.cached[key]) for key in self._whole)
 
     def whole_pages(self):
-        return sum(region.layers for (region, _), _owners in self._candidates())
+        return self._whole_pages
 
     def victims(self, budget, max_pages=None):
         victims: dict[int, None] = {}
