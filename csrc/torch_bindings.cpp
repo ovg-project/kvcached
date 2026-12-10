@@ -580,6 +580,12 @@ bool acknowledge_instance_control(int64_t group_id, uint64_t revision) {
       ->acknowledge_instance_control(revision);
 }
 
+bool set_instance_control_can_shrink(int64_t group_id, bool can_shrink) {
+  py::gil_scoped_release release;
+  return FTensorAllocator::global_allocator(group_id)
+      ->set_instance_control_can_shrink(can_shrink);
+}
+
 } // namespace kvcached
 
 // Register the KV tensor ops in the "kvcached" dispatcher namespace.
@@ -644,6 +650,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("generation"), py::arg("revision"));
   m.def("acknowledge_instance_control", &kvcached::acknowledge_instance_control,
         py::arg("group_id"), py::arg("revision"));
+  m.def("set_instance_control_can_shrink",
+        &kvcached::set_instance_control_can_shrink, py::arg("group_id"),
+        py::arg("can_shrink"));
   // Torch-free transactional ops (the six core ops are on the stable
   // dispatcher; see STABLE_TORCH_LIBRARY above).
   m.def("map_to_kv_tensors_with_result",
