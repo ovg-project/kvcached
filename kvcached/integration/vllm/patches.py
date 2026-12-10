@@ -442,14 +442,15 @@ VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-# Qualification build from the upstream Qwen4 MoE merge.
-VLLM_QWEN4_BUILD = "0.35.0rc1.dev267+g937ab3837"
-VLLM_NATIVE_GROUP_BUILDS = f"0.35.0rc0 || {VLLM_QWEN4_BUILD}"
+# Qwen4 MoE merge and SM120 NVFP4 qualification builds. Keep rc0 local builds.
+VLLM_NATIVE_GROUP_BUILDS = (
+    "0.35.0rc1.dev267+g937ab3837 || 0.35.0rc1.dev696+g6a80b7463 || 0.35.0rc0"
+)
 VLLM_ALL_RANGE = f">=0.17.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
 VLLM_MRV2_RANGE = f">=0.29.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
 VLLM_MAMBA_TAIL_RANGE = f">=0.28.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
 VLLM_EXTENSIBLE_CONFIG_RANGE = f">=0.34.0.dev0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
-VLLM_MANAGER_GROUP_VERSION = VersionRange(f"=={VLLM_QWEN4_BUILD} || 0.35.0rc0")
+VLLM_MANAGER_GROUP_VERSION = VersionRange(VLLM_NATIVE_GROUP_BUILDS)
 
 
 def _uses_packed_attention_kv() -> bool:
