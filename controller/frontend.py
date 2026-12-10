@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import hmac
+import ipaddress
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -186,6 +189,45 @@ def _abort_downstream_stream(request: web.Request) -> None:
         transport.close()
 
 
+# Bearer token for the /action/* routes. Unset: only loopback clients may use
+# them. Set: every client must send "Authorization: Bearer <token>".
+ADMIN_TOKEN_ENV = "KVCACHED_CONTROLLER_ADMIN_TOKEN"
+
+
+def _is_loopback(remote: Optional[str]) -> bool:
+    try:
+        address = ipaddress.ip_address(remote or "")
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return (mapped or address).is_loopback
+
+
+def _action_auth(token: str):
+    """Middleware restricting the state-changing /action/* routes."""
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        if not request.path.startswith("/action/"):
+            return await handler(request)
+        if token:
+            supplied = request.headers.get("Authorization", "")
+            if hmac.compare_digest(supplied.encode(),
+                                   f"Bearer {token}".encode()):
+                return await handler(request)
+            return _json_error(
+                401, "AuthenticationError",
+                f"/action/* requires the {ADMIN_TOKEN_ENV} bearer token")
+        if _is_loopback(request.remote):
+            return await handler(request)
+        return _json_error(
+            403, "PermissionError",
+            f"/action/* is limited to loopback clients; set {ADMIN_TOKEN_ENV} "
+            "to allow remote clients")
+
+    return middleware
+
+
 class MultiLLMFrontend:
 
     def __init__(self, port: int, model_config_json: Dict[str, Any],
@@ -199,7 +241,8 @@ class MultiLLMFrontend:
                                 sleep_manager=self.sleep_manager,
                                 traffic_monitor=self.traffic_monitor)
         self.port = port
-        self.app = web.Application()
+        self.app = web.Application(
+            middlewares=[_action_auth(os.environ.get(ADMIN_TOKEN_ENV, ""))])
         self.configure_endpoints()
         set_ulimit()
 

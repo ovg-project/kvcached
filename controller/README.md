@@ -178,3 +178,8 @@ python test_traffic_monitor.py
 | `/action/sleep/{model_name}` | Manually put a model to sleep |
 | `/action/wakeup/{model_name}` | Manually wake up a sleeping model |
 | `/sleep/candidates` | Models that are candidates for sleep mode |
+
+The `/action/*` endpoints change model state, so by default they accept only
+clients on the loopback interface. To call them from other hosts, start the
+router with `KVCACHED_CONTROLLER_ADMIN_TOKEN` set; every `/action/*` request
+must then send `Authorization: Bearer <token>`.
