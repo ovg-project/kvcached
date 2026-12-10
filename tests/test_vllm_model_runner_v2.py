@@ -493,12 +493,14 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
                                            get_resolved_kv_cache_layout=lambda: layout),
         model_config=types.SimpleNamespace(max_model_len=1, original_max_model_len=1),
         device_config=types.SimpleNamespace(device_type="cuda"),
-        parallel_config=types.SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        parallel_config=types.SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1,
+                                              prefill_context_parallel_size=1),
         scheduler_config=types.SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
         attention_config=types.SimpleNamespace(hisparse_config=None),
         speculative_config=None,
         num_speculative_tokens=draft_tokens,
+        num_prefill_lookahead_tokens=draft_tokens,
     )
     kwargs = dict(head_size=128, dtype=torch.bfloat16, compress_ratio=4,
                   cache_config=engine.cache_config, vllm_config=engine)
