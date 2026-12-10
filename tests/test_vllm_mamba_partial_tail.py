@@ -26,7 +26,7 @@ def apply(vllm_patches, monkeypatch, version="0.29.0", enabled=True):
     return manager(), original, patch, target, applied
 
 
-@pytest.mark.parametrize("version", ["0.28.0", "0.28.1", "0.29.0", "0.30.0", "0.31.0", "0.32.0"])
+@pytest.mark.parametrize("version", ["0.28.0", "0.28.1", "0.29.0", "0.30.0", "0.31.0"])
 @pytest.mark.parametrize("computed", [8, 9])
 def test_running_stale_boundary_is_not_delegated(vllm_patches, monkeypatch, version, computed):
     manager, original, _, _, applied = apply(vllm_patches, monkeypatch, version)
@@ -56,7 +56,7 @@ def test_disabled_patch_passes_through_and_propagates_errors(vllm_patches, monke
         manager._cache_partial_tail_block(req, 8)
 
 
-@pytest.mark.parametrize("version", [None, "0.27.0", "0.33.0"])
+@pytest.mark.parametrize("version", [None, "0.27.0", "0.32.0", "0.33.0"])
 def test_other_versions_are_not_modified(vllm_patches, monkeypatch, version):
     manager, original, _, _, applied = apply(vllm_patches, monkeypatch, version)
     assert not applied

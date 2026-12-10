@@ -3488,7 +3488,8 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.33.0.dev0").contains(self.detected_version or "0"):
+        # From 0.32 the native reusable checkpoint precedes the prompt end.
+        if not VersionRange(">=0.28.0,<0.32.0.dev0").contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
