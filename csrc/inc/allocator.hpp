@@ -55,7 +55,8 @@ public:
   size_t kv_mapping_page_size();
   bool map_to_kv_tensors(const std::vector<offset_t> &offsets);
   std::pair<bool, std::vector<offset_t>>
-  map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets);
+  map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets,
+                                bool bounded = false);
   std::pair<bool, PhysicalGrowthOperationStats>
   prepare_map_to_kv_tensors(const std::string &transaction_id,
                             const std::vector<offset_t> &offsets);
@@ -95,7 +96,7 @@ public:
   void set_kv_reclaimable(uint64_t empty, uint64_t cache, uint64_t releasing);
   ReclaimPlan kv_reclaim();
   std::string set_instance_budget_limit(uint64_t bytes, uint64_t revision);
-  bool recalibrate_physical_budget();
+  bool recalibrate_physical_budget(bool wait = false);
   InstanceControl configure_instance_control(bool can_shrink,
                                              uint64_t expected_participants,
                                              uint64_t startup_pages,
@@ -140,7 +141,7 @@ private:
   reserve_targets_(const std::vector<std::pair<FTensor *, offset_t>> &targets,
                    std::vector<ReservedMapping> &reserved,
                    PhysicalGrowthOperationStats *stats,
-                   bool adopt_existing_mappings = false);
+                   bool adopt_existing_mappings = false, bool bounded = false);
   bool map_reserved_targets_(std::vector<ReservedMapping> &reserved,
                              PhysicalGrowthOperationStats *stats);
   void release_reserved_locked_(std::vector<ReservedMapping> &reserved);
@@ -194,7 +195,7 @@ private:
   std::shared_ptr<GpuBudget> budget_;
   size_t budget_slot_ = 0;
   void ensure_budget_locked_();
-  int64_t sample_budget_capacity_();
+  GpuBudget::Headroom sample_budget_capacity_();
   size_t kv_tensor_size_per_layer_;
   size_t physical_bytes_per_offset_ = 0;
   std::unordered_map<std::string, PreparedMapTransaction>

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gpu_budget.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <csignal>
+#include <fcntl.h>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -221,6 +223,7 @@ static void check_capacity_recovery(const std::string &path) {
     const auto slot = budget->register_pool("live-recovery", 0);
     auto grant = budget->grant(slot, 2 * page);
     auto resident = grant->take(2 * page);
+    BudgetReceipt::set_resident({resident.get()}, true);
     grant->finish();
     assert(budget->recalibrate([] { return page; }));
     assert(budget->snapshot(slot).budget_bytes == 3 * page);
@@ -270,18 +273,23 @@ static void check_capacity_recovery(const std::string &path) {
       return 3 * page;
     }));
     const auto state = keeper->snapshot(slot);
-    assert(state.charged_bytes == 2 * page && state.budget_bytes == 5 * page);
+    assert(state.charged_bytes == 2 * page);
+    assert(state.budget_bytes == (die_during_sample ? 3 : 5) * page);
+    if (die_during_sample) {
+      rejected([&] { keeper->grant(slot, 2 * page); });
+      assert(keeper->recalibrate([] { return 3 * page; }));
+    }
     auto full_free = keeper->grant(slot, 3 * page);
     rejected([&] { keeper->grant(slot, 1); });
     full_free->finish();
     assert(keeper->snapshot(slot).charged_bytes == 2 * page);
-    // Sampling is allowed with pending promises. Their bytes can be counted
-    // both in the ledger and in the driver's free sample until materialized.
+    // The dead owner cannot spend credit; a live pending grant still can.
     assert(keeper->recalibrate([] { return 2 * page; }));
     auto pending = keeper->grant(slot, 2 * page);
     assert(keeper->recalibrate([] { return 3 * page; }));
-    assert(keeper->snapshot(slot).budget_bytes == 7 * page);
-    keeper->grant(slot, 3 * page)->finish();
+    assert(keeper->snapshot(slot).budget_bytes == 5 * page);
+    rejected([&] { keeper->grant(slot, 2 * page); });
+    keeper->grant(slot, page)->finish();
     pending->finish();
     for (int fd : {ready[0], ready[1], finish[0], finish[1]})
       close(fd);
@@ -341,11 +349,13 @@ static void check_owner_retirement(const std::string &path) {
     auto grant = budget->grant(slot, 4 * page);
     auto receipt = grant->take(4 * page);
     grant->finish();
+    BudgetReceipt::set_resident({receipt.get()}, true);
     BudgetMutation mutation(budget);
+    BudgetReceipt::set_resident({receipt.get()}, false);
     receipt->release(); // physical free precedes the deferred ledger refund
     assert(budget->snapshot(slot).charged_bytes == 4 * page);
     assert(budget->recalibrate([] { return 8 * page; }));
-    assert(budget->snapshot(slot).budget_bytes == 12 * page);
+    assert(budget->snapshot(slot).budget_bytes == 8 * page);
     mutation.finish();
     assert(budget->recalibrate([] { return 8 * page; }));
     assert(budget->snapshot(slot).budget_bytes == 8 * page);
@@ -425,6 +435,8 @@ int main() {
     rejected([&] { same_gpu->grant(b, page); });
     auto unrelated = same_gpu->grant(c, 2 * page);
     rejected([&] { budget->grant(a, page); });
+    BudgetReceipt::set_resident({receipt.get()}, true);
+    BudgetReceipt::set_resident({other.get()}, true);
     assert(budget->recalibrate([] { return 0; }));
     unrelated->finish();
     assert(budget->set_instance_limit(a, page, 8) == "applied");
@@ -485,6 +497,7 @@ int main() {
     assert(samples == 1 && budget->snapshot(a).budget_bytes == 4 * page);
     auto resident = budget->grant(a, 2 * page);
     auto physical = resident->take(2 * page);
+    BudgetReceipt::set_resident({physical.get()}, true);
     assert(budget->recalibrate([] { return page; }));
     resident->finish();
     assert(budget->recalibrate([] { return page; }));
@@ -574,14 +587,41 @@ int main() {
   {
     // Only a new epoch, after all participant leases close, discards old
     // credit.
-    auto fresh = GpuBudget::connect(path, [] { return page; });
+    auto fresh = GpuBudget::connect(path, [] { return 3 * page; });
     auto slot = fresh->register_pool("new-epoch", 0);
     assert(fresh->snapshot(slot).charged_bytes == 0);
-    assert(fresh->snapshot(slot).budget_bytes == page);
+    assert(fresh->snapshot(slot).budget_bytes == 3 * page);
+    auto grant = fresh->grant(slot, 2 * page);
+    auto held = grant->take(page), pending = grant->take(page);
+    grant->finish();
+    BudgetReceipt::set_resident({held.get()}, true);
     const auto renamed = path + ".old";
     assert(rename(path.c_str(), renamed.c_str()) == 0);
     auto replacement = GpuBudget::connect(path, [] { return 0; });
-    rejected([&] { fresh->grant(slot, page); });
+    const auto replaced = [](auto op) {
+      try {
+        op();
+        assert(false);
+      } catch (const std::runtime_error &error) {
+        assert(std::string(error.what()) == "KV budget segment was replaced");
+      }
+    };
+    replaced([&] { fresh->grant(slot, page); });
+    replaced([&] { BudgetReceipt::set_resident({pending.get()}, true); });
+    std::vector<BudgetReceipt *> rollback{held.get(), pending.get()};
+    rejected([&] {
+      BudgetReceipt::release_batch(rollback, [&](size_t, bool &) {
+        throw std::runtime_error("unmap before physical release");
+      });
+    });
+    assert(held->resident() && !pending->resident());
+    pending->release();
+    auto newslot = replacement->register_pool("replacement", 0);
+    BudgetReceipt::set_resident({held.get()}, false);
+    BudgetMutation release(fresh);
+    held->release();
+    release.finish();
+    assert(replacement->snapshot(newslot).charged_bytes == 0);
     unlink(renamed.c_str());
   }
   {
@@ -590,6 +630,7 @@ int main() {
     auto grant = budget->grant(slot, 2 * page);
     auto first = grant->take(page);
     auto second = grant->take(page);
+    BudgetReceipt::set_resident({first.get(), second.get()}, true);
     grant->finish();
     assert(budget->recalibrate([] { return -static_cast<int64_t>(page); }));
     assert(budget->snapshot(slot).budget_bytes == page);
@@ -607,6 +648,229 @@ int main() {
   }
   std::cout
       << "PASS calibration: headroom deficit survives release and retry\n";
+  {
+    auto budget = GpuBudget::connect(path, [] { return 10; });
+    const auto low = budget->register_pool("low", 0);
+    const auto high = budget->register_pool("high", 1, InstancePolicy{0, 1, 1});
+    auto pending = budget->grant(high, 4);
+    auto receipt = pending->take(4);
+    pending->finish();
+    rejected([&] { budget->grant(low, 4, nullptr, [] { return 8; }, true); });
+    rejected([&] {
+      budget->grant(
+          low, 4, nullptr, [] { return GpuBudget::Headroom{10, 8}; }, true);
+    });
+    assert(budget->recalibrate([] { return 10; }));
+    assert(budget->snapshot(low).budget_bytes == 10);
+    rejected([&] { budget->grant(low, 6); });
+    // Materializing during the sample cannot mint an extra four credits.
+    assert(budget->recalibrate([&] {
+      BudgetReceipt::set_resident({receipt.get()}, true);
+      return 10;
+    }));
+    assert(budget->snapshot(low).budget_bytes == 10);
+    budget->grant(low, 3, nullptr, [] { return 4; }, true)->finish();
+    BudgetReceipt::set_resident({receipt.get()}, false);
+    // Set the low estimate before the next periodic calibration.
+    assert(budget->recalibrate([] { return 6; }));
+    try {
+      budget->grant(
+          low, 3, nullptr,
+          [&] {
+            BudgetReceipt::set_resident({receipt.get()}, true);
+            return 6;
+          },
+          true);
+      assert(false);
+    } catch (const std::runtime_error &e) {
+      assert(std::string(e.what()).find(
+                 "capacity_exhausted: live GPU headroom") == 0);
+    }
+    assert(budget->snapshot(low).budget_bytes == 6);
+    assert(budget->recalibrate([] { return 6; }, true));
+    budget->grant(low, 3, nullptr, [] { return 6; }, true)->finish();
+    // Replacement between snapshot and publication is not continuous residency.
+    assert(budget->recalibrate([&] {
+      BudgetReceipt::set_resident({receipt.get()}, false);
+      BudgetReceipt::set_resident({receipt.get()}, true);
+      return 6;
+    }));
+    assert(budget->snapshot(low).budget_bytes == 6);
+    receipt->release();
+  }
+  {
+    // A live previous layout must keep its inode and every byte intact.
+    // Only the exclusive first connection may initialize a new epoch.
+    const auto legacy = path + ".old-layout";
+    const int fd = open(legacy.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "old", 3) == 3);
+    struct flock active{};
+    active.l_type = F_RDLCK;
+    active.l_whence = SEEK_SET;
+    active.l_len = 1;
+    assert(fcntl(fd, F_OFD_SETLK, &active) == 0);
+    rejected([&] { GpuBudget::connect(legacy, [] { return 10; }); });
+    char bytes[3];
+    assert(pread(fd, bytes, 3, 0) == 3 && std::string(bytes, 3) == "old");
+    close(fd);
+    auto upgraded = GpuBudget::connect(legacy, [] { return 10; });
+    assert(upgraded->snapshot(upgraded->register_pool("new-layout", 0))
+               .budget_bytes == 10);
+    upgraded.reset();
+    unlink(legacy.c_str());
+  }
+  {
+    // A second process owns the sampling lease. Waiting does not hold the
+    // shared data lock, and successful publication satisfies the waiter.
+    auto budget = GpuBudget::connect(path, [] { return 10; });
+    auto slot = budget->register_pool("waiting", 0);
+    int ready[2], resume[2];
+    assert(pipe(ready) == 0 && pipe(resume) == 0);
+    auto pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+      auto peer = GpuBudget::connect(path, [] { return 0; });
+      peer->recalibrate([&] {
+        signal_pipe(ready[1]);
+        await_pipe(resume[0]);
+        return 6;
+      });
+      _exit(0);
+    }
+    await_pipe(ready[0]);
+    static std::atomic<bool> contended{false};
+    budget->set_accounting_test_hook([](int stage) {
+      if (stage == 70)
+        contended = true;
+    });
+    unsigned waiter_samples = 0;
+    std::thread waiter([&] {
+      assert(budget->recalibrate(
+          [&] {
+            ++waiter_samples;
+            return 19;
+          },
+          true));
+      assert(budget->snapshot(slot).budget_bytes == 6);
+    });
+    while (!contended)
+      std::this_thread::yield();
+    budget->grant(slot, 1)->finish();
+    signal_pipe(resume[1]);
+    waiter.join();
+    assert(waiter_samples == 0);
+    child_ok(pid);
+    assert(budget->snapshot(slot).budget_bytes == 6);
+    for (int fd : {ready[0], ready[1], resume[0], resume[1]})
+      close(fd);
+  }
+  {
+    auto budget = GpuBudget::connect(path, [] { return 20; });
+    auto slot = budget->register_pool("bounded-sample-count", 0);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    unsigned calls = 0;
+    auto grant = budget->grant(
+        slot, 3, nullptr,
+        [&] {
+          ++calls;
+          return 9;
+        },
+        true);
+    assert(calls == 1 && budget->snapshot(slot).budget_bytes == 9);
+    grant->finish();
+  }
+  {
+    auto b = GpuBudget::connect(path, [] { return 10; });
+    auto slot = b->register_pool("release-failure", 0);
+    auto grant = b->grant(slot, 4);
+    auto done = grant->take(1), failing = grant->take(1),
+         untouched = grant->take(1), pending = grant->take(1);
+    grant->finish();
+    BudgetReceipt::set_resident({done.get(), failing.get(), untouched.get()},
+                                true);
+    std::vector<BudgetReceipt *> batch{done.get(), failing.get(),
+                                       untouched.get(), pending.get()};
+    rejected([&] {
+      BudgetReceipt::release_batch(batch, [&](size_t i, bool &release_started) {
+        release_started = true;
+        if (i == 1)
+          throw std::runtime_error("injected physical release failure");
+        assert(i == 0);
+        done->release();
+        done.reset();
+      });
+    });
+    assert(!failing->resident() && untouched->resident() &&
+           !pending->resident());
+    assert(b->recalibrate([] { return 4; }));
+    assert(b->snapshot(slot).budget_bytes == 5);
+    failing->release();
+    untouched->release();
+    pending->release();
+  }
+  {
+    constexpr auto chunk = kBudgetRefundBatchBytes;
+    auto b =
+        GpuBudget::connect(path, [] { return 3 * kBudgetRefundBatchBytes; });
+    auto slot = b->register_pool("chunked-release", 0);
+    auto grant = b->grant(slot, 3 * chunk);
+    auto a = grant->take(chunk), middle = grant->take(chunk),
+         last = grant->take(chunk);
+    grant->finish();
+    std::vector<BudgetReceipt *> all{a.get(), middle.get(), last.get()};
+    BudgetReceipt::set_resident(all, true);
+    BudgetReceipt::release_batch(all, [&](size_t i, bool &started) {
+      for (size_t j = i + 1; j < all.size(); ++j)
+        assert(all[j]->resident());
+      assert(!all[i]->resident());
+      started = true;
+      all[i]->release();
+    });
+  }
+  for (bool reuse : {false, true}) {
+    for (bool bounded : {false, true}) {
+      auto b = GpuBudget::connect(path, [] { return 10; });
+      const auto local = b->register_pool("sampler", 0);
+      int ready[2], finish[2];
+      assert(pipe(ready) == 0 && pipe(finish) == 0);
+      auto pid = fork();
+      assert(pid >= 0);
+      if (!pid) {
+        auto peer = GpuBudget::connect(path, [] { return 0; });
+        auto peer_slot = peer->register_pool("dying", 0);
+        assert(peer_slot == 1);
+        auto grant = peer->grant(peer_slot, 2);
+        auto receipt = grant->take(2);
+        grant->finish();
+        signal_pipe(ready[1]);
+        await_pipe(finish[0]);
+        BudgetReceipt::set_resident({receipt.get()}, true);
+        _exit(0);
+      }
+      await_pipe(ready[0]);
+      auto read = [&] {
+        const int64_t observed = 3;
+        signal_pipe(finish[1]);
+        child_ok(pid);
+        const auto registered =
+            b->register_pool(reuse ? "new owner" : "sampler", 0);
+        assert(registered == (reuse ? 1 : local));
+        assert(b->snapshot(local).charged_bytes == 0);
+        return observed;
+      };
+      if (bounded) {
+        rejected([&] { b->grant(local, 2, nullptr, read, true); });
+      } else {
+        assert(b->recalibrate(read));
+        assert(b->snapshot(local).budget_bytes == 1);
+        rejected([&] { b->grant(local, 2); });
+      }
+      assert(b->recalibrate([] { return 3; }));
+      b->grant(local, 3)->finish();
+      for (int fd : {ready[0], ready[1], finish[0], finish[1]})
+        close(fd);
+    }
+  }
   check_interrupted_initialization(path);
   check_capacity_recovery(path);
   check_owner_retirement(path);
