@@ -5256,10 +5256,16 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
+def _prefix_cache_completion_name(cache_cls: Any) -> str:
+    # From 0.5.21 release_kv_cache invokes on_release after unpinning KV.
+    return "on_release" if hasattr(cache_cls, "on_release") else "cache_finished_req"
+
+
 def _wrap_prefix_cache_completion(
     patch: BasePatch,
     cache_cls: Any,
     original_cache_finished: Callable[..., Any],
+    completion_name: str = "cache_finished_req",
 ) -> None:
     @functools.wraps(original_cache_finished)
     def wrapped_cache_finished(cache: Any, *args: Any, **kwargs: Any) -> Any:
@@ -5269,7 +5275,7 @@ def _wrap_prefix_cache_completion(
         return result
 
     patch._mark_as_patched(wrapped_cache_finished)
-    cache_cls.cache_finished_req = wrapped_cache_finished
+    setattr(cache_cls, completion_name, wrapped_cache_finished)
 
 
 def _install_prefix_cache_retention_hooks(
@@ -5279,8 +5285,32 @@ def _install_prefix_cache_retention_hooks(
     enforce: Callable[[Any, int], None],
 ) -> None:
     """Install the common runtime retention hooks on one cache adapter."""
-    cache_cls._enforce_prefix_cache_retention = enforce
-    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished)
+    name = _prefix_cache_completion_name(cache_cls)
+
+    def is_builtin_cache(cache: Any) -> bool:
+        if type(cache) is cache_cls:
+            return True
+        # PureSWA uses the ordinary RadixCache release and eviction hooks.
+        pure_swa = sys.modules.get("sglang.srt.mem_cache.pure_swa_radix_cache")
+        return type(cache) is getattr(pure_swa, "PureSWARadixCache", None)
+
+    if name == "on_release":
+        def enforce_device_cache(cache: Any, limit: int) -> None:
+            # Host-tier stores can hold different locks on different ranks.
+            # Controllers and external linkers can be attached after construction.
+            if (is_builtin_cache(cache) and getattr(cache, "cache_controller", None) is None
+                    and getattr(cache, "_storage_attachment", None) is None
+                    and getattr(cache, "linker", None) is None):
+                enforce(cache, limit)
+
+        cache_cls._enforce_prefix_cache_retention = enforce_device_cache
+        for close in ("release_session", "release_radix_session"):
+            original_close = vars(cache_cls).get(close)
+            if original_close is not None:
+                _wrap_prefix_cache_completion(patch, cache_cls, original_close, close)
+    else:
+        cache_cls._enforce_prefix_cache_retention = enforce
+    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished, name)
     original_init = cache_cls.__init__
     marker = "__kvcached_retention_registration__"
     if patch._is_already_patched(original_init, marker):
@@ -5289,7 +5319,8 @@ def _install_prefix_cache_retention_hooks(
     @functools.wraps(original_init)
     def wrapped_init(cache: Any, *args: Any, **kwargs: Any) -> None:
         original_init(cache, *args, **kwargs)
-        prefix_cache_retention._policy.register(cache)
+        if name != "on_release" or is_builtin_cache(cache):
+            prefix_cache_retention._policy.register(cache)
 
     patch._mark_as_patched(wrapped_init, marker)
     cache_cls.__init__ = wrapped_init
@@ -5326,13 +5357,13 @@ class RadixCacheLimitPatch(VersionAwarePatch, BasePatch):
         if RadixCache is None:
             return False
 
-        original_cache_finished = getattr(RadixCache, "cache_finished_req", None)
+        original_cache_finished = getattr(RadixCache, _prefix_cache_completion_name(RadixCache), None)
         if original_cache_finished is None:
-            self.logger.warning("RadixCache.cache_finished_req not found")
+            self.logger.warning("RadixCache request completion hook not found")
             return False
 
         if self._is_already_patched(original_cache_finished):
-            self.logger.debug("RadixCache.cache_finished_req already patched")
+            self.logger.debug("RadixCache request completion already patched")
             return True
 
         EvictParams = radix_cache_mod.EvictParams
@@ -5404,9 +5435,9 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
         if cache_cls is None:
             return False
 
-        original_cache_finished = getattr(cache_cls, "cache_finished_req", None)
+        original_cache_finished = getattr(cache_cls, _prefix_cache_completion_name(cache_cls), None)
         if original_cache_finished is None:
-            self.logger.warning("%s.cache_finished_req not found", self.target_class)
+            self.logger.warning("%s request completion hook not found", self.target_class)
             return False
 
         if self._is_already_patched(original_cache_finished):
