@@ -3363,6 +3363,9 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                         )
                         with self._scoped_allocator_max_split(max_split_size_mb=20), config_scope:
                             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+                            reserve_workspaces = getattr(self, "_reserve_dbo_workspaces", None)
+                            if reserve_workspaces is not None:
+                                reserve_workspaces()
                     else:
                         self.model_runner.profile_run()
 
