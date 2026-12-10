@@ -38,7 +38,7 @@ def runtime(monkeypatch):
     )
     module = NS(**{f"get_{name}": lambda value=value: value for name, value in values.items()})
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", module)
-    monkeypatch.setitem(sys.modules, "sglang.srt.utils.common", NS(is_cuda=lambda: True))
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils", NS(is_cuda=lambda: True))
     return values
 
 
@@ -69,6 +69,13 @@ def test_unsupported_configuration_stays_native(runtime, section, field, value):
 
 def test_supported_configuration(runtime):
     assert config.rank_coordination_fallback_reason() is None
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_published_dp_attention_flag(runtime, enabled):
+    del runtime["parallel"].enable_dp_attention
+    runtime["parallel"].attn_dp_enabled = enabled
+    assert config.rank_coordination_fallback_reason() == ("DP attention is enabled" if enabled else None)
 
 
 @pytest.mark.parametrize("delay,limit", [(None, None), (0, None), (1, None), (8, 1)])
@@ -153,13 +160,14 @@ def test_pipeline_configuration(runtime):
 
 def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     runtime["parallel"].pp_size = 2
-    monkeypatch.setattr(sys.modules["sglang.srt.utils.common"], "is_cuda", lambda: False)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "is_cuda", lambda: False)
     assert config.rank_coordination_fallback_reason()
 
 
 @pytest.mark.parametrize("version,enabled", [
     ("0.0.0.dev0", False), ("0.5.17", False), ("0.5.20rc1", False),
     ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", False),
+    ("0.5.24.dev1+gcd1dc28", True), ("0.5.24.dev1+g123", False), ("1.0.0", True),
 ])
 def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, version, enabled):
     from kvcached.integration.sglang import autopatch
@@ -186,3 +194,45 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
         register.return_value.assert_called_once_with(install)
     else:
         register.assert_not_called()
+
+
+@pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
+def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hooks, priority, uses_native):
+    import torch
+
+    from kvcached.integration import sglang
+    from kvcached.integration.sglang import dsa_pool
+    from kvcached.integration.sglang.scheduler import rank_coordination
+
+    class Pool:
+        def _create_buffers(self):
+            pass
+
+        def _create_index_key_cache(self):
+            pass
+
+    class Configurator:
+        device = "cuda"
+        is_draft_worker = False
+        spec_algorithm = NS(is_none=lambda: True)
+        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+
+        def _build_dsa_kv_pool(self):
+            return Pool()
+
+    runtime["parallel"].tp_size = 2
+    runtime["parallel"].attn_dp_size = runtime["parallel"].attn_dcp_size = 1
+    runtime["memory"].enable_unified_cache_external_linker = False
+    runtime["exec"].features = NS(enable_memory_saver=False)
+    runtime["schedule"].enable_priority_scheduling = priority
+    runtime["schedule"].disable_priority_preemption = False
+    module = NS(KVCacheConfigurator=Configurator, DSATokenToKVPool=Pool,
+                **{f"get_{k}": lambda value=v: value for k, v in runtime.items()})
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(dsa_pool, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(sglang, "interfaces", NS(per_layer_layout_available=lambda: True), raising=False)
+    monkeypatch.setattr(rank_coordination, "installed", lambda: hooks)
+    assert dsa_pool.ResidentDSAPoolPatch().patch_resident_dsa(module)
+    config = module.KVCacheConfigurator()
+    assert config._kvcached_use_native_dsa() is uses_native
+    assert getattr(config._build_dsa_kv_pool(), "_kvcached_dsa_native_allocator", False) is uses_native

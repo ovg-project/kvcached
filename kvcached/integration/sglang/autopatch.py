@@ -12,6 +12,7 @@ from kvcached.integration.patch_base import (
     is_integration_version_supported,
     log_patch_results,
 )
+from kvcached.integration.sglang.dsa_pool import ResidentDSAPoolPatch
 from kvcached.integration.sglang.dsv4_pool_stats import (
     DeepSeekV4FullPoolCheckPatch,
     DeepSeekV4PoolStatsPatch,
@@ -89,7 +90,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (ElasticMLAMemoryPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticMambaPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticHybridLinearKVPoolPatch(), SGLANG_ALL_RANGE),
-            (QSAIndexPatch(), "==0.5.20"),
+            (QSAIndexPatch(), "==0.5.20 || 0.5.24.dev1+gcd1dc28 || 1.0.0"),
             (DeepSeekV4RuntimeReservationPatch(), ">=0.5.13,<0.5.21.dev0"),
             (DeepSeekV4KVPoolPatch(), ">=0.5.13"),
             (DeepSeekV4SWAAllocatorPatch(), ">=0.5.13"),
@@ -99,6 +100,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             # module globals, so apply these only after every pool alias.
             (SGLangLegacyVirtualKVCapacityPatch(), ">=0.5.13,<0.5.16"),
             (SGLangVirtualKVCapacityPatch(), ">=0.5.16"),
+            (ResidentDSAPoolPatch(), "==0.5.20"),
             (SchedulerMemoryLeakPatch(), SGLANG_ALL_RANGE),
             # A kvcached pool can miss after admission. These turn the
             # miss into a retried prefill instead of a scheduler exit
@@ -122,11 +124,11 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (DeepSeekV4PoolStatsPatch(), ">=0.5.20"),
             (DeepSeekV4FullPoolCheckPatch(), ">=0.5.20"),
             (RadixCacheLimitPatch(), SGLANG_ALL_RANGE),
-            (PureSWARadixCacheLimitPatch(), ">=0.5.15"),
+            (PureSWARadixCacheLimitPatch(), ">=0.5.15,<0.5.21.dev0"),
             # Prefix caches that are not RadixCache subclasses.
             (UnifiedRadixCacheLimitPatch(), ">=0.5.13"),
-            (SWARadixCacheLimitPatch(), ">=0.5.13"),
-            (MambaRadixCacheLimitPatch(), ">=0.5.13"),
+            (SWARadixCacheLimitPatch(), ">=0.5.13,<0.5.21.dev0"),
+            (MambaRadixCacheLimitPatch(), ">=0.5.13,<0.5.21.dev0"),
             # Async copies can keep device KV locked past a retention update.
             (HiRadixCacheRetentionPatch(), HICACHE_RANGE),
             (UnifiedHiCacheRetentionPatch(), HICACHE_RANGE),
@@ -143,7 +145,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
 
     # A frontend client can import SGLang without the serving dependencies.
     version = VersionManager.get_instance().detect_version("sglang")
-    if enable_kvcached() and version and VersionRange("==0.5.20").contains(version):
+    if enable_kvcached() and version and VersionRange("==0.5.20 || 0.5.24.dev1+gcd1dc28 || 1.0.0").contains(version):
         from kvcached.integration.sglang.scheduler.rank_coordination import patch_rank_coordination
 
         when_imported("sglang.srt.managers.scheduler")(patch_rank_coordination)

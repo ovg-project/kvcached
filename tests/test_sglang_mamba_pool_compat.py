@@ -332,6 +332,7 @@ def test_ctor_is_isolated_from_installed_sglang(monkeypatch):
         "world_size": 1,
         "pp_rank": 0,
         "async_sched": True,
+        "defer_physical_release": False,
     }
 
 

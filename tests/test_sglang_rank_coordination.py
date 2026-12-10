@@ -14,7 +14,7 @@ import threading
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -126,6 +126,7 @@ class CoordinationTests(ContextTestCase):
             NO_TOKEN = auto()
 
         class Batch:
+            transaction: Any
             prepare_error: bool
             allocate: Any
             token_to_kv_pool_allocator: Any
@@ -209,8 +210,14 @@ class CoordinationTests(ContextTestCase):
             def __init__(self):
                 self.calls = 0
 
-            def calc_priority(self, *args, **kwargs):
+            def poll_storage_prefetches(self, queue):
+                self.polls = getattr(self, "polls", 0) + 1
+
+            def calc_priority(self, waiting, running_batch=None, processed_tokens=0, bootstrap_queue=()):
                 self.calls += 1
+                if hasattr(waiting, "reorder"):
+                    return sorted(waiting, key=lambda req: req.rid)
+                return None
 
         class Grammar:
             def has_waiting_grammars(self):
@@ -257,8 +264,23 @@ class CoordinationTests(ContextTestCase):
                 running_batch.prepare_for_decode()
                 return NS(batch_to_run=running_batch)
 
+            def _set_or_validate_priority(self, req):
+                return True
+
+            def _reject_bad_request(self, req, message):
+                self.rejected = (req, message)
+
+            def _ack_waiting_health_checks(self):
+                self.health_checks = getattr(self, "health_checks", 0) + 1
+
             def get_new_batch_prefill(self, running_batch):
-                self.policy.calc_priority(self.waiting_queue, running_batch)
+                self.native_chunk_limit = getattr(self, "chunked_prefill_size", None)
+                if hasattr(self.waiting_queue, "reorder"):
+                    self._ack_waiting_health_checks()
+                    self.policy.poll_storage_prefetches(self.waiting_queue)
+                    self.waiting_queue.reorder(self.policy.calc_priority(self.waiting_queue, running_batch))
+                else:
+                    self.policy.calc_priority(self.waiting_queue, running_batch)
                 self.native_slots_seen = self.get_num_allocatable_reqs(len(running_batch.reqs))
                 if self.native_slots_seen <= 0:
                     return None
@@ -290,6 +312,7 @@ class CoordinationTests(ContextTestCase):
             mock.patch.dict(
                 sys.modules,
                 {
+                    "sglang.srt.mem_cache.allocation": NS(alloc_req_slots=lambda storage, reqs: storage.acquire(reqs)),
                     "sglang.srt.managers.scheduler": NS(Scheduler=Scheduler, NextBatchPlan=NS),
                     "sglang.srt.managers.schedule_batch": NS(ScheduleBatch=Batch),
                     "sglang.srt.managers.schedule_policy": NS(
@@ -347,6 +370,174 @@ class CoordinationTests(ContextTestCase):
         self.assertEqual([s.policy.calls for s in schedulers], [1] * 4)
         self.assertTrue(all((s.waiting_queue[0].extend_range.start == 0 for s in schedulers)))
 
+    def test_returned_queue_order_drives_preview_and_native_admission(self):
+        class Queue(list):
+            def reorder(self, rows):
+                self[:] = rows
+
+        def configure(rank, sched, batch):
+            sched.waiting_queue = Queue([Req("z"), Req("a")])
+            sched.disagg_prefill_bootstrap_queue = None
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        for sched, batch in zip(schedulers, results):
+            self.assertEqual(batch.reqs[0].rid, "a")
+            self.assertEqual((sched.policy.calls, sched.policy.polls, sched.health_checks), (1, 1, 1))
+
+    def test_full_ordered_queue_skips_the_scan_and_runs_decode(self):
+        class Queue(list):
+            def reorder(self, rows):
+                raise AssertionError("full decode batch sorted the waiting queue")
+
+            def __iter__(self):
+                raise AssertionError("full decode batch scanned the waiting queue")
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("pending")])
+            batch.batch_is_full = True
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([batch.forward_mode.name for batch in results], ["DECODE"] * 4)
+        self.assertTrue(all(s.policy.calls == 0 for s in schedulers))
+
+    def test_hybrid_swa_skips_queue_work_at_the_hard_microbatch_limit(self):
+        class Queue(list):
+            def reorder(self, rows):
+                raise AssertionError("full PP microbatch sorted the waiting queue")
+
+            def __iter__(self):
+                raise AssertionError("full PP microbatch scanned the waiting queue")
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("pending")])
+            scheduler.is_hybrid_swa = True
+            batch.batch_is_full = False
+
+        config = NS(pp_max_micro_batch_size=1)
+        module = sys.modules["sglang.srt.managers.scheduler"]
+        with mock.patch.object(module, "get_parallel", create=True, return_value=config):
+            schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.forward_mode.name for b in results], ["DECODE"] * 4)
+        self.assertTrue(all(s.policy.calls == 0 for s in schedulers))
+
+    def test_hard_microbatch_limit_preserves_native_priority_preemption_pass(self):
+        class Queue(list):
+            def reorder(self, rows):
+                self[:] = rows
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("priority")])
+            scheduler.disagg_prefill_bootstrap_queue = None
+            scheduler.enable_priority_preemption = True
+            batch.batch_is_full = True
+
+        config = NS(pp_max_micro_batch_size=1)
+        module = sys.modules["sglang.srt.managers.scheduler"]
+        with mock.patch.object(module, "get_parallel", create=True, return_value=config):
+            schedulers, _ = self.execute([65536] * 4, configure=configure)
+        self.assertTrue(all(s.policy.calls == 1 for s in schedulers))
+
+    def test_ordered_queue_checks_session_row_before_deferring_for_zero_slots(self):
+        class Queue(list):
+            def reorder(self, rows):
+                self[:] = rows
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue([Req("session")])
+            scheduler.waiting_queue[0].kv.req_pool_idx = 7
+            scheduler.disagg_prefill_bootstrap_queue = None
+            scheduler.available_slots = 0
+
+        def reserve(runtime, query, **kwargs):
+            self.assertEqual(query(), 0)
+            self.assertEqual(plans.request_slot(runtime.scheduler.waiting_queue[0]), 7)
+            runtime.slot_budget = 1
+
+        with mock.patch.object(coord.RankCoordinator, "reserve_slots", reserve):
+            schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.reqs[0].rid for b in results], ["session"] * 4)
+        self.assertTrue(all(s.native_slots_seen == 1 for s in schedulers))
+
+    def test_rejects_only_unsupported_qsa_requests_at_queue_entry(self):
+        scheduler = self.Scheduler(0, 65536)
+        scheduler.token_to_kv_pool_allocator = NS(_pipeline_index=object())
+        for beam, media in ((object(), None), (None, object())):
+            req = NS(beam_group=beam, multimodal_inputs=media)
+            self.assertFalse(scheduler._set_or_validate_priority(req))
+            self.assertIs(scheduler.rejected[0], req)
+        self.assertTrue(scheduler._set_or_validate_priority(NS(beam_group=None, multimodal_inputs=None)))
+        scheduler._kvcached_coordinate_ranks = False
+        self.assertTrue(scheduler._set_or_validate_priority(NS(beam_group=object(), multimodal_inputs=None)))
+
+    def test_singleton_retry_reduces_aligned_chunks_before_retiring_one_request(self):
+        req = NS(rid="r")
+        scheduler = NS(page_size=64, truncation_align_size=128, chunked_req=None, _abort_unavailable=mock.Mock())
+        runtime = coord.RankCoordinator.__new__(coord.RankCoordinator)
+        runtime.scheduler = scheduler
+        runtime.has_running_decode = False
+        runtime.exchange = mock.Mock(side_effect=lambda stage, value, **kwargs: [value] * 4)
+        for tokens, expected in ((320, 128), (128, 0)):
+            runtime.prefill_plan = {"rows": [{"rid": "r", "tokens": tokens}]}
+            runtime.record_qsa_miss([req])
+            self.assertEqual(req._kvcached_qsa_retry, expected)
+        runtime.reject_qsa_retry(req)
+        scheduler._abort_unavailable.assert_called_once_with(req, message=mock.ANY)
+        self.assertIsNone(req._kvcached_qsa_retry)
+
+    def test_reduced_singleton_chunk_is_seen_by_preview_and_native_on_every_rank(self):
+        original_preview = coord.preview.side_effect
+        seen = {}
+
+        def preview(scheduler, batch, **kwargs):
+            seen[scheduler.tp_group.rank_in_group] = scheduler.chunked_prefill_size
+            return original_preview(scheduler, batch, **kwargs)
+
+        def configure(rank, scheduler, batch):
+            scheduler.chunked_prefill_size = 512
+            scheduler.waiting_queue[0]._kvcached_qsa_retry = 128
+
+        coord.preview.side_effect = preview
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual(seen, dict.fromkeys(range(4), 128))
+        self.assertEqual([s.native_chunk_limit for s in schedulers], [128] * 4)
+        self.assertEqual([s.chunked_prefill_size for s in schedulers], [512] * 4)
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
+
+    def test_retry_respects_disabled_chunked_prefill(self):
+        def configure(rank, scheduler, batch):
+            scheduler.chunked_prefill_size = None
+            scheduler.waiting_queue[0]._kvcached_qsa_retry = 128
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertTrue(all(s.native_chunk_limit is None for s in schedulers))
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
+
+    def test_empty_idle_retry_preview_checks_smaller_aligned_chunks(self):
+        coord.preview.side_effect = lambda *args, **kwargs: {"p": None}
+        for configured, attempted, next_cap in ((1024, 512, 256), (1024, 128, 0), (None, 512, 0)):
+            self.world.rounds.clear()
+
+            def configure(rank, scheduler, batch):
+                batch.reqs.clear()
+                scheduler.chunked_prefill_size = configured
+                scheduler.page_size = 64
+                scheduler.truncation_align_size = 128
+                scheduler.waiting_queue[0]._kvcached_qsa_retry = attempted
+
+            schedulers, results = self.execute([65536] * 4, configure=configure)
+            self.assertFalse(any(isinstance(result, BaseException) for result in results), results)
+            self.assertTrue(all(s.waiting_queue[0]._kvcached_qsa_retry == next_cap for s in schedulers))
+            self.assertTrue(all(s.chunked_prefill_size == configured for s in schedulers))
+
+    def test_reused_request_id_does_not_inherit_terminal_retry(self):
+        def configure(rank, scheduler, batch):
+            canceled = scheduler.waiting_queue.pop()
+            canceled._kvcached_qsa_retry = 0
+            scheduler.waiting_queue.append(Req(canceled.rid))
+
+        _, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
+
     def test_common_prefill_preserves_native_selection(self):
         schedulers, results = self.execute([65536] * 4)
         self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
@@ -361,6 +552,51 @@ class CoordinationTests(ContextTestCase):
         scheduler.run_batch(running)
         self.assertEqual(scheduler.forwards, 1)
         self.assertFalse(hasattr(scheduler, "_kvcached_rank_coordinator"))
+
+    def test_dsa_sorted_preview_only_commits_an_admitted_prefill(self):
+        for sorted_budget, funded, actual, mode, commits in (
+            (65536, True, True, "EXTEND", 1), (8193, True, True, "DECODE", 0),
+            (65536, False, True, "DECODE", 0), (65536, True, False, "DECODE", 0)
+        ):
+            self.world.rounds.clear()
+
+            def configure(rank, scheduler, batch):
+                scheduler.sorts = 0
+                scheduler.tree_cache = NS()
+
+                def update(counts):
+                    scheduler.available = counts[0]
+                    scheduler.actual_available = counts[0] if actual else 0
+
+                def stage(admission):
+                    scheduler.sorts += 1
+                    def restore(*, no_gain=False, after_native=False):
+                        scheduler.sorts -= 1
+                    return restore
+
+                scheduler.token_to_kv_pool_allocator = NS(
+                    _kvcached_budget_counts=lambda: (sorted_budget if scheduler.sorts else 8192,),
+                    _kvcached_budget_context=lambda counts: nullcontext(),
+                    _kvcached_prefill_order=lambda admission: "changed" if rank == 0 else "ready",
+                    _kvcached_prefill_funding=lambda plan, tree_cache: (
+                        len((plan or {}).get("rows", [])) if funded or rank != 0 else 0, None),
+                    _kvcached_invalidate_token_capacity=lambda: None,
+                    _kvcached_update_budget=update, _kvcached_stage_prefill_order=stage,
+                    _kvcached_keep_prefill_rejection=lambda prior, admission, counts: None,
+                )
+
+            schedulers, results = self.execute([8192] * 4, configure=configure)
+            self.assertFalse(any(isinstance(result, Exception) for result in results), results)
+            self.assertEqual([b.forward_mode.name for b in results], [mode] * 4)
+            self.assertEqual([s.sorts for s in schedulers], [commits] * 4)
+            self.assertEqual([s.available for s in schedulers], [sorted_budget if commits else 8192] * 4)
+
+    def test_common_funding_preserves_peer_eviction_threshold(self):
+        self.assertEqual(plans.common_funded_rows(2, [(1, 2), (0, 2)]), 2)
+        self.assertEqual(plans.common_funded_rows(3, [(0, 2), (0, 2)]), 2)
+        self.assertEqual(plans.common_funded_rows(2, [(1, None), (0, 2)]), 0)
+        self.assertEqual(plans.common_funded_rows(2, [(1, 2), (1, 2)]), 1)
+        self.assertEqual(plans.common_funded_rows(3, [(2, None), (0, 2)]), 2)
 
     def test_registration_is_idempotent(self):
         next_batch = self.Scheduler.get_next_batch_to_run
@@ -384,6 +620,173 @@ class CoordinationTests(ContextTestCase):
     def test_decode_capacity_requires_all_ranks(self):
         schedulers, results = self.execute([8192] * 4, decode=[True, True, True, False])
         self.assertEqual(results, [None] * 4)
+
+    def test_qsa_request_state_miss_votes_before_any_rank_evicts_tokens(self):
+        allocation = sys.modules["sglang.srt.mem_cache.allocation"]
+        schedulers = [self.Scheduler(rank, 65536) for rank in range(4)]
+        misses = [True]
+        evictions = [0] * 4
+        transactions = [mock.MagicMock(qsa_held=[]) for _ in range(4)]
+
+        def worker(rank):
+            runtime = coord._runtime(schedulers[rank])
+            runtime.prefill_attempt = object()
+            runtime.record_qsa_miss = mock.Mock()
+            runtime.defer_prefill = mock.Mock()
+            batch = self.Batch([Req("prefill")], "EXTEND")
+            batch.transaction = transactions[rank]
+            batch.token_to_kv_pool_allocator = NS(_pipeline_index=object())
+
+            def acquire(reqs):
+                if rank == 3 and misses[0]:
+                    raise coord.PrefillAllocationMiss("Mamba slot unavailable")
+                return [1]
+
+            def allocate(batch):
+                allocation.alloc_req_slots(NS(acquire=acquire), batch.reqs)
+                evictions[rank] += 1
+
+            batch.allocate = allocate
+            token = coord._ACTIVE.set(runtime)
+            try:
+                batch.prepare_for_extend()
+            finally:
+                coord._ACTIVE.reset(token)
+
+        with mock.patch.object(coord.PrefillAllocationTransaction, "create", side_effect=lambda b: b.transaction):
+            rejected = self.world.run(worker)
+            self.assertTrue(all(isinstance(e, coord.PrefillPrepareDeferred) for e in rejected), rejected)
+            self.assertEqual(evictions, [0] * 4)
+            self.assertTrue(all(tx.rollback.call_count == 1 for tx in transactions))
+            misses[0] = False
+            self.world.rounds.clear()
+            self.assertEqual(self.world.run(worker), [None] * 4)
+            self.assertEqual(evictions, [1] * 4)
+            self.assertTrue(all(tx.commit.call_count == 1 for tx in transactions))
+
+    def test_qsa_checkpoint_consensus_before_result_callbacks(self):
+        checkpoints = importlib.import_module(package.__name__ + ".qsa_checkpoints")
+        class Kind(Enum):
+            MAMBA = auto()
+
+        kind = Kind.MAMBA
+
+        class Mamba:
+            quantizes_checkpoints = True
+
+            def __init__(self, storage):
+                self.storage = storage
+                self.cache = NS(components={kind: self}, disable=False, mamba_evictable_size=lambda: 0,
+                                token_to_kv_pool_allocator=NS(_pipeline_index=object()))
+
+            def _state(self):
+                return self.storage, "mamba"
+
+            def checkpoint_takes_state_slot(self, req):
+                return True
+
+            def _try_alloc_mamba_slot(self, req=None):
+                raise AssertionError("rank-local eviction")
+
+            def _alloc_int8_ckpt_slot(self):
+                raise AssertionError("rank-local checkpoint eviction")
+
+            def prepare_for_caching_req(self, req, insert_params, token_ids_len, is_finished):
+                if not is_finished and self._try_alloc_mamba_slot(req) is None:
+                    return 0
+                if self.quantizes_checkpoints:
+                    insert_params.value = self._alloc_int8_ckpt_slot()
+                return token_ids_len
+
+        checkpoints.patch_checkpoint_component(Mamba)
+        for quantized, miss, recycle in (
+            (False, True, False), (False, False, False), (True, True, False),
+            (True, False, False), (True, True, True),
+        ):
+            self.world.rounds.clear()
+
+            def worker(rank):
+                def vote(name, offers, *, error):
+                    self.assertIsNone(error)
+                    out: list[Any] = []
+                    self.world.gather(out, offers)
+                    return out
+
+                storage = mock.Mock()
+                storage.take_state_slots.return_value = None if miss and rank == 3 and not quantized else rank + 10
+                storage.take_checkpoint_slot.return_value = None if miss and rank == 3 else rank + 20
+                component = Mamba(storage)
+                component.quantizes_checkpoints = quantized
+                component.cache.mamba_evictable_size = lambda: int(recycle)
+                if recycle and rank == 3:
+                    storage.take_checkpoint_slot.side_effect = [None, rank + 20]
+                component.cache.evict = mock.Mock()
+                req = Req("checkpoint", tokens=4, host=0)
+                batch = NS(reqs=[req], tree_cache=component.cache, forward_mode=NS(is_extend=lambda: True))
+                checkpoints.reserve_checkpoints(batch, vote)
+                params = NS(mamba_checkpoint_deferred=False)
+                size = component.prepare_for_caching_req(req, params, 4, False)
+                skipped = miss and not recycle
+                self.assertEqual(size, 0 if skipped else 4)
+                self.assertEqual(params.mamba_checkpoint_deferred, skipped)
+                self.assertIsNone(getattr(req, "_kvcached_checkpoint", None))
+                self.assertEqual(storage.free_state_slots.call_count, int(skipped and (rank != 3 or quantized)))
+                self.assertEqual(storage.free_checkpoints.call_count, int(skipped and rank != 3 and quantized))
+                self.assertEqual(component.cache.evict.call_count, int(recycle))
+                if recycle:
+                    self.assertEqual(component.cache.evict.call_args.args[0].mamba_num, 1)
+                if not skipped and quantized:
+                    self.assertEqual(params.value, rank + 20)
+
+            with mock.patch.dict(sys.modules, {"sglang.srt.mem_cache.base_prefix_cache": NS(EvictParams=NS)}):
+                self.assertEqual(self.world.run(worker), [None] * 4)
+
+        class Session:
+            publishes = False
+
+            def checkpoints_into_tree(self, req):
+                return self.publishes
+
+            def try_cache_finished_req(self, req):
+                self.retained = req
+                return True
+
+        storage = mock.Mock()
+        component = Mamba(storage)
+        session = Session()
+        component.cache.session = session
+        req = Req("session", tokens=4, host=0)
+        batch = NS(reqs=[req], tree_cache=component.cache, forward_mode=NS(is_extend=lambda: True))
+        checkpoints.reserve_checkpoints(batch, lambda name, offer, **kw: [offer])
+        storage.take_state_slots.assert_not_called()
+        session.publishes = True
+        checkpoints.reserve_checkpoints(batch, lambda name, offer, **kw: [offer])
+        self.assertTrue(session.try_cache_finished_req(req))
+        self.assertIs(session.retained, req)
+        self.assertIsNone(getattr(req, "_kvcached_checkpoint", None))
+        storage.free_state_slots.assert_called_once()
+        storage.free_checkpoints.assert_called_once()
+
+        # A level-2 non-branching middle chunk cannot finish the request.
+        # Even a full, evictable INT8 pool must keep its existing prefixes.
+        storage.reset_mock()
+        setattr(component, "checkpoint_takes_state_slot", mock.Mock(return_value=False))
+        setattr(component, "_defers_checkpoint", mock.Mock(return_value=True))
+        component.cache.enable_mamba_extra_buffer = True
+        component.cache.evict = mock.Mock()
+        storage.take_checkpoint_slot.return_value = None
+        component.cache.mamba_evictable_size = lambda: 3
+        batch.chunked_req = req
+        setattr(req, "extend_end", 4)
+        req.kv.mamba_last_track_seqlen = 4
+
+        def single_rank(name, offer, *, error):
+            self.assertIsNone(error)
+            return [offer]
+
+        checkpoints.reserve_checkpoints(batch, single_rank)
+        storage.take_checkpoint_slot.assert_not_called()
+        component.cache.evict.assert_not_called()
 
     def test_one_rank_extend_allocation_failure_stops_all_forward(self):
         schedulers, results = self.execute(
@@ -507,6 +910,47 @@ class CoordinationTests(ContextTestCase):
 
 
 class PurePlanTests(unittest.TestCase):
+    def test_preview_passes_remaining_chunk_to_native_selector(self):
+        waiting = Req("waiting", tokens=32, host=4)
+        chunk = Req("chunk", tokens=8, host=0)
+        scheduler = NS(
+            waiting_queue=[waiting], chunked_req=chunk, tree_cache=NS(supports_mamba=lambda: False),
+            token_to_kv_pool_allocator=NS(), tp_worker=NS(model_runner=NS(attn_backend=NS())),
+            page_size=4, max_prefill_tokens=64, chunked_prefill_size=16, max_prefill_bs=8,
+            max_running_requests=8, new_token_ratio_tracker=NS(current=1), truncation_align_size=None,
+        )
+        running = NS(reqs=[], batch_is_full=False, is_prefill_only=False)
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                budget = NS(total_offset=0, current_offset=0, swa_offset=0)
+                adder = mock.Mock(memory_budget=budget, page_size=4, per_req_token_overhead=4,
+                                  rem_total_tokens=1024, prefill_max_requests=None, can_run_list=[],
+                                  is_hybrid_swa=False, exact_chunk_fill=True)
+                adder.add_chunked_req.side_effect = lambda req: (
+                    adder.can_run_list.append(req) or (req if pending else None)
+                )
+                adder._lock_node.return_value = ExitStack()
+                adder._mamba_gap_budget_for_req.return_value = 0
+                adder.ceil_paged_tokens.side_effect = int
+                class Verdict(Enum):
+                    CONTINUE = auto()
+                    OTHER = auto()
+                def select(req, *, has_chunked_req, **kwargs):
+                    self.assertIs(has_chunked_req, pending)
+                    return Verdict.OTHER if has_chunked_req else NS(prefix_len=4, extend_len=12, max_new_tokens=0)
+                adder._select_prefill_admission.side_effect = select
+                adder.budget_state.return_value = Verdict.CONTINUE
+                with mock.patch.dict(sys.modules, {
+                    "sglang.srt.managers.schedule_policy": NS(
+                        CLIP_MAX_NEW_TOKENS=256, AddReqResult=Verdict, PrefillAdder=lambda *a, **k: adder),
+                    "sglang.srt.runtime_context": NS(get_schedule=lambda: NS(prefill_max_requests=None)),
+                }):
+                    result = plans.preview(scheduler, running, slots=8)
+                self.assertEqual([r["rid"] for r in result["p"]["rows"]],
+                                 ["chunk"] if pending else ["chunk", "waiting"])
+                self.assertEqual((budget.total_offset, budget.current_offset), (0, 0) if pending else (4, 4))
+                self.assertEqual(waiting.extend_range.length, 32)
+
     def test_signature_does_not_read_cuda_tensors(self):
 
         class Tensor:
@@ -531,6 +975,14 @@ class PurePlanTests(unittest.TestCase):
         self.assertEqual(len(plans.common_plan([p, q], "P")["rows"]), 1)
         self.assertIsNone(plans.common_plan([p, q], "D"))
         self.assertIsNone(plans.common_plan([p, None], "P"))
+
+    def test_continuation_uses_the_shortest_native_chunk(self):
+        short = plans.plan("P", [{"rid": "a", "context": 128, "tokens": 64}])
+        long = plans.plan("P", [{"rid": "a", "context": 128, "tokens": 128},
+                                {"rid": "b", "context": 0, "tokens": 8}])
+        self.assertEqual(plans.common_plan([long, short], "P", continuing="a")["rows"],
+                         [dict(short["rows"][0], limit_chunk=True)])
+        self.assertIsNone(plans.common_plan([long, short], "P", continuing="b"))
 
     def test_common_prefill_merges_host_materialization_state(self):
         host = plans.plan("P", [{"rid": "a", "context": 1024, "tokens": 256, "host_load": True}])

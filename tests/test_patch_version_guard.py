@@ -73,6 +73,10 @@ def test_patch_manager_rejects_unknown_version(monkeypatch):
     ("sglang", "0.5.20.post1", True),
     ("sglang", "0.5.21.dev3+gabc1234", False),
     ("sglang", "0.5.21", False),
+    ("sglang", "0.5.24.dev1+gcd1dc28", True),
+    ("sglang", "0.5.24.dev1+g123", False),
+    ("sglang", "1.0.0", True),
+    ("sglang", "1.0.1.dev0", False),
 ])
 def test_supported_range_bounds(monkeypatch, library, detected_version, supported):
     supported_range = {"vllm": VLLM_ALL_RANGE, "sglang": SGLANG_ALL_RANGE}[library]
