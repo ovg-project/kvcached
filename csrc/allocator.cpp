@@ -524,6 +524,13 @@ bool FTensorAllocator::acknowledge_instance_control(uint64_t revision) {
   return budget_->acknowledge_control(budget_slot_, revision);
 }
 
+bool FTensorAllocator::set_instance_control_can_shrink(bool can_shrink) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!budget_)
+    return false;
+  return budget_->set_control_can_shrink(budget_slot_, can_shrink);
+}
+
 std::string FTensorAllocator::instance_control_path() {
   return physical_gpu_lock_path(resolve_device_index(dev_)) + ".budget-v2";
 }

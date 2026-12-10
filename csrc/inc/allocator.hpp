@@ -103,6 +103,7 @@ public:
                                              uint64_t minimum_pages = 0);
   InstanceControl instance_control_state();
   bool acknowledge_instance_control(uint64_t revision);
+  bool set_instance_control_can_shrink(bool can_shrink);
   std::string instance_control_path();
   static std::string instance_control_name() { return g_instance_name_; }
 

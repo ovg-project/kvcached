@@ -23,7 +23,7 @@ MAX_BLOCK_GROWTH = 2
 
 
 def whole_blocks_in_pages(pages: int, block_mem_size: int, page_size: int) -> int:
-    """Count blocks fully contained in the first physical pages."""
+    """Count whole blocks, excluding each block cut by an internal page boundary."""
     if pages == 0:
         return 0
     period = block_mem_size // gcd(page_size, block_mem_size)

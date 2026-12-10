@@ -360,6 +360,9 @@ class _HostKVBackupPatch(VersionAwarePatch, BasePatch):
 
         @functools.wraps(original_init)
         def _patched_init(host: Any, device_pool: Any, *args: Any, **kwargs: Any) -> None:
+            if getattr(device_pool, "_kvcached_qsa_full_pool", False) is True:
+                raise KVCachedConfigError(
+                    "HiCache cannot restore the QSA compressed index; disable hierarchical caching")
             original_init(host, device_pool, *args, **kwargs)
             if enable_kvcached() and interleaved(device_pool):
                 check_kv_host_pool(host, device_pool, backup_marker)
@@ -394,6 +397,52 @@ class HiCacheMLAHostPoolPatch(_HostKVBackupPatch):
     backup = staticmethod(backup_mla)
 
 
+class _HiCacheMLARefusalPatch(VersionAwarePatch, BasePatch):
+    """Refuse interleaved MLA pools on SGLang versions without the strided backup.
+
+    Their MLA host pool would copy other layers' rows without any error.
+    """
+
+    library = "sglang"
+    target_class = "MLATokenToKVPoolHost"
+
+    def apply(self, target_module: types.ModuleType) -> bool:
+        if not self.initialize_version_info():
+            return False
+        return self.patch_host_pool(target_module)
+
+    @version_range(">=0.5.13,<0.5.18")
+    def patch_host_pool(self, target_module: types.ModuleType) -> bool:
+        host_cls = self._get_target_class(target_module)
+        if host_cls is None:
+            return False
+        original_init = host_cls.__init__
+        if self._is_already_patched(original_init):
+            return True
+
+        @functools.wraps(original_init)
+        def _patched_init(host: Any, device_pool: Any, *args: Any, **kwargs: Any) -> None:
+            if enable_kvcached() and _interleaved_mla(device_pool):
+                raise KVCachedConfigError(
+                    "Copying interleaved MLA cache rows to host memory requires SGLang >= 0.5.18. "
+                    "Set KVCACHED_CONTIGUOUS_LAYOUT=false to use dense per-layer buffers.")
+            original_init(host, device_pool, *args, **kwargs)
+
+        self._mark_as_patched(_patched_init)
+        host_cls.__init__ = _patched_init
+        return True
+
+
+class HiCacheLegacyMLARefusalPatch(_HiCacheMLARefusalPatch):
+    target_module = "sglang.srt.mem_cache.memory_pool_host"
+    patch_name = "hicache_legacy_mla_refusal"
+
+
+class HiCacheMLARefusalPatch(_HiCacheMLARefusalPatch):
+    target_module = "sglang.srt.mem_cache.pool_host.mla"
+    patch_name = "hicache_mla_refusal"
+
+
 class HiCacheMambaHostPoolPatch(VersionAwarePatch, BasePatch):
     """Copy elastic Mamba states as rows of kvcached's flat state buffer."""
 
@@ -423,6 +472,10 @@ class HiCacheMambaHostPoolPatch(VersionAwarePatch, BasePatch):
             if not (enable_kvcached() and _elastic_mamba(device_pool)):
                 original_init(host, device_pool, *args, **kwargs)
                 return
+            if getattr(device_pool, "_slot_siblings", ()):
+                raise KVCachedConfigError(
+                    "HiCache cannot restore PLE slot state from the elastic Mamba host pool; "
+                    "disable hierarchical caching for this model")
             original_init(host, device_pool if device_pool._is_contiguous
                           else _StackedMambaPool(device_pool), *args, **kwargs)
             host.device_pool = device_pool
