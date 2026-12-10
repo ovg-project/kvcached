@@ -3,6 +3,7 @@
 """Layer-major compressed index layout and physical ownership, without CUDA."""
 
 import sys
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -44,6 +45,151 @@ def test_compressed_allocation_uses_index_storage_dtype(monkeypatch, compressed_
     assert compressed.dtype == dtype
     assert allocation.backing.leases.native_page_bytes == 4 * dtype.itemsize
     assert api.create_kv_tensors.call_args.args[0] == compressed.nbytes
+
+
+@pytest.mark.parametrize("key_width,value_width", [(0, 0), (8, 8), (96, 96), (128, 64)])
+def test_fp4_pool_rejects_unsupported_geometry_before_allocation(key_width, value_width):
+    pool = qsa._fp4_qsa_pool(object, {})()
+    pool.head_dim, pool.v_head_dim = key_width, value_width
+    with pytest.raises(qsa.KVCachedConfigError, match="equal power-of-two"):
+        pool._create_quantized_buffers()
+
+
+@pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
+    manager = Mock()
+    manager.page_allocator.get_num_reserved_pages.return_value = 0
+    manager.available_size.return_value = 64
+    full = Mock()
+    full.page_allocator.get_num_reserved_pages.return_value = 0
+    full._memory_limit_page_bundle_bytes.return_value = 64
+
+    def make_manager(*args, permanent_block_ids, **kwargs):
+        manager.permanent_block_ids = set(permanent_block_ids)
+        return manager
+
+    api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.full((size,), 255, dtype=torch.uint8)],
+                          get_kv_cache_manager=make_manager)
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", 64)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    pages, layers, page_size = 32, 2, 4
+    storage = qsa._QSAStorage((layers, pages * 8), index_dtype, "cpu", pages,
+                              scale_shape=(pages * page_size, 2, 3))
+    pool = SimpleNamespace(qsa_compress_ratio=4, qsa_index_kv_heads=1, qsa_index_head_dim=8,
+                           full_kv_pool=SimpleNamespace(kvcached_allocator=full, _qsa_storage=storage))
+    backing = qsa.QSAIndexBacking(pool, storage.flat.shape, index_dtype, "cpu", page_size, pages)
+    assert backing.flat.data_ptr() == storage.flat.data_ptr()
+    assert all(t.is_contiguous() and t.dtype == torch.uint8 for t in storage.k_scales + storage.v_scales)
+    assert backing.available_size() == pages - 1
+    manager.alloc_exact.side_effect = lambda ids: None
+    assert not backing.acquire([17])
+    assert not backing.leases.live
+    manager.alloc_exact.side_effect = lambda ids: list(ids)
+    assert backing.acquire([16, 17])
+    storage.flat.view(layers, pages, -1)[:, 17].view(torch.uint8).fill_(42)
+    planes = storage.k_scales + storage.v_scales
+    for n, plane in enumerate(planes):
+        plane[17 * page_size:18 * page_size].fill_(n + 7)
+    # Calculate the physical IDs from the real index and scale tensor views,
+    # independently of the lease mapper. Each row may span multiple pages.
+    def physical_ids(page):
+        rows = list(storage.flat.view(layers, pages, -1)[:, page].unbind())
+        rows.extend(plane[page * page_size:(page + 1) * page_size] for plane in planes)
+        physical: set[int] = set()
+        for row in rows:
+            start = row.data_ptr() - storage.raw_pages.data_ptr()
+            physical.update(range(start // storage.physical, (start + row.nbytes - 1) // storage.physical + 1))
+        return physical - manager.permanent_block_ids - {0}
+
+    owned16, owned17 = physical_ids(16), physical_ids(17)
+    assert owned16 & owned17
+    backing.release([16])
+    freed = {p for call in manager.free.call_args_list for p in call.args[0]}
+    assert freed == owned16 - owned17
+    manager.free.reset_mock()
+    assert backing.available_size() == pages - 2
+    assert all(plane[17 * page_size:18 * page_size].eq(n + 7).all() for n, plane in enumerate(planes))
+    assert storage.flat.view(layers, pages, -1)[:, 17].view(torch.uint8).eq(42).all()
+    backing.release([17])
+    manager.free.assert_called_once_with(sorted(owned17))
+    assert backing.available_size() == pages - 1
+    assert not backing.leases.live and not backing.leases.refs
+
+
+@pytest.mark.parametrize("index_width,scale_width", [(16, 4), (12, 5), (80, 3)])
+def test_shrink_counts_distinct_full_pages_across_unequal_planes(monkeypatch, index_width, scale_width):
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.empty(size, dtype=torch.uint8)])
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", 64)
+    layers, pages = 2, 67
+    storage = qsa._QSAStorage((layers, pages * index_width), torch.uint8, "cpu", pages,
+                              scale_shape=(pages, 1, scale_width))
+    planes = [*storage.flat.view(layers, pages, index_width).unbind(), *storage.k_scales, *storage.v_scales]
+    pins = frozenset(storage.padding_pages())
+    leases = SWABacking(Mock(permanent_block_ids=pins - {0}), native_pages=pages * storage.tiles_per_page,
+                        native_page_bytes=storage.tile_bytes, physical_page_bytes=storage.physical,
+                        permanent_pages=pins)
+
+    def backing_pages(page):
+        result: set[int] = set()
+        for plane in planes:
+            row = plane[page]
+            start = row.data_ptr() - storage.raw_pages.data_ptr()
+            result.update(range(start // 64, (start + row.nbytes - 1) // 64 + 1))
+        return result - pins
+
+    live = set(range(1, pages))
+    assert leases.acquire(storage.tiles(live))
+    for removed in (set(), set(range(3, pages, 3)), set(range(2, pages))):
+        leases.release(storage.tiles(removed))
+        live -= removed
+        owners, _ = storage.shrink_geometry(leases)
+        assert owners == Counter(physical for page in live for physical in backing_pages(page))
+
+
+@pytest.mark.parametrize("pages,initial,excess,expected_evictions,expected_steps", [
+    (4097, [1535, 3001], 4, 1, [1]),
+    (32769, list(range(1024, 32768, 1024)), 60, 20, [12, 5, 2, 1]),
+    (32769, [*range(1034, 1046), *range(2048, 32768, 1024), *range(1046, 1056)],
+     60, 32, [12, 12, 5, 2, 1]),
+    (32769, [*range(1034, 1070), *range(2048, 32768, 1024), *range(1070, 1080)],
+     60, 56, [12, 12, 12, 12, 5, 2, 1]),
+])
+def test_fp4_shrink_batches_split_rows(monkeypatch, pages, initial, excess, expected_evictions, expected_steps):
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    physical = 2 << 20
+    api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.empty(size, dtype=torch.uint8)])
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", physical)
+    storage = qsa._QSAStorage((1, pages * 2048), torch.uint8, "cpu", pages, scale_shape=(pages, 1, 4096))
+    pins = frozenset(storage.padding_pages())
+    manager = Mock(permanent_block_ids=pins - {0}, page_size=physical, block_mem_size=physical)
+    leases = SWABacking(manager, native_pages=pages * storage.tiles_per_page, native_page_bytes=storage.tile_bytes,
+                        physical_page_bytes=physical, permanent_pages=pins)
+    victims = list(initial)
+    assert leases.acquire(storage.tiles(victims))
+    target = len(leases.refs) - excess
+    manager.shrink_excess_pages.side_effect = lambda: max(0, len(leases.refs) - target)
+    scheduler = Mock(token_to_kv_pool_allocator=None)
+    scheduler.tree_cache = SimpleNamespace(page_size=64, full_evictable_size=lambda: 64 * len(victims))
+    reclaimer = patches._QsaIndexShrinkReclaimer(scheduler, SimpleNamespace(leases=leases, storage=storage))
+    steps = []
+    while vote := reclaimer.shrink_tokens():
+        count, remainder = divmod(vote, 64)
+        assert not remainder and 0 < count <= len(victims)
+        leases.release(storage.tiles(victims[:count]))
+        del victims[:count]
+        steps.append(count)
+    assert steps == expected_steps, (steps, excess + target - len(leases.refs))
+    assert len(leases.refs) == target
+    assert victims == initial[expected_evictions:]
+    assert leases.live == storage.tiles(victims)
+    if excess == 4:
+        manager.free.assert_called_once_with([1, 6, 7, 15])
 
 
 def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
