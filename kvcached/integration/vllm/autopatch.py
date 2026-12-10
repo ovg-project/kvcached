@@ -23,6 +23,8 @@ from kvcached.integration.vllm.model_runner_v2_028 import (
 from kvcached.integration.vllm.nixl_compat import NixlConnectorPatch
 from kvcached.integration.vllm.patches import (
     VLLM_ALL_RANGE,
+    VLLM_EXTENSIBLE_CONFIG_RANGE,
+    VLLM_MAMBA_TAIL_RANGE,
     VLLM_MRV2_RANGE,
     VLLM_V8_RANGE,
     VLLM_V9_PLUS_RANGE,
@@ -63,7 +65,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
 
     patch_manager.register_patches_with_versions(
         [
-            (ExtensibleKVConfigPatch(), ">=0.34.0.dev0,<0.35.0.dev0 || 0.35.0rc0"),
+            (ExtensibleKVConfigPatch(), VLLM_EXTENSIBLE_CONFIG_RANGE),
             (NixlConnectorPatch(), VLLM_ALL_RANGE),
             (ElasticBlockPoolPatch(), VLLM_ALL_RANGE),
             (EngineCorePatch(), VLLM_ALL_RANGE),
@@ -80,7 +82,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
             (KVCacheManagerPatch(), VLLM_V8_RANGE),
             (KVCacheManagerAllocateSlotsPatch(), VLLM_ALL_RANGE),
             (SchedulerDemandPatch(), VLLM_V9_PLUS_RANGE),
-            (MambaPartialTailPatch(), ">=0.28.0,<0.35.0.dev0 || 0.35.0rc0"),
+            (MambaPartialTailPatch(), VLLM_MAMBA_TAIL_RANGE),
             (TritonAttentionPatch(), ">=0.9.0,<0.29.0"),
         ]
     )

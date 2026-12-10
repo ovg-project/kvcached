@@ -344,6 +344,8 @@ def test_determine_available_memory_injects_automatic_virtual_budget(
     ("0.30.0", True, False), ("0.31.0", False, False), ("0.31.0", True, False),
     ("0.31.0", True, True), ("0.32.0rc0", True, False),
     ("0.32.0", True, False), ("0.32.0", False, True),
+    ("0.35.0rc1.dev696+g6a80b7463", True, False),
+    ("0.35.0rc1.dev696+g6a80b7463", True, True),
 ])
 def test_worker_preserves_native_profile_context(monkeypatch, patches, version, randomize, fail):
     events: list[object] = []
@@ -375,7 +377,13 @@ def test_worker_preserves_native_profile_context(monkeypatch, patches, version, 
 
     if version != "0.30.0":
         setattr(Worker, "randomize_dummy_inputs", property(lambda self: randomize))
-    worker = _patch_worker(patches, monkeypatch, Worker, version=version, set_current_vllm_config=scope)()
+    if version.startswith("0.35."):
+        setattr(Worker, "_reserve_dbo_workspaces", lambda self: events.append("reserve_dbo"))
+    worker = _patch_worker(
+        patches, monkeypatch, Worker, version=version, set_current_vllm_config=scope,
+        current_platform=types.SimpleNamespace(is_cuda_alike=lambda: True),
+        envs=types.SimpleNamespace(VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=False),
+    )()
     if fail:
         with pytest.raises(RuntimeError, match="profile failed"):
             worker.determine_available_memory()
@@ -386,10 +394,12 @@ def test_worker_preserves_native_profile_context(monkeypatch, patches, version, 
         expected.append(("forward", {}))
     else:
         expected.append(("enter", 20))
-        if version.startswith("0.32."):
+        if version.startswith(("0.32.", "0.35.")):
             expected.append(("enter", worker.vllm_config))
         expected.append(("forward", {"randomize_inputs": randomize}))
-        if version.startswith("0.32."):
+        if version.startswith("0.35.") and not fail:
+            expected.append("reserve_dbo")
+        if version.startswith(("0.32.", "0.35.")):
             expected.append(("exit", worker.vllm_config))
         expected.append(("exit", 20))
     assert events == (expected if fail else [*expected, "profile_exit"])

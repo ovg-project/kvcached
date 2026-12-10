@@ -9,7 +9,8 @@ from typing import Any
 _MISSING = object()
 _REQUEST_MAPS = (
     "num_cached_block", "_partial_hit_reqs", "last_state_block_idx",
-    "_producer_partial_tail_reqs", "_num_checkpoint_blocks", "_req_hit",
+    "_producer_partial_tail_reqs", "_num_checkpoint_blocks", "_req_hit", "_req_tip",
+    "_pending_prefill_checkpoints", "_mid_block_states",
 )
 _APPEND_LISTS = (
     "new_block_ids", "_pending_cow_copies", "_pending_partial_tail_offloads",
@@ -30,6 +31,10 @@ class _GroupState:
             name: getattr(manager, name).get(request_id, _MISSING)
             for name in _REQUEST_MAPS if hasattr(manager, name)
         }
+        mid_blocks = self.maps.get("_mid_block_states", _MISSING)
+        if mid_blocks is not _MISSING:
+            self.maps["_mid_block_states"] = mid_blocks.copy()
+        self.new_boundary_hashes: list[Any] = []
         self.lengths = {
             name: len(getattr(manager, name))
             for name in _APPEND_LISTS if hasattr(manager, name)
@@ -63,6 +68,17 @@ class _GroupState:
         by_id = {block.block_id: block for block in held}
         released = [by_id[bid] for bid, count in (owned - wanted).items()
                     for _ in range(count)]
+
+        # Native Mamba checkpoints own a reference outside the request table.
+        # Invalidate an unwritten checkpoint before its block can be recached.
+        pending = getattr(manager, "_pending_prefill_checkpoints", {}).get(request_id)
+        prior = self.maps.get("_pending_prefill_checkpoints", _MISSING)
+        if pending is not None and (prior is _MISSING or pending[1] is not prior[1]):
+            checkpoint = pending[1]
+            manager.block_pool._maybe_evict_cached_block(checkpoint)
+            released.append(checkpoint)
+        for block_hash in self.new_boundary_hashes:
+            manager.cached_blocks_this_step.discard(block_hash)
 
         for source, destination in copies:
             if source is self.producer_source:
@@ -118,6 +134,20 @@ class AllocationAttempt:
         for name in ("allocate_new_computed_blocks", "allocate_new_blocks"):
             original = getattr(coordinator, name)
             setattr(coordinator, name, self._wrap(original))
+        for index, manager in enumerate(coordinator.single_type_managers):
+            record = getattr(manager, "_record_cached_boundary", None)
+            if record is not None:
+                manager._record_cached_boundary = self._wrap_boundary(record, index)
+
+    def _wrap_boundary(self, record: Any, index: int) -> Any:
+        @wraps(record)
+        def remember(request_id: str, block: Any) -> Any:
+            if self.groups and self.request_id == request_id:
+                group = self.groups[index]
+                if block.block_hash not in group.manager.cached_blocks_this_step:
+                    group.new_boundary_hashes.append(block.block_hash)
+            return record(request_id, block)
+        return remember
 
     def _wrap(self, original: Any) -> Any:
         @wraps(original)

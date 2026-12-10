@@ -23,8 +23,6 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
-from packaging.specifiers import Specifier
-
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
@@ -55,6 +53,11 @@ if TYPE_CHECKING:
 
 
 logger = get_kvcached_logger()
+
+
+def _uses_qsa(config: Any) -> bool:
+    text = getattr(getattr(config, "model_config", None), "hf_text_config", None)
+    return bool(getattr(text, "indexer_compress_ratio", None))
 
 
 def _worker_physical_release_barrier(worker: Any) -> bool:
@@ -439,8 +442,15 @@ VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.17.0,<0.35.0.dev0 || 0.35.0rc0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.35.0.dev0 || 0.35.0rc0"  # MRV2/native-cache adapter compatibility window
+# Qwen4 MoE merge and SM120 NVFP4 qualification builds. Keep rc0 local builds.
+VLLM_NATIVE_GROUP_BUILDS = (
+    "0.35.0rc1.dev267+g937ab3837 || 0.35.0rc1.dev696+g6a80b7463 || 0.35.0rc0"
+)
+VLLM_ALL_RANGE = f">=0.17.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_MRV2_RANGE = f">=0.29.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_MAMBA_TAIL_RANGE = f">=0.28.0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_EXTENSIBLE_CONFIG_RANGE = f">=0.34.0.dev0,<0.35.0.dev0 || {VLLM_NATIVE_GROUP_BUILDS}"
+VLLM_MANAGER_GROUP_VERSION = VersionRange(VLLM_NATIVE_GROUP_BUILDS)
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -549,7 +559,7 @@ def _get_max_cached_blocks(block_size: int, num_kv_cache_groups: int = 1) -> int
     Returns -1 (unlimited) when MAX_CACHED_TOKENS < 0.
     Returns 0  (disabled — evict on free) when MAX_CACHED_TOKENS == 0.
     Otherwise returns ``max(1, MAX_CACHED_TOKENS // block_size)`` times the
-    number of KV cache groups: every group holds its own blocks for the same
+    number of cacheable KV groups: each group holds its own blocks for the same
     cached tokens, and all of them count against one pool-wide cap.
 
     The floor matters: a *positive* ``MAX_CACHED_TOKENS`` smaller than
@@ -741,6 +751,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 hash_block_size: Optional[int] = None,
                 num_kv_cache_groups: int = 1,
                 num_hash_lookahead_tokens: int = 0,
+                mrv2_geometry=None,
             ) -> None:
                 assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
                 self.enable_prefix_cache = enable_caching
@@ -757,6 +768,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         "Elastic KV cache events require vLLM 0.30.x through 0.35.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
+                self._qsa_whole_blocks = (
+                    mrv2_geometry.usable_blocks(num_gpu_blocks)
+                    if mrv2_geometry is not None and mrv2_geometry.has_qsa_ring else None
+                )
                 # Request.block_hashes are computed at hash_block_size, which
                 # can be smaller than a heterogeneous KV group's physical
                 # block_size. Keep this distinct from block_size, which is also
@@ -769,12 +784,16 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self.kv_event_queue = []  # type: ignore[var-annotated]
                 self.kv_block_pool = [KVCacheBlockClass(i) for i in range(num_gpu_blocks)]
 
-                from kvcached.integration.vllm.interfaces import get_kv_cache_manager
+                if self._qsa_whole_blocks is None:
+                    from kvcached.integration.vllm.interfaces import get_kv_cache_manager
 
-                self.kv_cache_manager = get_kv_cache_manager(
-                    num_gpu_blocks, block_size, cell_size, num_layers,
-                    num_kv_buffers=num_kv_buffers,
-                    pool_name="block_pool")
+                    self.kv_cache_manager = get_kv_cache_manager(
+                        num_gpu_blocks, block_size, cell_size, num_layers,
+                        num_kv_buffers=num_kv_buffers, pool_name="block_pool")
+                else:
+                    from kvcached.integration.vllm.model_runner_v2 import create_cache_manager
+
+                    self.kv_cache_manager = create_cache_manager(num_gpu_blocks, mrv2_geometry)
 
                 # Allocate a dedicated null block – a placeholder for skipped
                 # positions (e.g. sliding-window / chunked-local attention).
@@ -1274,7 +1293,8 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 manager.post_demand(manager.demand_pages(need))
 
             def get_usage(self) -> float:
-                return 1.0 - (self.get_num_free_blocks() / self.num_gpu_blocks)
+                capacity = self.num_gpu_blocks if self._qsa_whole_blocks is None else self._qsa_whole_blocks - 1
+                return 1.0 - (self.get_num_free_blocks() / capacity)
 
             def take_events(
                 self,
@@ -1342,7 +1362,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
-        if detected_version and Specifier("==0.35.0rc0").contains(detected_version):
+        if detected_version and VLLM_MANAGER_GROUP_VERSION.contains(detected_version):
             make_scheduler_config = engine_mod.generate_scheduler_kv_cache_config
 
             @wraps(make_scheduler_config)
@@ -1354,6 +1374,36 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 return make_scheduler_config(kv_cache_configs)
 
             setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
+
+            planner = engine_mod.get_kv_cache_configs
+            from kvcached.integration.vllm.model_runner_v2 import has_request_local_ring
+
+            @wraps(planner)
+            def plan_caches(vllm_config, *args, **kwargs):
+                configs = planner(vllm_config, *args, **kwargs)
+                if enable_kvcached() and configs and has_request_local_ring(configs[0]):
+                    from kvcached.integration.vllm.model_runner_v2 import validate_qsa_cache_plan
+
+                    validate_qsa_cache_plan(vllm_config, configs)
+                return configs
+
+            setattr(engine_mod, "get_kv_cache_configs", plan_caches)
+
+            report = getattr(engine_mod, "update_kv_cache_capacity", None)
+            if report is not None:
+                @wraps(report)
+                def report_capacity(vllm_config, kv_cache_config):
+                    if enable_kvcached() and has_request_local_ring(kv_cache_config):
+                        from dataclasses import replace
+
+                        from kvcached.integration.vllm.model_runner_v2 import cache_geometry
+
+                        usable = cache_geometry(kv_cache_config).usable_blocks(kv_cache_config.num_blocks)
+                        kv_cache_config = replace(kv_cache_config, num_blocks=usable - 1)
+                    return report(vllm_config, kv_cache_config)
+
+                setattr(engine_mod, "update_kv_cache_capacity", report_capacity)
+
 
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
@@ -2108,6 +2158,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 logger.info("Prefix caching enabled for kvcached")
 
             kv_cache_config = getattr(self, "kv_cache_config")
+            geometry = None
 
             groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
             retention_groups = _count_prefix_cacheable_groups(groups)
@@ -2182,6 +2233,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 hash_block_size=hash_block_size,
                 num_hash_lookahead_tokens=getattr(native_pool, "num_hash_lookahead_tokens", 0),
                 num_kv_cache_groups=retention_groups,
+                mrv2_geometry=geometry,
             )
             for manager in self.single_type_managers:
                 manager.block_pool = self.block_pool
@@ -3311,6 +3363,9 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                         )
                         with self._scoped_allocator_max_split(max_split_size_mb=20), config_scope:
                             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+                            reserve_workspaces = getattr(self, "_reserve_dbo_workspaces", None)
+                            if reserve_workspaces is not None:
+                                reserve_workspaces()
                     else:
                         self.model_runner.profile_run()
 
@@ -3457,12 +3512,16 @@ class HybridBlockSizeAlignPatch(VersionAwarePatch, BasePatch):
         if self._is_already_patched(original):
             return True
         logger = self.logger
+        native_groups = self.detected_version and VLLM_MANAGER_GROUP_VERSION.contains(self.detected_version)
 
         @wraps(original)
         def align_hybrid_block_size(cls, vllm_config, *args: Any, **kwargs: Any):
             result = original(cls, vllm_config, *args, **kwargs)
             if enable_kvcached():
-                _align_block_size_to_kvcached_page(vllm_config.cache_config, logger)
+                # QSA packs more than main K/V and constrains the token block
+                # by its raw-key ring. Preserve the block chosen by vLLM.
+                if not (native_groups and _uses_qsa(vllm_config)):
+                    _align_block_size_to_kvcached_page(vllm_config.cache_config, logger)
             return result
 
         self._mark_as_patched(align_hybrid_block_size)
@@ -3490,7 +3549,7 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.35.0.dev0 || 0.35.0rc0").contains(self.detected_version or "0"):
+        if not VersionRange(VLLM_MAMBA_TAIL_RANGE).contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
@@ -3833,10 +3892,15 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
             self.logger.debug("KVCacheManager.allocate_slots already patched")
             return True
 
+        if self.detected_version and VLLM_MANAGER_GROUP_VERSION.contains(self.detected_version):
+            from kvcached.integration.vllm.model_runner_v2 import patch_qsa_watermark
+
+            patch_qsa_watermark(KVCacheManager)
+
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.35.0.dev0 || 0.35.0rc0").contains(self.detected_version)
+            VLLM_MAMBA_TAIL_RANGE).contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
