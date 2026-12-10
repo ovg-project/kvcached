@@ -98,7 +98,9 @@ def _cache_specs(groups):
 
 def has_qsa_ring(config) -> bool:
     groups = config.kv_cache_groups
-    if groups and hasattr(groups[0], "manager_config"):
+    if not groups:
+        return False
+    if hasattr(groups[0], "manager_config"):
         from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
         return any(group.manager_cls is CircularBufferManager for group in groups)

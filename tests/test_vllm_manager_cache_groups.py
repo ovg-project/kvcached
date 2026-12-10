@@ -28,6 +28,23 @@ def _engine(layout):
     return SimpleNamespace(cache_config=cache, attention_config=SimpleNamespace(hisparse_config=None))
 
 
+def test_attention_free_plan_passes_through_qsa_hook(monkeypatch):
+    from kvcached.integration.vllm import patches
+
+    engine = _engine(KVCacheLayout.BLNHC)
+    plan = planning.get_kv_cache_config_from_groups(engine, [], 1)
+    hooks = SimpleNamespace(
+        EngineCore=type("EngineCore", (), {}),
+        get_kv_cache_configs=lambda *args: [plan],
+        generate_scheduler_kv_cache_config=lambda configs: configs[0],
+    )
+    patch = patches.EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patch.patch_engine_init(hooks)
+    assert hooks.get_kv_cache_configs(engine)[0] is plan
+
+
 @pytest.mark.parametrize("contiguous", [True, False])
 def test_projected_group_uses_only_its_stage_storage(monkeypatch, contiguous):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", contiguous)

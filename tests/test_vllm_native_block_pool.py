@@ -108,13 +108,15 @@ def request():
 
 
 def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_factory, monkeypatch):
-    if not distribution_version("vllm").startswith(("0.29.", "0.30.")):
-        pytest.skip("requires QSA Model Runner V2")
     from vllm.v1.core import kv_cache_manager
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from kvcached.integration.version_utils import VersionRange
     from kvcached.integration.vllm.model_runner_v2 import CacheGeometry
-    from kvcached.integration.vllm.patches import KVCacheManagerAllocateSlotsPatch
+    from kvcached.integration.vllm.patches import VLLM_MRV2_RANGE, KVCacheManagerAllocateSlotsPatch
+
+    if not VersionRange(VLLM_MRV2_RANGE).contains(distribution_version("vllm")):
+        pytest.skip("requires the QSA Model Runner V2 adapter")
 
     geometry = CacheGeometry(1024, 1_081_344, 2, 4 * 1024**2, has_qsa_ring=True)
     pool, physical = native_pool_factory(size=128, geometry=geometry)
