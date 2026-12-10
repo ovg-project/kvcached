@@ -138,6 +138,7 @@ class KVCacheManager:
     # The initializer may reenter resize while reserving the null block; it
     # cannot wait for the completion event it is responsible for publishing.
     _post_init_thread_id: Optional[int] = None
+    _defer_initial_preallocation = False
     _reserve_padding_together = False
     # Cached get_avail_physical_pages() result + its monotonic timestamp.
     # Class-level defaults keep the no-__init__ test-stub pattern
@@ -180,6 +181,8 @@ class KVCacheManager:
         permanent_block_ids: tuple[int, ...] = (),
         enable_page_prealloc: Optional[bool] = None,
         defer_prealloc_until_bound: bool = False,
+        contiguous_layout: Optional[bool] = None,
+        defer_initial_preallocation: bool = False,
         *,
         reserve_padding_together: bool = False,
     ):
@@ -213,6 +216,8 @@ class KVCacheManager:
                 ``max_block_id``, it defaults to that ID bound.
             max_block_id: Optional exclusive bound on block IDs returned from
                 backing pages. SGLang Mamba slots use it to hide padding IDs.
+            defer_initial_preallocation: The caller starts optional reserves
+                after all sibling pools have mapped their mandatory pages.
             reserve_padding_together: Retry the null and permanent pages as one
                 claim when this pool owns all of the engine's startup padding.
         """
@@ -241,6 +246,8 @@ class KVCacheManager:
         self.block_mem_size = block_size * cell_size
         self.num_layers = num_layers
         self.num_kv_buffers = num_kv_buffers
+        if contiguous_layout is None:
+            contiguous_layout = CONTIGUOUS_LAYOUT
         self.reserve_null_block = reserve_null_block
         self.group_id = group_id
         self._pool_name = pool_name
@@ -251,6 +258,7 @@ class KVCacheManager:
         self._lifecycle = LifecycleState(
             f"{pool_name}:group{group_id}" if pool_name else f"group{group_id}")
         self.defer_physical_release = defer_physical_release
+        self._defer_initial_preallocation = defer_initial_preallocation
         self.physical_release_barrier: Optional[Callable[[], None]] = None
         self._physical_release_epoch = 0
         self._retired_pages: List[tuple[int, List[int]]] = []
@@ -319,7 +327,7 @@ class KVCacheManager:
             self.world_size,
             pp_rank=self.pp_rank,
             async_sched=async_sched,
-            contiguous_layout=CONTIGUOUS_LAYOUT,
+            contiguous_layout=contiguous_layout,
             enable_page_prealloc=PAGE_PREALLOC_ENABLED if enable_page_prealloc is None else enable_page_prealloc,
             num_kv_buffers=self.num_kv_buffers,
             group_id=self.group_id,
@@ -385,7 +393,7 @@ class KVCacheManager:
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
                 offset_stride = self.page_size
-                if CONTIGUOUS_LAYOUT:
+                if contiguous_layout:
                     offset_stride *= self.num_layers * self.num_kv_buffers
 
                 # Wrap Python functions to match C++ callback signature
@@ -542,7 +550,8 @@ class KVCacheManager:
                 with self._lock:
                     if self._alloc_exact_impl(sorted(pins), apply_resize=False) is None:
                         raise RuntimeError("Cannot back permanent state pages during initialization")
-            if not self._shutdown_requested.is_set() and not getattr(self, "_defer_prealloc_until_bound", False):
+            if (not self._shutdown_requested.is_set() and not self._defer_initial_preallocation
+                    and not getattr(self, "_defer_prealloc_until_bound", False)):
                 self.page_allocator.start_prealloc_thread()
         except Exception as e:
             self._record_operation_error(
@@ -1553,14 +1562,18 @@ class KVCacheManager:
                         # cached value so available_size() re-reads the driver.
                         self._avail_physical_pages_cache = None
                         self.target_num_pages = None
+                        self._refused_shrink_target = None
                         control = getattr(self, "_runtime_control", None)
                         if control is not None:
                             control.acknowledge()
                     else:
-                        logger.warning(
-                            "shrink to %d pages refused by allocator "
-                            "(in-use pages above target); keeping shrink pending",
-                            self.target_num_pages)
+                        # A pending shrink may retry many times. Warn once per target.
+                        if getattr(self, "_refused_shrink_target", None) != self.target_num_pages:
+                            logger.warning(
+                                "shrink to %d pages refused by allocator "
+                                "(in-use pages above target); keeping shrink pending",
+                                self.target_num_pages)
+                        self._refused_shrink_target = self.target_num_pages
 
     @synchronized
     def capture_physical_release_marker(self) -> int:
