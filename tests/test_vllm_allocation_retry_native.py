@@ -31,7 +31,10 @@ def manager_factory(monkeypatch, request, native_pool_factory):  # noqa: F811
 
     monkeypatch.setattr(single_type.MambaManager, "_cache_partial_tail_block",
                         single_type.MambaManager._cache_partial_tail_block)
-    assert patches.MambaPartialTailPatch().apply(single_type)
+    from packaging.version import Version
+
+    needs_tail_patch = Version(vllm.__version__).release < (0, 32)
+    assert patches.MambaPartialTailPatch().apply(single_type) == needs_tail_patch
 
     def make(*, caching=True, mamba_first=False, speculative=0):
         attention = FullAttentionSpec(
