@@ -18,6 +18,7 @@ if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.",
     pytest.skip("requires the vLLM 0.29–0.34 view contract", allow_module_level=True)
 
 import torch
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.kv_cache_interface import (
     CrossAttentionSpec,
@@ -34,6 +35,11 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
 
 from kvcached.integration.vllm import model_runner_v2 as adapter
+
+if hasattr(kv_cache_utils, "get_kv_cache_configs"):
+    planning = kv_cache_utils
+else:
+    from vllm.v1.core import kv_cache_planning as planning
 
 
 def uniform_config(contiguous):
@@ -562,19 +568,20 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
         QSACompressedKeyCache,
         QSAKeyStateCache,
     )
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
     engine = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(block_size=tokens, num_gpu_blocks_override=num_blocks,
                                            prefix_cache_retention_interval=None,
                                            get_resolved_kv_cache_layout=lambda: layout),
         model_config=types.SimpleNamespace(max_model_len=1, original_max_model_len=1),
         device_config=types.SimpleNamespace(device_type="cuda"),
-        parallel_config=types.SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        parallel_config=types.SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1,
+                                              prefill_context_parallel_size=1),
         scheduler_config=types.SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
         attention_config=types.SimpleNamespace(hisparse_config=None),
         speculative_config=None,
         num_speculative_tokens=draft_tokens,
+        num_prefill_lookahead_tokens=draft_tokens,
     )
     kwargs = dict(head_size=128, dtype=torch.bfloat16, compress_ratio=4,
                   cache_config=engine.cache_config, vllm_config=engine)
@@ -586,8 +593,8 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
                                   dtype=torch.bfloat16),
         "index": index.get_kv_cache_spec(engine),
     }
-    groups = get_kv_cache_groups(engine, specs)
-    config = get_kv_cache_config_from_groups(engine, groups, available_memory=16 * 1024**2)
+    groups = planning.get_kv_cache_groups(engine, specs)
+    config = planning.get_kv_cache_config_from_groups(engine, groups, available_memory=16 * 1024**2)
     return engine, specs, config, ring, index
 
 
@@ -596,7 +603,6 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
     (64, 0, 4, 2), (64, 2, 8, 2), (1024, 0, 4, 4), (1104, 6, 12, 4),
 ])
 def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens, ring_slots, page_mib):
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
     from vllm.v1.worker.utils import allocate_kv_cache as allocate_native
 
     layout = KVCacheLayout[layout]
@@ -614,8 +620,8 @@ def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens
     assert geometry.block_size == tokens
     assert geometry.physical_page_size == page_mib * 1024**2
     other_specs = {**specs, "main": dataclasses.replace(specs["main"], num_kv_heads=1)}
-    other_groups = get_kv_cache_groups(engine, other_specs)
-    other = get_kv_cache_config_from_groups(engine, other_groups, available_memory=16 * 1024**2)
+    other_groups = planning.get_kv_cache_groups(engine, other_specs)
+    other = planning.get_kv_cache_config_from_groups(engine, other_groups, available_memory=16 * 1024**2)
     with pytest.raises(adapter.KVCachedConfigError, match="different block-to-page mappings"):
         adapter.validate_qsa_cache_plan(engine, [config, other])
 
@@ -673,7 +679,7 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     engine, specs, config, _, _ = make_qsa_plan(KVCacheLayout.BLNHC, 1024, 0, 128)
     hooks = types.SimpleNamespace(
         EngineCore=type("EngineCore", (), {}),
-        get_kv_cache_configs=kv_cache_utils.get_kv_cache_configs,
+        get_kv_cache_configs=planning.get_kv_cache_configs,
         update_kv_cache_capacity=kv_cache_utils.update_kv_cache_capacity,
     )
     patch = patches.EngineCorePatch()
@@ -688,7 +694,9 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     limit = 94 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
     args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    assert kv_cache_utils.get_kv_cache_configs(*args)[0].num_blocks == 128
+    if planning is not kv_cache_utils:
+        args += (planning.get_kv_cache_groups(engine, specs),)
+    assert planning.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
     engine.model_config.original_max_model_len = -1
