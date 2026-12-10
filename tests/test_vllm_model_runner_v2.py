@@ -6,6 +6,7 @@
 import copy
 import dataclasses
 import importlib.metadata
+import inspect
 import logging
 import sys
 import types
@@ -39,7 +40,7 @@ from kvcached.integration.vllm import model_runner_v2 as adapter
 if hasattr(kv_cache_utils, "get_kv_cache_configs"):
     planning = kv_cache_utils
 else:
-    from vllm.v1.core import kv_cache_planning as planning
+    planning = importlib.import_module("vllm.v1.core.kv_cache_planning")
 
 
 def uniform_config(contiguous):
@@ -186,9 +187,7 @@ def plan_three_blocks(layout_name, groups):
         from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
         return DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 3)
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
-
-    return get_kv_cache_config_from_groups(config, groups, available_memory=384)
+    return planning.get_kv_cache_config_from_groups(config, groups, available_memory=384)
 
 
 def mixed_config(layout_name):
@@ -611,9 +610,10 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     # One null and one request-private ring leave 94 token blocks.
     limit = 94 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
-    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    if planning is not kv_cache_utils:
-        args += (planning.get_kv_cache_groups(engine, specs),)
+    group_args = (planning.get_kv_cache_groups(engine, specs),) if (
+        "global_kv_cache_groups" in inspect.signature(planning.get_kv_cache_configs).parameters
+    ) else ()
+    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes], *group_args)
     assert planning.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
