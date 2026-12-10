@@ -564,12 +564,20 @@ def test_mla_storage_block_size_overrides_kernel_block(monkeypatch):
 
 
 def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
-    from vllm.models.qwen4_exp.common.qsa_cache import (
-        QSACompressedKeyCache,
-        QSAKeyStateCache,
-    )
+    if importlib.util.find_spec("vllm.models.qwen4_exp.common.qsa_indexer"):
+        from vllm.models.qwen4_exp.common.qsa_indexer import (
+            QSACompressedKeyCache,
+            QSARawKeyCache,
+        )
+    else:
+        from vllm.models.qwen4_exp.common.qsa_cache import (
+            QSACompressedKeyCache,
+            QSAKeyStateCache as QSARawKeyCache,
+        )
+
     engine = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(block_size=tokens, num_gpu_blocks_override=num_blocks,
+                                           enable_extensible_kv_cache=False,
                                            prefix_cache_retention_interval=None,
                                            get_resolved_kv_cache_layout=lambda: layout),
         model_config=types.SimpleNamespace(max_model_len=1, original_max_model_len=1),
@@ -585,7 +593,7 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
     )
     kwargs = dict(head_size=128, dtype=torch.bfloat16, compress_ratio=4,
                   cache_config=engine.cache_config, vllm_config=engine)
-    ring = QSAKeyStateCache(prefix="ring", cache_rope_positions=True, **kwargs)
+    ring = QSARawKeyCache(prefix="ring", cache_rope_positions=True, **kwargs)
     index = QSACompressedKeyCache(prefix="index", **kwargs)
     specs = {
         "ring": ring.get_kv_cache_spec(engine),

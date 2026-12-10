@@ -234,11 +234,14 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
     if vllm_config.model_config.original_max_model_len == -1:
         planner._auto_fit_max_model_len(*sizing_args, groups, budgets)
     else:
+        more_memory_hint = getattr(planner, "_more_kv_cache_memory_hint", None)
+        hint = {"hint": more_memory_hint(vllm_config)} if more_memory_hint else {}
         for worker_groups, budget in zip(groups, budgets):
             planner._check_enough_kv_cache_memory(
                 budget, partial(planner._max_memory_usage_bytes_from_groups, *sizing_args, worker_groups),
                 vllm_config.model_config.max_model_len,
                 partial(planner._estimate_max_model_len_from_groups, *sizing_args, worker_groups),
+                **hint,
             )
 
 
