@@ -22,7 +22,6 @@ from kvcached.integration.vllm.model_runner_v2_028 import (
 )
 from kvcached.integration.vllm.nixl_compat import NixlConnectorPatch
 from kvcached.integration.vllm.patches import (
-    VLLM_028_PLUS_RANGE,
     VLLM_ALL_RANGE,
     VLLM_EXTENSIBLE_KV_RANGE,
     VLLM_MRV2_RANGE,
