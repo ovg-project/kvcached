@@ -16,6 +16,8 @@ import time
 import types
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
+from copy import copy
 from functools import wraps
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
@@ -409,9 +411,9 @@ def _reshape_mamba_contiguous(
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.20.0,<0.32.0.dev0"
+VLLM_ALL_RANGE = ">=0.20.0,<0.33.0.dev0"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.32.0.dev0"  # MRV2/native-cache adapter compatibility window
+VLLM_MRV2_RANGE = ">=0.29.0,<0.33.0.dev0"  # MRV2/native-cache adapter compatibility window
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -653,7 +655,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         native_kv_events = bool(
             self.detected_version
-            and VersionRange(">=0.30.0,<0.32.0.dev0").contains(self.detected_version)
+            and VersionRange(">=0.30.0,<0.33.0.dev0").contains(self.detected_version)
         )
 
         class ElasticBlockPool(BlockPool):  # type: ignore
@@ -686,7 +688,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 if enable_kv_cache_events and not native_kv_events:
                     raise KVCachedConfigError(
-                        "Elastic KV cache events require vLLM 0.30.x or 0.31.x")
+                        "Elastic KV cache events require vLLM 0.30.x through 0.32.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
                 self._qsa_allocatable_blocks = (
@@ -1191,7 +1193,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.32.0.dev0").contains(self.detected_version):
+        if self.detected_version and VersionRange(">=0.26.0,<0.33.0.dev0").contains(self.detected_version):
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
@@ -1268,11 +1270,11 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
                 block_bytes = getattr(kv_cache_utils, "_get_kv_cache_bytes_per_block", None)
                 if block_bytes is not None and not self._is_already_patched(block_bytes, "packed_dsa"):
-                    from kvcached.integration.vllm.model_runner_v2 import packed_dsa_block_bytes
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        with_packed_dsa_block_bytes,
+                    )
 
-                    @wraps(block_bytes)
-                    def aligned_block_bytes(kv_cache_groups):
-                        return packed_dsa_block_bytes(kv_cache_groups, block_bytes(kv_cache_groups))
+                    aligned_block_bytes = with_packed_dsa_block_bytes(block_bytes)
 
                     self._mark_as_patched(aligned_block_bytes, "packed_dsa")
                     kv_cache_utils._get_kv_cache_bytes_per_block = aligned_block_bytes
@@ -2901,13 +2903,19 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
 
             logger = self.logger
 
-            def _patched_request_memory(init_snapshot: Any, cache_config: Any) -> int:
+            @wraps(original_request_memory)
+            def _patched_request_memory(
+                init_snapshot: Any, cache_config: Any, *args: Any, **kwargs: Any
+            ) -> int:
                 if not enable_kvcached():
-                    return int(original_request_memory(init_snapshot, cache_config))
+                    return int(original_request_memory(init_snapshot, cache_config, *args, **kwargs))
 
-                requested_memory = _get_virtual_kv_capacity_bytes(
-                    init_snapshot, cache_config
-                )
+                # Let vLLM deduct externally held weights and validate the budget.
+                # Only its free-memory check needs the virtual view of the device.
+                virtual_snapshot = copy(init_snapshot)
+                virtual_snapshot.free_memory = virtual_snapshot.total_memory
+                requested_memory = int(original_request_memory(
+                    virtual_snapshot, cache_config, *args, **kwargs))
                 if int(init_snapshot.free_memory) < requested_memory:
                     logger.warning(
                         "Ignoring vLLM's whole-device startup memory guard "
@@ -3025,6 +3033,7 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
 
         logger = self.logger
         use_dp_profile_inputs = hasattr(Worker, "randomize_dummy_inputs")
+        profile_with_config = VersionRange(">=0.32.0.dev0").contains(self.detected_version or "0")
 
         @torch.inference_mode()
         def _patched_determine_available_memory(
@@ -3056,7 +3065,11 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
             ) as profile_result:
                 if use_dp_profile_inputs:
                     # Restore the allocator limit before sampling the peak.
-                    with self._scoped_allocator_max_split(max_split_size_mb=20):
+                    config_scope = (
+                        gpuworker_mod.set_current_vllm_config(self.vllm_config)
+                        if profile_with_config else nullcontext()
+                    )
+                    with self._scoped_allocator_max_split(max_split_size_mb=20), config_scope:
                         self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
                 else:
                     self.model_runner.profile_run()
@@ -3233,11 +3246,13 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     target_module = "vllm.v1.core.single_type_kv_cache_manager"
     target_class = "MambaManager"
     patch_name = "mamba_partial_tail"
+    # From 0.32 the native reusable checkpoint precedes the prompt end.
+    supported_versions = ">=0.28.0,<0.32.0.dev0"
 
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not VersionRange(">=0.28.0,<0.32.0.dev0").contains(self.detected_version or "0"):
+        if not VersionRange(self.supported_versions).contains(self.detected_version or "0"):
             return False
         manager = self._get_target_class(target_module)
         original = getattr(manager, "_cache_partial_tail_block", None)
@@ -3593,7 +3608,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.32.0.dev0").contains(self.detected_version)
+            ">=0.28.0,<0.33.0.dev0").contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():

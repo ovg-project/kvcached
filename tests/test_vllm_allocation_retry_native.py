@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Run separately with real vLLM 0.28-0.31, not the CPU import stubs."""
+"""Run separately with real vLLM 0.28-0.32, not the CPU import stubs."""
 
 from types import SimpleNamespace
 
@@ -11,8 +11,8 @@ from test_vllm_native_block_pool import native_pool_factory  # noqa: F401
 @pytest.fixture(params=["native", "elastic"])
 def manager_factory(monkeypatch, request, native_pool_factory):  # noqa: F811
     vllm = pytest.importorskip("vllm")
-    if not isinstance(vllm.__version__, str) or not vllm.__version__.startswith(("0.28.", "0.29.", "0.30.", "0.31.")):
-        pytest.skip("Requires native vLLM 0.28 through 0.31")
+    if not isinstance(vllm.__version__, str) or not vllm.__version__.startswith(("0.28.", "0.29.", "0.30.", "0.31.", "0.32.")):
+        pytest.skip("Requires native vLLM 0.28 through 0.32")
     import torch
     from vllm.v1.core import kv_cache_manager as native
     from vllm.v1.kv_cache_interface import (
@@ -31,7 +31,10 @@ def manager_factory(monkeypatch, request, native_pool_factory):  # noqa: F811
 
     monkeypatch.setattr(single_type.MambaManager, "_cache_partial_tail_block",
                         single_type.MambaManager._cache_partial_tail_block)
-    assert patches.MambaPartialTailPatch().apply(single_type)
+    from packaging.version import Version
+
+    needs_tail_patch = Version(vllm.__version__).release < (0, 32)
+    assert patches.MambaPartialTailPatch().apply(single_type) == needs_tail_patch
 
     def make(*, caching=True, mamba_first=False, speculative=0):
         attention = FullAttentionSpec(
@@ -156,7 +159,7 @@ def test_running_producer_hashes_and_handoff_restored(manager_factory, monkeypat
     group._partial_hit_reqs[req.request_id] = (0, source)
     # vLLM 0.30 records the producer tail as (block, tokens), 0.28/0.29 as tokens.
     import vllm
-    tail = (source, 8) if vllm.__version__.startswith(("0.30.", "0.31.")) else 8
+    tail = (source, 8) if vllm.__version__.startswith(("0.30.", "0.31.", "0.32.")) else 8
     group._producer_partial_tail_reqs[req.request_id] = tail
     original_aliases = set(pool.cached_block_hashes_by_block[source.block_id])
     refs = [b.ref_cnt for b in pool.blocks]
@@ -225,29 +228,59 @@ def test_external_computed_blocks_survive_repeated_admission_miss(
                                   delay_cache_blocks=True) is not None
 
 
-@pytest.mark.parametrize("prompt_tokens", [8, 12, 24])
-def test_async_decode_does_not_republish_producer_boundary(manager_factory, prompt_tokens):
+@pytest.mark.parametrize("boundary", [8, 12, 24])
+def test_async_decode_does_not_republish_producer_boundary(manager_factory, boundary):
+    import vllm
+    from packaging.version import Version
     from vllm.v1.request import RequestStatus
 
     manager = manager_factory(mamba_first=True)
     req = request()
-    req.num_prompt_tokens = req.num_tokens = prompt_tokens
+    # 0.32 recomputes the final prompt token on replay, so the reusable
+    # boundary is the end of a prefill chunk. Older runners publish prompt end.
+    chunked = Version(vllm.__version__).release >= (0, 32)
+    req.num_prompt_tokens = req.num_tokens = boundary + int(chunked)
     group = manager.coordinator.single_type_managers[0]
-    assert manager.allocate_slots(req, prompt_tokens) is not None
+    assert manager.allocate_slots(req, boundary) is not None
     req.status = RequestStatus.RUNNING
-    req.num_computed_tokens = req.num_in_flight_tokens = prompt_tokens
+    req.num_computed_tokens = req.num_in_flight_tokens = boundary
     assert manager.allocate_slots(req, 1) is not None
     [(source, checkpoint)] = group.take_pending_cow_copies()
-    assert checkpoint.block_hash_num_tokens == prompt_tokens
+    assert checkpoint.block_hash_num_tokens == boundary
     assert manager.block_pool.get_cached_block(
-        req.block_hashes[prompt_tokens // 4 - 1], [0]) == [checkpoint]
+        req.block_hashes[boundary // 4 - 1], [0]) == [checkpoint]
     assert source.block_hash is None
     assert req.request_id not in group._partial_hit_reqs
 
-    req.num_tokens = req.num_computed_tokens = prompt_tokens + 1
+    req.num_computed_tokens = boundary + 1
+    req.num_tokens = req.num_computed_tokens + 1
     req.num_in_flight_tokens = 1
     assert manager.allocate_slots(req, 1) is not None
     assert group.take_pending_cow_copies() == []
+
+
+def test_block_aligned_prompt_end_follows_native_checkpoint_policy(manager_factory):
+    import vllm
+    from vllm.v1.request import RequestStatus
+
+    manager = manager_factory(mamba_first=True)
+    req = request()
+    req.num_prompt_tokens = req.num_tokens = 8
+    group = manager.coordinator.single_type_managers[0]
+    assert manager.allocate_slots(req, 8) is not None
+    req.status = RequestStatus.RUNNING
+    req.num_computed_tokens = req.num_in_flight_tokens = 8
+    assert manager.allocate_slots(req, 1) is not None
+    copies = group.take_pending_cow_copies()
+    # From 0.32 the last prompt token is recomputed on replay. A complete
+    # 8-token prefill does not publish a checkpoint at 8.
+    if vllm.__version__.startswith("0.32."):
+        assert copies == []
+        assert manager.block_pool.get_cached_block(req.block_hashes[1], [0]) is None
+    else:
+        [(source, checkpoint)] = copies
+        assert checkpoint.block_hash_num_tokens == 8
+        assert source.block_hash is None
 
 
 def test_remote_completion_still_registers_first_partial_boundary(manager_factory):
@@ -255,7 +288,7 @@ def test_remote_completion_still_registers_first_partial_boundary(manager_factor
 
     manager = manager_factory(mamba_first=True)
     req = request()
-    req.num_prompt_tokens = req.num_tokens = 8
+    req.num_prompt_tokens = req.num_tokens = 9
     group = manager.coordinator.single_type_managers[0]
     assert manager.allocate_slots(req, 8, delay_cache_blocks=True) is not None
     req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -271,7 +304,7 @@ def test_preempted_producer_can_publish_boundary_again(manager_factory):
 
     manager = manager_factory(mamba_first=True)
     req = request()
-    req.num_prompt_tokens = req.num_tokens = 8
+    req.num_prompt_tokens = req.num_tokens = 9
     group = manager.coordinator.single_type_managers[0]
     assert manager.allocate_slots(req, 8) is not None
     manager.free(req)

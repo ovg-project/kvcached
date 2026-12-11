@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with native vLLM 0.29–0.31 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.32 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.")):
-    pytest.skip("requires the vLLM 0.29–0.31 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.")):
+    pytest.skip("requires the vLLM 0.29–0.32 view contract", allow_module_level=True)
 
 import torch
 from vllm.v1.core.kv_cache_utils import (
@@ -203,7 +203,7 @@ def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, ind
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     original = kv_cache_utils._get_kv_cache_bytes_per_block
     monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
-                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+                        adapter.with_packed_dsa_block_bytes(original))
     monkeypatch.setenv("ENABLE_KVCACHED", "false")
     native = resident_dsa_config(index_layers, mla_layers, mla)
     packed = native.kv_cache_tensors[0].block_stride
@@ -282,7 +282,7 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
     specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
     original = kv_cache_utils._get_kv_cache_bytes_per_block
     monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
-                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+                        adapter.with_packed_dsa_block_bytes(original))
 
     @adapter.with_pipeline_dsa_geometry
     def plan(vllm_config, kv_cache_specs, available_memory):
@@ -694,13 +694,7 @@ def test_rejects_unqualified_attention_types_before_native_allocation(monkeypatc
     assert not captured
 
 
-_HAS_030_FIELDS = (
-    "host_resident" in KVCacheTensor.__dataclass_fields__
-    and "storage_block_size" in MLAAttentionSpec.__dataclass_fields__
-)
-
-
-@pytest.mark.skipif(not _HAS_030_FIELDS, reason="vLLM 0.30 KV tensor and MLA fields")
+@pytest.mark.skipif("host_resident" not in KVCacheTensor.__dataclass_fields__, reason="no host-resident tensors")
 def test_host_resident_tensor_is_rejected(monkeypatch):
     mock_native_allocator(monkeypatch, True)
     config = uniform_config(True)
@@ -709,7 +703,7 @@ def test_host_resident_tensor_is_rejected(monkeypatch):
         adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2])
 
 
-@pytest.mark.skipif(not _HAS_030_FIELDS, reason="vLLM 0.30 KV tensor and MLA fields")
+@pytest.mark.skipif("storage_block_size" not in MLAAttentionSpec.__dataclass_fields__, reason="no MLA storage override")
 def test_mla_storage_block_size_overrides_kernel_block(monkeypatch):
     # Mirrors vLLM 0.30 worker/utils.allocate_kv_cache for storage-sized MLA views.
     mock_native_allocator(monkeypatch, False)

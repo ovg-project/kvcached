@@ -213,6 +213,17 @@ def _packed_pool_count(cells, owners):
     return owners
 
 
+def with_packed_dsa_block_bytes(native):
+    @wraps(native)
+    def aligned(kv_cache_groups, layout=None):
+        if layout is None:
+            return packed_dsa_block_bytes(kv_cache_groups, native(kv_cache_groups))
+        size = native(kv_cache_groups, layout)
+        return packed_dsa_block_bytes(kv_cache_groups, size) if layout.is_block_outermost else size
+
+    return aligned
+
+
 def packed_dsa_block_bytes(groups, native_bytes: int) -> int:
     """Align block-outer FP8 MLA views for kernels that address whole rows."""
     if not CONTIGUOUS_LAYOUT or not enable_kvcached() or len(groups) != 1:
