@@ -171,13 +171,7 @@ bool abort_prepared_map(const std::string &transaction_id,
       transaction_id);
 }
 
-py::dict physical_budget_state(int64_t group_id = 0) {
-  BudgetSnapshot state;
-  {
-    py::gil_scoped_release release;
-    state =
-        FTensorAllocator::global_allocator(group_id)->physical_budget_state();
-  }
+static py::dict budget_dict(const BudgetSnapshot &state) {
   py::dict result;
   result["budget_bytes"] = state.budget_bytes;
   result["charged_bytes"] = state.charged_bytes;
@@ -190,6 +184,31 @@ py::dict physical_budget_state(int64_t group_id = 0) {
   result["sync_dead_owner_recoveries"] = state.sync_dead_owner_recoveries;
   result["watermark_bytes"] = state.watermark_bytes;
   return result;
+}
+
+py::dict physical_budget_state(int64_t group_id = 0) {
+  BudgetSnapshot state;
+  {
+    py::gil_scoped_release release;
+    state =
+        FTensorAllocator::global_allocator(group_id)->physical_budget_state();
+  }
+  return budget_dict(state);
+}
+
+py::object startup_physical_budget_state(int64_t group_id = 0) {
+  std::optional<BudgetSnapshot> state;
+  {
+    py::gil_scoped_release release;
+    state = FTensorAllocator::global_allocator(group_id)
+                ->startup_physical_budget_state();
+  }
+  if (state) {
+    auto result = budget_dict(*state);
+    result["unreflected_bytes"] = state->unreflected_bytes;
+    return result;
+  }
+  return py::none();
 }
 
 void set_kv_demand(uint64_t bytes, int64_t group_id = 0) {
@@ -447,6 +466,7 @@ py::dict control_dict(const InstanceControl &state) {
   result["min_bytes"] = state.min_bytes;
   result["priority"] = state.priority;
   result["headroom_bytes"] = state.headroom_bytes;
+  result["allow_running_reclaim"] = state.allow_running_reclaim;
   result["shortfall_bytes"] = state.shortfall_bytes;
   result["watermark_bytes"] = state.watermark_bytes;
   result["empty_bytes"] = state.empty_bytes;
@@ -553,14 +573,15 @@ py::dict publish_instance_controls(const std::string &path,
                                    std::optional<uint64_t> min_bytes,
                                    std::optional<int64_t> priority,
                                    std::optional<uint64_t> headroom_bytes,
-                                   std::optional<int64_t> retention_tokens) {
+                                   std::optional<int64_t> retention_tokens,
+                                   std::optional<bool> allow_running_reclaim) {
   InstanceControl state;
   {
     py::gil_scoped_release release;
     state = GpuBudget::open_control(path)->publish_control(
         name,
         ControlUpdate{limit_bytes, min_bytes, priority, headroom_bytes,
-                      retention_tokens},
+                      retention_tokens, allow_running_reclaim},
         generation, revision);
   }
   return control_dict(state);
@@ -644,7 +665,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("revision") = py::none(), py::arg("limit_bytes") = py::none(),
         py::arg("min_bytes") = py::none(), py::arg("priority") = py::none(),
         py::arg("headroom_bytes") = py::none(),
-        py::arg("retention_tokens") = py::none());
+        py::arg("retention_tokens") = py::none(),
+        py::arg("allow_running_reclaim") = py::none());
   m.def("fail_instance_control", &kvcached::fail_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot"), py::arg("owner"),
         py::arg("generation"), py::arg("revision"));
@@ -661,6 +683,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("group_id") = 0);
   m.def("physical_budget_state", &kvcached::physical_budget_state,
         py::arg("group_id") = 0);
+  m.def("startup_physical_budget_state",
+        &kvcached::startup_physical_budget_state, py::arg("group_id") = 0);
   m.def("kv_mapping_page_size", &kvcached::kv_mapping_page_size,
         py::arg("group_id") = 0);
   m.def("set_instance_budget_limit", &kvcached::set_instance_budget_limit,
