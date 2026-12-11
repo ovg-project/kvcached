@@ -1,8 +1,6 @@
 # kvcached overhead benchmark
 
-The following results are collected on GCP-a100-80G GPU.
-
-The configuration can be found in the server/client start scripts.
+These measurements used SGLang 0.4.6.post2 on a GCP A100 80 GB GPU. The [original benchmark scripts](https://github.com/ovg-project/kvcached/tree/f5330bc9eaf8eb117ea7e4fda109bfd53763e329/benchmarks/bench_kvcached_overhead) record the configuration used for the tables below.
 
 ## SGLang results
 
