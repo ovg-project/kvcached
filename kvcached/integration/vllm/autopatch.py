@@ -23,6 +23,7 @@ from kvcached.integration.vllm.model_runner_v2_028 import (
 from kvcached.integration.vllm.nixl_compat import NixlConnectorPatch
 from kvcached.integration.vllm.patches import (
     VLLM_ALL_RANGE,
+    VLLM_EXTENSIBLE_KV_RANGE,
     VLLM_MRV2_RANGE,
     CoreEngineProcManagerPatch,
     ElasticBlockPoolPatch,
@@ -60,7 +61,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
 
     patch_manager.register_patches_with_versions(
         [
-            (ExtensibleKVConfigPatch(), ">=0.34.0.dev0,<0.35.0.dev0"),
+            (ExtensibleKVConfigPatch(), VLLM_EXTENSIBLE_KV_RANGE),
             (NixlConnectorPatch(), VLLM_ALL_RANGE),
             (ElasticBlockPoolPatch(), VLLM_ALL_RANGE),
             (EngineCorePatch(), VLLM_ALL_RANGE),

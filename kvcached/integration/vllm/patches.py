@@ -412,9 +412,13 @@ def _reshape_mamba_contiguous(
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.20.0,<0.35.0.dev0"
+_MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0")
+_SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
+VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.35.0.dev0"  # MRV2/native-cache adapter compatibility window
+VLLM_028_PLUS_RANGE = f">=0.28.0,{_SUPPORTED_CEILING}"
+VLLM_MRV2_RANGE = f">=0.29.0,{_SUPPORTED_CEILING}"
+VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -497,6 +501,15 @@ def _max_cached_blocks_for_tokens(
         )
         max_cached_blocks = 1
     return max_cached_blocks * max(1, num_kv_cache_groups)
+
+
+def _count_prefix_cacheable_groups(groups: Iterable[Any]) -> int:
+    """Count groups that retain a computed prefix in the local block pool."""
+    return sum(
+        getattr(group.kv_cache_spec, "prefix_cacheable", True)
+        if hasattr(group, "kv_cache_spec") else group.prefix_cacheable
+        for group in groups
+    )
 
 
 def _get_max_cached_blocks(block_size: int, num_kv_cache_groups: int = 1) -> int:
@@ -1325,7 +1338,15 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     if enable_kvcached():
                         from kvcached.integration.vllm.model_runner_v2 import check_worker_geometry
 
-                        check_worker_geometry(kv_cache_configs)
+                        if any(hasattr(group, "manager_config") for cfg in kv_cache_configs for group in cfg.kv_cache_groups):
+                            from kvcached.integration.vllm.model_runner_v2 import (
+                                validate_stage_mappings,
+                            )
+
+                            if len(kv_cache_configs) > 1:
+                                validate_stage_mappings(kv_cache_configs)
+                        else:
+                            check_worker_geometry(kv_cache_configs)
                     return scheduler_config(kv_cache_configs)
 
                 setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
@@ -2128,11 +2149,9 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 logger.info("Prefix caching enabled for kvcached")
 
             kv_cache_config = getattr(self, "kv_cache_config")
-            groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
-            retention_groups = sum(getattr(group.kv_cache_spec, "prefix_cacheable", True)
-                                   for group in groups)
             geometry = None
-
+            groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+            retention_groups = _count_prefix_cacheable_groups(groups)
             dense_layout = getattr(kv_cache_config, "_kvcached_dense_layout", None)
             if dense_layout is not None:
                 block_size = dense_layout.block_size
@@ -3653,7 +3672,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.35.0.dev0").contains(self.detected_version)
+            VLLM_028_PLUS_RANGE).contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
