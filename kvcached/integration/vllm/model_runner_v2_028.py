@@ -53,6 +53,7 @@ class GPUModelRunnerV2Patch(GPUModelRunnerPatch):
             return False
         if self._is_already_patched(original_cache_init, "v2_init_kv_cache"):
             return True
+        self.patch_block_copy(target_module)
 
         # V2 passes cache inputs to a module-level function, not runner methods.
         # Keep one context per invocation so temporary/final caches cannot share
@@ -95,7 +96,10 @@ class GPUModelRunnerV2Patch(GPUModelRunnerPatch):
                 get_shared_kv_cache_layers,
             )
 
-            if any(not _is_attention_spec(group.kv_cache_spec)
+            from kvcached.integration.vllm.dense_dsa import worker_layout
+
+            dense = worker_layout(kv_cache_config)
+            if dense is None and any(not _is_attention_spec(group.kv_cache_spec)
                    for group in kv_cache_config.kv_cache_groups):
                 raise NotImplementedError(
                     "KVCached Model Runner V2 currently supports attention-only "
@@ -113,10 +117,20 @@ class GPUModelRunnerV2Patch(GPUModelRunnerPatch):
                 attn_groups=attn_groups,
                 _kernel_block_sizes=kernel_block_sizes,
             )
-            raw = context._allocate_kv_cache_from_kvcached(kv_cache_config)
-            views = context._reshape_kv_cache_tensors_from_kvcached(
-                kv_cache_config, raw,
-            )
+            if dense is not None:
+                from vllm.v1.worker.gpu.attn_utils import _reshape_kv_cache
+
+                raw = dense.reserve(kv_cache_config, device)
+                views = _reshape_kv_cache(
+                    [group for groups in attn_groups for group in groups],
+                    raw, cache_dtype, kernel_block_sizes, {}, kv_cache_config,
+                )
+                raw.record_copies(views, kv_cache_config.num_blocks)
+            else:
+                raw = context._allocate_kv_cache_from_kvcached(kv_cache_config)
+                views = context._reshape_kv_cache_tensors_from_kvcached(
+                    kv_cache_config, raw,
+                )
             num_attn_module = (
                 2 if vllm_config.model_config.hf_config.model_type
                 in ("longcat_flash", "longcat_flash_ngram") else 1
