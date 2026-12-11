@@ -14,27 +14,34 @@ import test_vmm_failure_policy
 fault_library = test_vmm_failure_policy.fault_library
 
 
-@pytest.mark.parametrize("source,consumer", [
-    (source, consumer)
-    for source in ("foreground", "background")
-    for consumer in ("foreground", "background", "fatal", "gil", "resize",
-                     "resize_fatal", "resize_quarantined")
-] + [("background", "fresh"), ("background", "exact"), ("background", "mixed"), ("background", "mixed_contended"),
-     ("background", "mixed_transient")])
-def test_retained_batch_retry(fault_library, source, consumer):
+def _run_cuda_case(*args, expected="PASS", **overrides):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires native CUDA VMM")
-    env = dict(os.environ, LD_PRELOAD=str(fault_library),
-               ENABLE_KVCACHED="false", KVCACHED_AUTOPATCH="0",
+    env = dict(os.environ, ENABLE_KVCACHED="false", KVCACHED_AUTOPATCH="0",
                KVCACHED_CONTIGUOUS_LAYOUT="false", KVCACHED_PAGE_SIZE_MB="2",
-               KVCACHED_MIN_RESERVED_PAGES="2",
-               KVCACHED_MAX_RESERVED_PAGES="2" if consumer in ("mixed_contended", "mixed_transient") else "0",
-               KVCACHED_IPC_NAME=f"retained-{os.getpid()}-{source}-{consumer}")
-    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), source, consumer],
+               KVCACHED_MIN_RESERVED_PAGES="2", KVCACHED_MAX_RESERVED_PAGES="0",
+               KVCACHED_IPC_NAME=f"retained-{os.getpid()}-{'-'.join(args)}")
+    env.update(overrides)
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), *args],
                             env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "PASS" in result.stdout
+    assert expected in result.stdout
+
+
+@pytest.mark.parametrize("source,consumer", [
+    # Exercise both producers with both consumers, including both handoffs.
+    ("foreground", "foreground"), ("foreground", "background"),
+    ("background", "foreground"), ("background", "background"),
+    ("foreground", "gil"), ("background", "fatal"),
+    ("background", "resize"), ("background", "resize_fatal"), ("background", "resize_quarantined"),
+    ("background", "fresh"), ("background", "exact"), ("background", "mixed"),
+    ("background", "mixed_contended"), ("background", "mixed_transient"),
+])
+def test_retained_batch_retry(fault_library, source, consumer):
+    _run_cuda_case(source, consumer, expected=f"PASS {source}/{consumer}:",
+                   LD_PRELOAD=str(fault_library),
+                   KVCACHED_MAX_RESERVED_PAGES="2" if consumer in ("mixed_contended", "mixed_transient") else "0")
 
 
 def _case(source, consumer):
@@ -343,18 +350,9 @@ def _case(source, consumer):
         vmm.shutdown_kvcached()
 
 
-def test_clear_restores_page_zero_after_retained_map():
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("requires native CUDA VMM")
-    env = dict(os.environ, ENABLE_KVCACHED="false", KVCACHED_AUTOPATCH="0",
-               KVCACHED_CONTIGUOUS_LAYOUT="false", KVCACHED_PAGE_SIZE_MB="2",
-               KVCACHED_PAGE_PREALLOC_ENABLED="false", KVCACHED_MIN_RESERVED_PAGES="0",
-               KVCACHED_MAX_RESERVED_PAGES="0", KVCACHED_IPC_NAME=f"retry-clear-{os.getpid()}")
-    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "clear"],
-                            env=env, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "PASS clear" in result.stdout
+def test_clear_preserves_page_zero_after_retained_map():
+    _run_cuda_case("clear", expected="PASS clear", KVCACHED_PAGE_PREALLOC_ENABLED="false",
+                   KVCACHED_MIN_RESERVED_PAGES="0")
 
 
 def _clear_case():
@@ -369,6 +367,7 @@ def _clear_case():
     tensors = vmm.create_kv_tensors(8 * page, 1, "cuda:0", 1, 1)
     manager = KVCacheManager(32, 1, page // 4, 1, num_kv_buffers=1, reserve_null_block=True)
     calls = []
+    unmapped = []
 
     def map_pages(world_size, offsets):
         calls.append(tuple(offsets))
@@ -380,10 +379,14 @@ def _clear_case():
 
     def unmap_pages(world_size, offsets):
         assert vmm.unmap_from_kv_tensors(offsets, 0)
+        unmapped.append(tuple(offsets))
 
     try:
         manager.wait_ready(timeout=5)
         assert manager.null_block == [0]
+        padding = tensors[0][:128]
+        padding.fill_(23)
+        torch.cuda.synchronize()
         manager.page_allocator.set_use_worker_ipc(True)
         manager.page_allocator.set_broadcast_map_callback(map_pages)
         manager.page_allocator.set_broadcast_unmap_callback(unmap_pages)
@@ -392,8 +395,10 @@ def _clear_case():
         assert manager.page_allocator.get_num_retryable_pages() == 1
         manager.clear()
         manager.wait_ready(timeout=5)
-        assert calls == [(page,), (page,), (0,)]
+        assert calls == [(page,), (page,)]
+        assert unmapped == [(page,)]
         assert manager.null_block == [0]
+        assert torch.all(padding == 23).item()
         assert manager.page_allocator.get_num_retryable_pages() == 0
         block = manager.alloc(1)
         assert block == [1]
@@ -401,7 +406,7 @@ def _clear_case():
         assert torch.all(tensors[0][page // 4:page // 4 + 128] == 17).item()
         torch.cuda.synchronize()
         manager.free(block)
-        print("PASS clear restores page zero after retained batch recovery", flush=True)
+        print("PASS clear preserves page zero after retained batch recovery", flush=True)
     finally:
         manager.shutdown()
         vmm.shutdown_kvcached()
@@ -410,18 +415,9 @@ def _clear_case():
 @pytest.mark.parametrize("mode", ["queued", "quota", "quota_null", "quota_busy", "quota_busy_null",
                                   "quota_cache", "quota_reserve", "quota_exact", "quota_impossible_exact", "null_init"])
 def test_retained_recovery_boundaries(mode):
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("requires native CUDA VMM")
-    env = dict(os.environ, ENABLE_KVCACHED="false", KVCACHED_AUTOPATCH="0",
-               KVCACHED_CONTIGUOUS_LAYOUT="false", KVCACHED_PAGE_SIZE_MB="2",
-               KVCACHED_PAGE_PREALLOC_ENABLED="false", KVCACHED_MIN_RESERVED_PAGES="2",
-               KVCACHED_MAX_RESERVED_PAGES="1" if mode in ("quota_reserve", "quota_exact", "quota_impossible_exact") else "0",
-               KVCACHED_IPC_NAME=f"retained-{mode}-{os.getpid()}")
-    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), mode],
-                            env=env, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "PASS" in result.stdout
+    reserve = mode in ("quota_reserve", "quota_exact", "quota_impossible_exact")
+    _run_cuda_case(mode, KVCACHED_PAGE_PREALLOC_ENABLED="false",
+                   KVCACHED_MAX_RESERVED_PAGES="1" if reserve else "0")
 
 
 def _queued_case():
