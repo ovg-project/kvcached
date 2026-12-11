@@ -47,6 +47,10 @@ class MockKVCacheBlock:
         self.block_id = block_id
         self.ref_cnt = ref_cnt
         self.is_null = False
+        self.block_hash = None
+
+    def reset_hash(self):
+        self.block_hash = None
 
 
 class MockRequest:

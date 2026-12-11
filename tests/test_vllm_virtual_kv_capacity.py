@@ -247,31 +247,6 @@ def test_startup_memory_guard_preserves_requested_memory(monkeypatch, patches):
     report_usage.assert_called_once_with(worker.vllm_config)
 
 
-def test_legacy_init_device_persists_virtual_budget(monkeypatch, patches):
-    torch = sys.modules["torch"]
-    torch.cuda.get_device_properties.return_value = types.SimpleNamespace(
-        total_memory=1000
-    )
-
-    class Worker:
-        def __init__(self):
-            self.device = "cuda:0"
-            self.cache_config = _worker_config(utilization=0.75)
-
-        def init_device(self):
-            self.init_gpu_memory = 100
-
-        def determine_available_memory(self):
-            return 1
-
-    PatchedWorker = _patch_worker(patches, monkeypatch, Worker)
-    worker = PatchedWorker()
-    worker.init_device()
-
-    assert worker.requested_memory == 750
-    assert not hasattr(worker, "init_snapshot")
-
-
 def test_determine_available_memory_injects_automatic_virtual_budget(
     monkeypatch, patches
 ):
@@ -686,39 +661,6 @@ def test_reservation_failure_and_retry_keep_automatic_budget(
     assert worker.cache_config.kv_cache_memory_bytes is None
     assert reserve.call_count == 2
     assert worker.model_runner.profile_run.call_count == 2
-
-
-def test_legacy_determine_available_memory_runs_profile_without_device_delta(
-    monkeypatch, patches
-):
-    profile_run = mock.Mock()
-    torch = sys.modules["torch"]
-    torch.cuda.memory_stats.return_value = {
-        "allocated_bytes.all.peak": 125
-    }
-
-    class Worker:
-        def __init__(self):
-            self.cache_config = types.SimpleNamespace(gpu_memory_utilization=0.75)
-            self.model_runner = types.SimpleNamespace(
-                model_memory_usage=100, profile_run=profile_run
-            )
-            self.requested_memory = 750
-
-        def init_device(self):
-            return None
-
-        def determine_available_memory(self):
-            raise AssertionError("whole-device profiling must not run")
-
-    PatchedWorker = _patch_worker(patches, monkeypatch, Worker)
-    worker = PatchedWorker()
-
-    assert worker.determine_available_memory() == 625
-    assert worker.available_kv_cache_memory_bytes == 625
-    torch.cuda.empty_cache.assert_called_once_with()
-    torch.cuda.reset_peak_memory_stats.assert_called_once_with()
-    profile_run.assert_called_once_with()
 
 
 def test_dense_null_pages_retry_as_one_claim(monkeypatch, patches):

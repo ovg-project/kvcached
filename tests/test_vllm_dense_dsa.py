@@ -407,7 +407,7 @@ def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypat
     pool = mod.ElasticBlockPool(32, 64, 1, 1, True, dense_layout=backing.layout)
     prefix = pool.get_new_blocks(3)
     hashes = [bytes([i]) for i in range(3)]
-    pool.cache_full_blocks(SimpleNamespace(block_hashes=hashes), prefix, 0, 3, 64)
+    pool.cache_full_blocks(SimpleNamespace(block_hashes=hashes), prefix, 0, 3, 64, 0)
     pool.free_blocks(prefix)
     before = manager.pages.copy()
     # Advisory headroom is stale by the time another engine's claim completes.
@@ -415,7 +415,7 @@ def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypat
     with pytest.raises(KVCachePoolExhausted):
         pool.get_new_blocks(12)
     assert manager.pages == before
-    assert all(pool.get_cached_block(key) is block for key, block in zip(hashes, prefix))
+    assert all(pool.get_cached_block(key, [0])[0] is block for key, block in zip(hashes, prefix))
     single = SimpleNamespace(req_to_blocks=defaultdict(list), num_cached_block={}, block_pool=pool)
 
     def attach_hit(request_id, hit):
