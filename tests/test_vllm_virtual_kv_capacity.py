@@ -894,3 +894,25 @@ def test_selective_kv_release_rejects_before_native_discard(patches, monkeypatch
     monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
     assert engine.release_kv_cache_memory(reset_connector=False) == "native release"
     native.assert_called_once_with(reset_connector=False)
+
+
+def test_checkpoint_prepare_rejects_before_native_pause(patches, monkeypatch):
+    native = mock.Mock()
+
+    class EngineCore:
+        pass
+
+    class EngineCoreProc(EngineCore):
+        def checkpoint_prepare(self, mode):
+            return native(mode)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.34.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore, EngineCoreProc=EngineCoreProc))
+    engine = object.__new__(EngineCoreProc)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert "not supported" in engine.checkpoint_prepare("wait")
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    engine.checkpoint_prepare("wait")
+    native.assert_called_once_with("wait")

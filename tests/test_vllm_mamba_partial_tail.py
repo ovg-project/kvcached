@@ -56,7 +56,7 @@ def test_disabled_patch_passes_through_and_propagates_errors(vllm_patches, monke
         manager._cache_partial_tail_block(req, 8)
 
 
-@pytest.mark.parametrize("version", [None, "0.27.0", "0.32.0", "0.33.0", "0.34.0"])
+@pytest.mark.parametrize("version", [None, "0.27.0", "0.32.0", "0.33.0", "0.34.0", "0.35.0"])
 def test_other_versions_are_not_modified(vllm_patches, monkeypatch, version):
     manager, original, _, _, applied = apply(vllm_patches, monkeypatch, version)
     assert not applied

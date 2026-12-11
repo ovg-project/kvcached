@@ -488,11 +488,14 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
     if vllm_config.model_config.original_max_model_len == -1:
         planner._auto_fit_max_model_len(*sizing_args, groups, budgets)
     else:
+        more_memory_hint = getattr(planner, "_more_kv_cache_memory_hint", None)
+        hint = {"hint": more_memory_hint(vllm_config)} if more_memory_hint else {}
         for worker_groups, budget in zip(groups, budgets):
             planner._check_enough_kv_cache_memory(
                 budget, partial(planner._max_memory_usage_bytes_from_groups, *sizing_args, worker_groups),
                 vllm_config.model_config.max_model_len,
                 partial(planner._estimate_max_model_len_from_groups, *sizing_args, worker_groups),
+                **hint,
             )
 
 
@@ -517,7 +520,8 @@ def check_worker_geometry(configs):
             )
 
 
-def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None):
+def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None,
+                      *, native_allocate=None):
     """Reserve raw native storage and let vLLM construct its configured views."""
     import torch
     from vllm.v1.kv_cache_interface import (
@@ -534,6 +538,18 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
     allowed = ("BLNHC", "BLHNC") if CONTIGUOUS_LAYOUT else ("LBNHC", "LBHNC")
     if layout.name not in allowed:
         raise KVCachedConfigError(f"KV layout {layout.name} is incompatible with kvcached {allowed}")
+
+    def reserve_backing():
+        per_pool_bytes = torch.cuda.get_device_properties(device).total_memory // geometry.num_pools
+        page_size = geometry.physical_page_size
+        per_pool_bytes = per_pool_bytes // page_size * page_size
+        if config.num_blocks * geometry.page_bytes > per_pool_bytes:
+            raise KVCachedConfigError("Configured KV blocks exceed the native virtual reservation")
+        return kvi.create_kv_tensors(
+            per_pool_bytes, 1, str(device), geometry.num_pools, num_kv_buffers=1,
+            unified_pool=True, page_size=page_size,
+        )
+
     placements = []
     for tensor in config.kv_cache_tensors:
         group_id, group = next(
@@ -572,20 +588,18 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
                 "blocks (e.g. --attention-backend TRITON_ATTN)."
             )
         placements.append((tensor, spec, kernel_size))
-    per_pool_bytes = torch.cuda.get_device_properties(device).total_memory // geometry.num_pools
-    page_size = geometry.physical_page_size
-    per_pool_bytes = per_pool_bytes // page_size * page_size
-    if config.num_blocks * geometry.page_bytes > per_pool_bytes:
-        raise KVCachedConfigError("Configured KV blocks exceed the native virtual reservation")
-    raw = kvi.create_kv_tensors(
-        per_pool_bytes,
-        1,
-        str(device),
-        geometry.num_pools,
-        num_kv_buffers=1,
-        unified_pool=True,
-        page_size=page_size,
-    )
+
+    if CONTIGUOUS_LAYOUT and native_allocate is not None:
+        def allocate(size):
+            return reserve_backing()[0][:size]
+
+        native_views = native_allocate(config, device, layout, kernel_block_sizes, allocate=allocate)
+        kvi.logger.info(
+            "kvcached MRV2 native KV views: pools=%d blocks=%d layout=%s",
+            geometry.num_pools, config.num_blocks, layout.name,
+        )
+        return native_views
+    raw = reserve_backing()
 
     caches: dict[str, Any] = {}
     for tensor, spec, kernel_size in placements:
@@ -667,7 +681,7 @@ class ModelRunnerV2Patch(BasePatch):
 
         @wraps(original_initialize)
         def initialize_cache(self, kv_cache_config, is_profiling=False,
-                             kv_cache_allocation_context=None):
+                             kv_cache_allocation_context=None, **kwargs):
             # Graph profiling creates a temporary cache and tears it down. It
             # must not register a process-lifetime native pool with that geometry.
             token = _persistent_allocation.set(enable_kvcached() and not is_profiling)
@@ -675,6 +689,7 @@ class ModelRunnerV2Patch(BasePatch):
                 return original_initialize(
                     self, kv_cache_config, is_profiling=is_profiling,
                     kv_cache_allocation_context=kv_cache_allocation_context,
+                    **kwargs,
                 )
             finally:
                 _persistent_allocation.reset(token)
@@ -682,6 +697,10 @@ class ModelRunnerV2Patch(BasePatch):
         @wraps(original_allocate)
         def scoped_allocate(*args, **kwargs):
             if _persistent_allocation.get():
+                if "allocate" in kwargs:
+                    if kwargs.pop("allocate") is not None:
+                        raise KVCachedConfigError("A second allocator cannot back KVCached KV tensors")
+                    return allocate_kv_cache(*args, **kwargs, native_allocate=original_allocate)
                 return allocate_kv_cache(*args, **kwargs)
             return original_allocate(*args, **kwargs)
 
@@ -690,6 +709,68 @@ class ModelRunnerV2Patch(BasePatch):
         runner.initialize_kv_cache = initialize_cache
         module.init_attn_backend = discover_attention
         attn_utils.allocate_kv_cache = scoped_allocate
+        return True
+
+
+class ExtensibleKVConfigPatch(BasePatch):
+    library = "vllm"
+    target_module = "vllm.config.vllm"
+    target_class = "VllmConfig"
+    patch_name = "extensible_kv_config"
+
+    def apply(self, module) -> bool:
+        config = self._get_target_class(module)
+        if config is None:
+            return False
+        original = config._resolve_extensible_kv_cache
+        if self._is_already_patched(original):
+            return True
+        finalize_transfer = config._post_init_kv_transfer_config
+        external_backing_error = (
+            "This KV connector registers or exports GPU memory that KVCached can remap. "
+            "Use an in-process or host-staged transfer mode, or disable KVCached."
+        )
+
+        @wraps(original)
+        def resolve(self):
+            if not enable_kvcached():
+                return original(self)
+            if self.cache_config.enable_extensible_kv_cache is True:
+                raise KVCachedConfigError(
+                    "KVCached provides the physical KV backing; remove --enable-extensible-kv-cache "
+                    "or disable KVCached to use the native allocator"
+                )
+            self.cache_config.enable_extensible_kv_cache = False
+            try:
+                return original(self)
+            except ValueError as exc:
+                transfer = self.kv_transfer_config
+                if transfer is not None:
+                    from vllm.config.kv_transfer import KVCacheAccess
+
+                    if KVCacheAccess.EXPORTS_FD in transfer.kv_cache_access():
+                        raise KVCachedConfigError(external_backing_error) from exc
+                raise
+
+        @wraps(finalize_transfer)
+        def check_transfer(self):
+            result = finalize_transfer(self)
+            transfer = self.kv_transfer_config
+            if enable_kvcached() and transfer is not None:
+                from vllm.config.kv_transfer import KVCacheAccess
+
+                if transfer.uses_custom_mem_pool():
+                    raise KVCachedConfigError(
+                        "KVCached cannot allocate KV tensors in a connector-owned pool; "
+                        "remove custom_mem_pool or disable KVCached"
+                    )
+                if transfer.kv_cache_access() != KVCacheAccess.IN_PROCESS:
+                    raise KVCachedConfigError(external_backing_error)
+            return result
+
+        self._mark_as_patched(resolve)
+        config._resolve_extensible_kv_cache = resolve
+        config._post_init_kv_transfer_config = check_transfer
         return True
 
 

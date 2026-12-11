@@ -11,7 +11,11 @@ from kvcached.integration.patch_base import (
     is_integration_version_supported,
     log_patch_results,
 )
-from kvcached.integration.vllm.model_runner_v2 import KVLayoutV2Patch, ModelRunnerV2Patch
+from kvcached.integration.vllm.model_runner_v2 import (
+    ExtensibleKVConfigPatch,
+    KVLayoutV2Patch,
+    ModelRunnerV2Patch,
+)
 from kvcached.integration.vllm.model_runner_v2_028 import (
     VLLM_028_MRV2_RANGE,
     GPUModelRunnerV2Patch,
@@ -56,6 +60,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
 
     patch_manager.register_patches_with_versions(
         [
+            (ExtensibleKVConfigPatch(), ">=0.34.0.dev0,<0.35.0.dev0"),
             (NixlConnectorPatch(), VLLM_ALL_RANGE),
             (ElasticBlockPoolPatch(), VLLM_ALL_RANGE),
             (EngineCorePatch(), VLLM_ALL_RANGE),
