@@ -42,6 +42,11 @@ IPC_NAME = "owner-test"
 
 @pytest.fixture
 def socket_root(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(tp_ipc_util, "current_device_pci_bus_id", lambda: "0000:00:00.0")
     root = tempfile.mkdtemp(prefix="kvcached-test-",
                             dir="/tmp" if os.path.isdir("/tmp") else None)
     monkeypatch.setattr(kvcached.utils, "TP_SOCKET_DIR_ROOT", root)

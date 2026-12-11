@@ -7,6 +7,72 @@ import uuid
 import pytest
 
 
+@pytest.mark.parametrize("phase", ["prepare", "commit"])
+def test_unknown_map_outcome_survives_native_callback_without_unmap(monkeypatch, phase):
+    """Exercise Python -> C++ alloc_page -> Python IPC -> C++ -> Python."""
+    import uuid
+
+    from kvcached import tp_ipc_util as ipc
+    from kvcached.errors import StateConsistencyError
+
+    vmm_ops = _compiled_vmm_ops()
+    offsets, _ = _create_layout(vmm_ops, False, False)
+    allocator = vmm_ops.PageAllocator(
+        num_layers=2, mem_size_per_layer=8 * 1024 * 1024,
+        page_size=2 * 1024 * 1024, world_size=1, pp_rank=0,
+        async_sched=False, contiguous_layout=False, enable_page_prealloc=False,
+        num_kv_buffers=2, group_id=0, ipc_name="UNKNOWN_" + uuid.uuid4().hex[:8],
+    )
+    allocator.set_use_worker_ipc(True)
+    allocator.set_broadcast_map_callback(ipc.broadcast_map_to_kv_tensors)
+    monkeypatch.setattr(ipc, "_UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS", {})
+    monkeypatch.setattr(ipc, "_PHYSICAL_DEVICE_ID_CACHE", {(0, 0): "gpu-0"})
+    transactions = []
+    commands = []
+
+    async def exchange(rank, message, pp_rank=0):
+        command = message["cmd"]
+        commands.append(command)
+        transaction = message["transaction_id"]
+        if command == "prepare_map_to_kv_tensors":
+            transactions.append(transaction)
+            assert vmm_ops.prepare_map_to_kv_tensors(transaction, message["offsets"], 0)["success"]
+            if phase == "prepare":
+                raise ConnectionError("lost prepare response")
+            return {"status": "success", "transaction_state": "reserved"}
+        if command == "commit_prepared_map":
+            assert vmm_ops.commit_prepared_map(transaction, 0)["success"]
+            raise ConnectionError("lost commit response")
+        if command == "get_map_transaction_state":
+            raise ConnectionError("lost state query response")
+        pytest.fail(f"unexpected cleanup or retry: {command}")
+
+    monkeypatch.setattr(ipc, "_send_and_receive_message", exchange)
+    try:
+        with pytest.raises(StateConsistencyError, match="restart"):
+            allocator.alloc_page()
+        state = allocator.get_transaction_state()
+        assert state["state"] == "FAILED"
+        assert state["quarantined_page_ids"] == [0]
+        with pytest.raises(StateConsistencyError):
+            allocator.get_num_free_pages()
+        assert len(transactions) == 1
+        assert commands.count("get_map_transaction_state") == 2
+        calls = len(commands)
+        with pytest.raises(StateConsistencyError):
+            allocator.alloc_page()
+        assert len(commands) == calls
+        if phase == "prepare":
+            assert vmm_ops.has_prepared_map(transactions[0], 0)
+        else:
+            # Idempotent native map reports no newly mapped offsets: the
+            # original mapping was retained, not silently rolled back.
+            assert vmm_ops.map_to_kv_tensors_with_result([offsets[0]], 0) == (True, [])
+    finally:
+        del allocator
+        vmm_ops.shutdown_kvcached()
+
+
 @pytest.mark.parametrize("page_mib", [2, 4])
 @pytest.mark.parametrize("contiguous,buffers", [(False, 1), (False, 2), (True, 1), (True, 2)])
 def test_prepared_map_uses_pool_page_size_and_buffer_geometry(page_mib, contiguous, buffers):
@@ -43,6 +109,47 @@ def test_prepared_map_uses_pool_page_size_and_buffer_geometry(page_mib, contiguo
             assert torch.all(view == index + 9).item()
         torch.cuda.synchronize()
         assert vmm.unmap_from_kv_tensors([offset], 0)
+    finally:
+        vmm.shutdown_kvcached()
+
+
+@pytest.mark.parametrize("contiguous,buffers", [(False, 1), (False, 2), (True, 1), (True, 2)])
+def test_recovery_quota_counts_null_page_once(monkeypatch, tmp_path, contiguous, buffers):
+    vmm = _compiled_vmm_ops()
+    from kvcached import _C  # type: ignore[attr-defined]
+
+    page = 2 * 1024 * 1024
+    layers = 2
+    bundle = page * layers * buffers
+    stride = bundle if contiguous else page
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "null-recovery-quota")
+    vmm.init_kvcached("cuda:0", page, contiguous)
+    try:
+        tensors = vmm.create_kv_tensors(8 * page, 1, "cuda:0", layers, buffers)
+        assert tensors
+        # Model a rank that still needs page zero while another page is live.
+        # The floor includes every K/V region, not just each tensor's offset 0.
+        control = _C.local_instance_control(0, True, 1, 4, True)
+
+        def publish(limit):
+            state = _C.publish_instance_control(
+                control["gpu"], control["instance"], limit, control["generation"], None)
+            assert state["limit_bytes"] == limit
+
+        assert vmm.map_to_kv_tensors([stride], 0)
+        publish(bundle)
+        denied = vmm.prepare_map_to_kv_tensors("null-busy", [0], 0)
+        assert not denied["success"] and denied["quota_rejections"] == 1
+        assert denied["quota_recovery_impossible"] == 0
+        publish(bundle - 1)
+        denied = vmm.prepare_map_to_kv_tensors("null-too-small", [0], 0)
+        assert not denied["success"] and denied["quota_recovery_impossible"] == 1
+        publish(bundle)
+        assert vmm.unmap_from_kv_tensors([stride], 0)
+        assert vmm.prepare_map_to_kv_tensors("null-recover", [0], 0)["success"]
+        assert vmm.commit_prepared_map("null-recover", 0)["success"]
+        assert vmm.unmap_from_kv_tensors([0], 0)
     finally:
         vmm.shutdown_kvcached()
 
@@ -410,6 +517,7 @@ def test_physical_growth_rejects_non_finite_utilization(monkeypatch, tmp_path):
     try:
         with pytest.raises(RuntimeError, match="KVCACHED_GPU_UTILIZATION"):
             _create_layout(vmm_ops, False, False)
+        assert not vmm_ops.kv_tensors_created(0)
         assert not vmm_ops.has_prepared_map("invalid-limit", 0)
     finally:
         vmm_ops.shutdown_kvcached()
@@ -454,6 +562,8 @@ def test_shared_budget_covers_local_prepared_growth_and_multiple_pools(monkeypat
         assert native.physical_budget_state()["charged_bytes"] == 2 * page
         denied = native.prepare_map_to_kv_tensors("denied", [page], 0)
         assert not denied["success"] and denied["capacity_rejections"] == 1
+        assert denied["quota_rejections"] == 1
+        assert denied["quota_recovery_impossible"] == 0
         with pytest.raises(RuntimeError, match="capacity_exhausted"):
             native.map_to_kv_tensors_with_result([page], 0)
         assert native.commit_prepared_map("second", 1000)["success"]
@@ -528,6 +638,8 @@ def test_shared_budget_calibration_preserves_headroom_deficit(monkeypatch, tmp_p
         assert native.abort_prepared_map("resident-deficit", 0)
         denied = native.prepare_map_to_kv_tensors("retry-deficit", [0], 0)
         assert not denied["success"] and denied["capacity_rejections"] == 1
+        assert denied["quota_rejections"] == 0
+        assert denied["quota_recovery_impossible"] == 0
     finally:
         native.shutdown_kvcached()
 
