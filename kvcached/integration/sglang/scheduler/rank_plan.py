@@ -53,6 +53,18 @@ def common_plan(plans, mode):
     return plan(mode, rows)
 
 
+def common_funded_rows(length, funding):
+    """Prefer directly funded rows; otherwise preserve every native eviction threshold."""
+    direct = min(length, min(available for available, _ in funding))
+    if direct:
+        return direct
+    for count in range(1, length + 1):
+        if all(count <= available or (eviction is not None and count >= eviction)
+               for available, eviction in funding):
+            return count
+    return 0
+
+
 def _cpu_list(value):
     if value is None:
         return None

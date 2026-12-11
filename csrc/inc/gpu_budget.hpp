@@ -128,6 +128,8 @@ struct BudgetSnapshot {
   uint64_t sync_acquire_ns = 0;
   uint64_t sync_wait_ns = 0;
   uint64_t sync_dead_owner_recoveries = 0;
+  // Bytes excluded from the budget published by a startup sample.
+  uint64_t unreflected_bytes = 0;
 };
 
 class GpuBudget;
@@ -157,6 +159,7 @@ public:
   BudgetGrant(const BudgetGrant &) = delete;
   BudgetGrant &operator=(const BudgetGrant &) = delete;
   std::unique_ptr<BudgetReceipt> take(uint64_t bytes);
+  void materialized(uint64_t bytes);
   void finish();
 
 private:
@@ -164,6 +167,7 @@ private:
   std::shared_ptr<GpuBudget> budget_;
   size_t slot_;
   uint64_t unused_;
+  uint64_t pending_ = 0;
   bool active_ = true;
 };
 
@@ -217,6 +221,10 @@ public:
                               uint64_t expected_participants = 0,
                               uint64_t minimum_pages = 0);
   void ready_control_pool(size_t slot);
+  // Whether a ready pool can shrink now. An engine that can no longer evict
+  // what a lower max needs clears it, so the max reports unsupported and
+  // only caps growth; setting it again resumes the shrink.
+  bool set_control_can_shrink(size_t slot, bool can_shrink);
   InstanceControl query_control(const std::string &instance,
                                 size_t slot = SIZE_MAX);
   InstanceControl observe_control(const std::string &instance);
@@ -257,7 +265,12 @@ public:
   // ledger, so all pick the same victims. Nothing is stored: once that fits,
   // the plan asks for nothing.
   ReclaimPlan reclaim_plan(size_t slot);
-  bool recalibrate(const Sampler &sampler);
+  // Reserve GPU-wide headroom for an uncharged startup allocation while its
+  // driver call runs. Ordinary grants can still use the remaining capacity.
+  void allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &sampler,
+                          const std::function<void()> &allocate);
+  bool recalibrate(const Sampler &sampler, size_t slot = SIZE_MAX,
+                   BudgetSnapshot *startup = nullptr);
   void begin_mutation();
   void end_mutation();
   void refund(size_t slot, uint64_t bytes);
@@ -271,6 +284,7 @@ public:
 private:
   friend class BudgetGrant;
   struct Shared;
+  struct GrantLedger;
   struct Locked;
   struct LocalMutation {
     size_t depth = 0;
@@ -287,6 +301,8 @@ private:
   void check_owner() const;
   void reclaim_instances_locked();
   void retire_dead_pools();
+  bool recalibrate_with_lease(int calibration_fd, const Sampler &sampler,
+                              size_t slot, BudgetSnapshot *startup);
   void invalidate_pool_reclaimable_locked(size_t instance);
   BudgetSnapshot snapshot_locked(size_t slot) const;
   bool pool_alive(size_t slot, const Shared *data) const;
@@ -296,9 +312,12 @@ private:
   ReclaimPlan reclaim_locked(size_t instance, const Shared *data) const;
   void return_locked(size_t slot, uint64_t bytes);
   void flush_refunds(LocalMutation &local);
+  void attach_grant_ledger();
+  uint64_t pending_grants_locked(bool opaque) const;
   void accounting_test_hook(int stage);
   int fd_ = -1;
   Shared *shared_ = nullptr;
+  GrantLedger *grants_ = nullptr;
   std::string path_;
   int64_t pid_ = 0;
   uint64_t owner_ = 0;

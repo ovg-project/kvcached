@@ -71,7 +71,7 @@ def install_c4_state_backing(pool_module: Any, top_class: Any,
                 ((bank * bank_stride + 1) * page_bytes - 1) // physical_bytes + 1)}
             permanent |= frozenset(dummy)
         required_pages = ((bank_count - 1) * bank_stride + request_pool.size + 1
-                          if request_state else swa.native_pages)
+                          if request_pool is not None else swa.native_pages)
         if (native_pages < required_pages or physical_pages <= len(permanent)
                 or page_bytes > physical_bytes):
             return original_alloc(state, dtype=dtype, device=device,

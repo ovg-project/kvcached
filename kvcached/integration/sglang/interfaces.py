@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
@@ -60,6 +61,13 @@ SUPPORTED_ATTENTION_TYPES = ("MHA", "GQA", "MLA")
 SUPPORTED_KV_LAYOUTS = ("NHD",)
 
 
+def per_layer_layout_available() -> bool:
+    """Whether this worker can use dense per-layer views for a resident pool."""
+    if _kvcached_initialized:
+        return not _contiguous_layout
+    return os.getenv("KVCACHED_CONTIGUOUS_LAYOUT", "").lower() != "true"
+
+
 def init_kvcached(
     tp_rank: int = 0,
     world_size: int = 1,
@@ -67,10 +75,16 @@ def init_kvcached(
     device: Optional[str] = None,
     async_sched: bool = False,
     defer_physical_release: bool = False,
+    *,
+    contiguous_layout: Optional[bool] = None,
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _async_sched, _world_size, _pp_rank
-    global _defer_physical_release
+    global _contiguous_layout, _defer_physical_release
     if _kvcached_initialized:
+        if contiguous_layout is not None and contiguous_layout != _contiguous_layout:
+            raise KVCachedConfigError("Cannot change KV layout after worker initialization")
+        if async_sched and not _async_sched:
+            raise KVCachedConfigError("Worker was initialized without synchronization before physical unmap")
         if defer_physical_release != _defer_physical_release:
             raise RuntimeError("Cannot change SGLang physical-release policy after initialization")
         return
@@ -79,7 +93,9 @@ def init_kvcached(
         device = f"cuda:{torch.cuda.current_device()}"
     device = normalize_gpu_device(device)
 
-    _init_kvcached_impl(device, PAGE_SIZE, _contiguous_layout)
+    layout = _contiguous_layout if contiguous_layout is None else contiguous_layout
+    _init_kvcached_impl(device, PAGE_SIZE, layout)
+    _contiguous_layout = layout
     _kvcached_initialized = True
     _kvcached_device = device
     _async_sched = async_sched
@@ -98,7 +114,7 @@ def init_kvcached(
 
 def shutdown_kvcached() -> bool:
     """Release KV resources, or return False if an active listener needs a retry."""
-    global _kvcached_initialized, _kvcached_device, _async_sched
+    global _kvcached_initialized, _kvcached_device, _async_sched, _contiguous_layout
     global _defer_physical_release, _pipeline_release_barrier
     if not _kvcached_initialized:
         clear_registered_kv_cache_pools(integration="sglang")
@@ -112,6 +128,7 @@ def shutdown_kvcached() -> bool:
     clear_registered_kv_cache_pools(integration="sglang")
     runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
     _kvcached_initialized = False
+    _contiguous_layout = CONTIGUOUS_LAYOUT
     _kvcached_device = None
     _async_sched = False
     _defer_physical_release = False
@@ -348,24 +365,25 @@ def alloc_kv_cache(
     return k_tensors, v_tensors
 
 
-def alloc_dsv4_swa_cache(
+def alloc_per_layer_page_buffers(
     *,
     num_pages: int,
     bytes_per_page: int,
     num_layers: int,
     device: str,
     group_id: int,
+    allow_subpage: bool = False,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-    """Create per-layer VMM buffers for DeepSeek-V4 SWA KV."""
+    """Reserve a dense byte view of each layer, indexed by native token page."""
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
     if _contiguous_layout:
         raise RuntimeError(
-            "DeepSeek-V4 SWA pooling requires KVCACHED_CONTIGUOUS_LAYOUT=false"
+            "Per-layer pooling requires KVCACHED_CONTIGUOUS_LAYOUT=false"
         )
     if num_pages <= 0 or bytes_per_page <= 0 or num_layers <= 0:
         raise ValueError(
-            "DeepSeek-V4 SWA dimensions must be positive: "
+            "Per-layer pool dimensions must be positive: "
             f"num_pages={num_pages}, bytes_per_page={bytes_per_page}, "
             f"num_layers={num_layers}"
         )
@@ -376,12 +394,12 @@ def alloc_dsv4_swa_cache(
     if geometry_error is not None:
         raise KVCachedConfigError(geometry_error)
     visible_bytes = num_pages * bytes_per_page
-    if visible_bytes < page_size:
+    if visible_bytes < page_size and not allow_subpage:
         raise ValueError(
-            "DeepSeek-V4 SWA pool must span at least one physical page to "
+            "Per-layer pool must span at least one physical page to "
             "reserve its null block: "
             f"pool_bytes={visible_bytes}, page_bytes={page_size}. "
-            "Increase the SWA cache size or reduce KVCACHED_PAGE_SIZE_MB."
+            "Increase the cache size or reduce KVCACHED_PAGE_SIZE_MB."
         )
     per_layer_bytes = ((visible_bytes + page_size - 1) // page_size) * page_size
     raw_tensors = create_kv_tensors(
@@ -396,7 +414,7 @@ def alloc_dsv4_swa_cache(
     )
     if len(raw_tensors) != num_layers:
         raise RuntimeError(
-            "DeepSeek-V4 SWA pooling expected one VMM tensor per layer, "
+            "Expected one VMM tensor per layer, "
             f"got {len(raw_tensors)} for {num_layers} layers"
         )
 
@@ -405,8 +423,11 @@ def alloc_dsv4_swa_cache(
         for tensor in raw_tensors
     ]
     if not all(buffer.is_contiguous() for buffer in buffers):
-        raise RuntimeError("DeepSeek-V4 SWA VMM buffers are not contiguous")
+        raise RuntimeError("Per-layer VMM buffers are not contiguous")
     return buffers, raw_tensors
+
+
+alloc_dsv4_swa_cache = alloc_per_layer_page_buffers
 
 
 def alloc_mamba_states(
@@ -654,6 +675,7 @@ def get_kv_cache_manager(
     permanent_block_ids: tuple[int, ...] = (),
     enable_page_prealloc: Optional[bool] = None,
     defer_prealloc_until_bound: bool = False,
+    defer_initial_preallocation: bool = False,
 ) -> KVCacheManager:
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
@@ -678,9 +700,11 @@ def get_kv_cache_manager(
         permanent_block_ids=permanent_block_ids,
         **({"enable_page_prealloc": enable_page_prealloc} if enable_page_prealloc is not None else {}),
         **({"defer_prealloc_until_bound": True} if defer_prealloc_until_bound else {}),
+        defer_initial_preallocation=defer_initial_preallocation,
         # SWA and Mamba pools differ in size from the full-attention pool:
         # each needs its own limit and usage, i.e. its own segment.
         own_segment=True,
+        contiguous_layout=_contiguous_layout,
         page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
         defer_physical_release=_defer_physical_release,
     )
