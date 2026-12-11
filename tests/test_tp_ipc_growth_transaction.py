@@ -2,65 +2,43 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import importlib
+import atexit
+import importlib.util
 import pickle
 import sys
 import types
+from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-_ABSENT = object()
 
+@pytest.fixture
+def ipc(monkeypatch):
+    import kvcached
 
-def _install_fake_vmm_ops(monkeypatch):
-    fake_torch = types.ModuleType("torch")
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    fake = types.ModuleType("kvcached.vmm_ops")
-    setattr(fake, "kv_tensors_created", lambda *args, **kwargs: True)
-    setattr(fake, "map_to_kv_tensors", lambda *args, **kwargs: True)
-    setattr(fake, "unmap_from_kv_tensors", lambda *args, **kwargs: True)
-    setattr(
-        fake,
-        "prepare_map_to_kv_tensors",
-        lambda *args, **kwargs: {"success": True},
-    )
-    setattr(
-        fake,
-        "commit_prepared_map",
-        lambda *args, **kwargs: {"success": True},
-    )
-    setattr(fake, "abort_prepared_map", lambda *args, **kwargs: True)
-    setattr(fake, "has_prepared_map", lambda *args, **kwargs: False)
-    setattr(fake, "current_device_pci_bus_id", lambda: "0000:00:00.0")
-    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", fake)
+    vmm: Any = types.ModuleType("kvcached.vmm_ops")
+    vmm.kv_tensors_created = lambda *args, **kwargs: True
+    vmm.prepare_map_to_kv_tensors = lambda *args, **kwargs: {"success": True}
+    vmm.commit_prepared_map = lambda *args, **kwargs: {"success": True}
+    vmm.abort_prepared_map = lambda *args, **kwargs: True
+    vmm.has_prepared_map = lambda *args, **kwargs: False
+    vmm.current_device_pci_bus_id = lambda: "0000:00:00.0"
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    monkeypatch.setitem(sys.modules, vmm.__name__, vmm)
+    monkeypatch.setattr(kvcached, "vmm_ops", vmm, raising=False)
 
-
-def _import_tp_ipc_util(monkeypatch):
-    package = importlib.import_module("kvcached")
-    previous = (sys.modules.pop("kvcached.tp_ipc_util", _ABSENT),
-                getattr(package, "tp_ipc_util", _ABSENT))
-    _install_fake_vmm_ops(monkeypatch)
-    module = importlib.import_module("kvcached.tp_ipc_util")
-    module._PHYSICAL_DEVICE_ID_CACHE.clear()
-    module._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS.clear()
-    return module, previous
-
-
-def _restore_tp_ipc_util(previous):
-    module = sys.modules.pop("kvcached.tp_ipc_util", None)
-    if module is not None:
-        # This module only creates inert listener/thread fakes.
-        module._listeners.clear()
-    old_module, old_attribute = previous
-    if old_module is not _ABSENT:
-        sys.modules["kvcached.tp_ipc_util"] = old_module
-    package = sys.modules["kvcached"]
-    if old_attribute is _ABSENT:
-        if hasattr(package, "tp_ipc_util"):
-            delattr(package, "tp_ipc_util")
-    else:
-        setattr(package, "tp_ipc_util", old_attribute)
+    # Load fresh transaction state without replacing the module used by other tests.
+    path = Path(kvcached.__file__).with_name("tp_ipc_util.py")
+    spec = importlib.util.spec_from_file_location("kvcached.tp_ipc_util", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    yield module
+    if module._atexit_registered:
+        atexit.unregister(module.stop_worker_listener_threads)
+    module._listeners.clear()
 
 
 def _success_response(command: str) -> dict[str, Any]:
@@ -77,122 +55,85 @@ def _success_response(command: str) -> dict[str, Any]:
     return response
 
 
-def test_distributed_map_reserves_per_device_before_concurrent_commit(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    events: list[tuple[str, int]] = []
+@pytest.fixture
+def worker_replies(ipc, monkeypatch):
+    """Record the wire commands. Each case overrides just the replies it needs."""
+    def install(reply=None, *, cached=True):
+        if cached:
+            ipc._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
+        events: list[tuple[str, int]] = []
 
-    async def exchange(rank, message, pp_rank=0):
-        events.append((message["cmd"], rank))
-        if message["cmd"] == "get_physical_device_id":
-            return {"status": "success", "physical_device_id": f"gpu-{rank}"}
-        return _success_response(message["cmd"])
+        async def exchange(rank, message, pp_rank=0):
+            command = message["cmd"]
+            events.append((command, rank))
+            if reply is not None:
+                response = reply(rank, command)
+                if response is not None:
+                    return response
+            if command == "get_physical_device_id":
+                return {"status": "success", "physical_device_id": f"gpu-{rank}"}
+            return _success_response(command)
 
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        tp_ipc_util.broadcast_map_to_kv_tensors(2, [0], group_id=7)
-        assert events == [
-            ("get_physical_device_id", 0),
-            ("get_physical_device_id", 1),
-            ("prepare_map_to_kv_tensors", 0),
-            ("prepare_map_to_kv_tensors", 1),
-            ("commit_prepared_map", 0),
-            ("commit_prepared_map", 1),
-            ("finalize_map_to_kv_tensors", 0),
-            ("finalize_map_to_kv_tensors", 1),
-        ]
-    finally:
-        _restore_tp_ipc_util(previous)
+        monkeypatch.setattr(ipc, "_send_and_receive_message", exchange)
+        return events
+
+    return install
 
 
-def test_physical_device_ids_are_cached_between_transactions(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    commands: list[str] = []
-
-    async def exchange(rank, message, pp_rank=0):
-        commands.append(message["cmd"])
-        if message["cmd"] == "get_physical_device_id":
-            return {"status": "success", "physical_device_id": f"gpu-{rank}"}
-        return _success_response(message["cmd"])
-
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        tp_ipc_util.broadcast_map_to_kv_tensors(2, [0])
-        tp_ipc_util.broadcast_map_to_kv_tensors(2, [16])
-        assert commands.count("get_physical_device_id") == 2
-        assert commands.count("prepare_map_to_kv_tensors") == 4
-    finally:
-        _restore_tp_ipc_util(previous)
+def test_distributed_map_reserves_per_device_and_caches_its_identity(ipc, worker_replies):
+    events = worker_replies(cached=False)
+    ipc.broadcast_map_to_kv_tensors(2, [0], group_id=7)
+    phases = [(cmd, rank) for cmd in ("prepare_map_to_kv_tensors", "commit_prepared_map",
+                                      "finalize_map_to_kv_tensors") for rank in (0, 1)]
+    assert events == [("get_physical_device_id", 0), ("get_physical_device_id", 1)] + phases
+    events.clear()
+    ipc.broadcast_map_to_kv_tensors(2, [16], group_id=7)
+    assert events == phases
 
 
-def test_prepare_failure_aborts_unmapped_reservations_without_commit(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    tp_ipc_util._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events: list[tuple[str, int]] = []
-
-    async def exchange(rank, message, pp_rank=0):
-        events.append((message["cmd"], rank))
-        if message["cmd"] == "prepare_map_to_kv_tensors" and rank == 1:
+def test_prepare_failure_aborts_unmapped_reservations_without_commit(ipc, worker_replies):
+    def reply(rank, command):
+        if command == "prepare_map_to_kv_tensors" and rank == 1:
             return {
                 "status": "error",
                 "message": "capacity_exhausted",
                 "transaction_state": "not_prepared",
             }
-        return _success_response(message["cmd"])
 
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(RuntimeError, match="capacity_exhausted"):
-            tp_ipc_util.broadcast_map_to_kv_tensors(2, [0], group_id=7)
-        assert events == [
-            ("prepare_map_to_kv_tensors", 0),
-            ("prepare_map_to_kv_tensors", 1),
-            ("abort_prepared_map", 0),
-        ]
-        assert not any("unmap" in command for command, _ in events)
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(RuntimeError, match="capacity_exhausted"):
+        ipc.broadcast_map_to_kv_tensors(2, [0], group_id=7)
+    assert events == [
+        ("prepare_map_to_kv_tensors", 0),
+        ("prepare_map_to_kv_tensors", 1),
+        ("abort_prepared_map", 0),
+    ]
 
 
 @pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
-def test_fatal_native_state_never_becomes_recoverable_or_committed(monkeypatch, phase):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events = []
-
-    async def exchange(rank, message, pp_rank=0):
-        command = message["cmd"]
-        events.append(command)
+def test_fatal_native_state_never_becomes_recoverable_or_committed(ipc, worker_replies, phase):
+    def reply(rank, command):
         if rank == 1 and command == phase:
             # A stale registry state must not overrule the native safety error.
             return {
                 "status": "error", "error_type": "state_consistency",
                 "transaction_state": "reserved", "message": "cleanup failed",
             }
-        return _success_response(command)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(module.MapTransactionOutcomeUnknownError, match="cleanup failed"):
-            module.broadcast_map_to_kv_tensors(2, [0])
-        assert "finalize_map_to_kv_tensors" not in events
-        assert "abort_prepared_map" not in events
-        assert "orphan_map_transaction" not in events
-        with pytest.raises(module.MapTransactionOutcomeUnknownError):
-            module.raise_if_physical_growth_unresolved()
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError, match="cleanup failed"):
+        ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert not {"finalize_map_to_kv_tensors", "abort_prepared_map", "orphan_map_transaction"}.intersection(
+        command for command, _ in events)
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError):
+        ipc.raise_if_physical_growth_unresolved()
 
 
 @pytest.mark.parametrize("state", ["prepared", "reserved", "orphaned"])
 @pytest.mark.parametrize("quota,impossible", [(False, False), (True, False), (True, True)])
-def test_prepare_failure_retains_adopted_orphan(monkeypatch, state, quota, impossible):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    tp_ipc_util._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events: list[tuple[str, int]] = []
-
-    async def exchange(rank, message, pp_rank=0):
-        events.append((message["cmd"], rank))
-        if message["cmd"] == "prepare_map_to_kv_tensors":
+def test_prepare_failure_retains_adopted_orphan(ipc, worker_replies, state, quota, impossible):
+    def reply(rank, command):
+        if command == "prepare_map_to_kv_tensors":
             if rank == 0:
                 return {"status": "success", "transaction_state": state}
             return {
@@ -202,235 +143,160 @@ def test_prepare_failure_retains_adopted_orphan(monkeypatch, state, quota, impos
                 "physical_growth": {"capacity_rejections": 1, "quota_rejections": int(quota),
                                     "quota_recovery_impossible": int(impossible)},
             }
-        if message["cmd"] == "abort_prepared_map":
+        if command == "abort_prepared_map":
             return {"status": "success", "transaction_state": "orphaned"}
-        return _success_response(message["cmd"])
 
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(tp_ipc_util.MapRetainedError, match="capacity_exhausted") as caught:
-            tp_ipc_util.broadcast_map_to_kv_tensors(2, [0], group_id=7)
-        assert isinstance(caught.value, tp_ipc_util.MapRetainedQuotaError) == impossible
-        assert events[-1] == ("orphan_map_transaction", 0)
-        assert not tp_ipc_util._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
-        assert not any("unmap" in command for command, _ in events)
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(ipc.MapRetainedError, match="capacity_exhausted") as caught:
+        ipc.broadcast_map_to_kv_tensors(2, [0], group_id=7)
+    assert isinstance(caught.value, ipc.MapRetainedQuotaError) == impossible
+    assert events[-1] == ("orphan_map_transaction", 0)
+    assert not ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
+    assert not any("unmap" in command for command, _ in events)
 
 
-def test_unknown_prepare_blocks_later_local_growth_fail_closed(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    tp_ipc_util._PHYSICAL_DEVICE_ID_CACHE[(0, 0)] = "gpu-0"
-    prepare_calls = 0
-
-    async def exchange(rank, message, pp_rank=0):
-        nonlocal prepare_calls
-        if message["cmd"] == "prepare_map_to_kv_tensors":
-            prepare_calls += 1
+def test_unknown_prepare_blocks_later_local_growth_fail_closed(ipc, worker_replies):
+    def reply(rank, command):
+        if command == "prepare_map_to_kv_tensors":
             return RuntimeError("response lost")
         return {"status": "error", "message": "listener unavailable"}
 
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(
-            tp_ipc_util.MapTransactionOutcomeUnknownError,
-            match="physical growth is blocked fail-closed",
-        ):
-            tp_ipc_util.broadcast_map_to_kv_tensors(1, [0])
-        assert len(tp_ipc_util._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS) == 1
-        with pytest.raises(
-            tp_ipc_util.MapTransactionOutcomeUnknownError,
-            match="unresolved KV map transaction",
-        ):
-            tp_ipc_util.broadcast_map_to_kv_tensors(1, [16])
-        assert prepare_calls == 1
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(
+        ipc.MapTransactionOutcomeUnknownError,
+        match="physical growth is blocked fail-closed",
+    ):
+        ipc.broadcast_map_to_kv_tensors(1, [0])
+    assert len(ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS) == 1
+    with pytest.raises(
+        ipc.MapTransactionOutcomeUnknownError,
+        match="unresolved KV map transaction",
+    ):
+        ipc.broadcast_map_to_kv_tensors(1, [16])
+    assert events.count(("prepare_map_to_kv_tensors", 0)) == 1
 
 
-def test_commit_failure_retains_mapped_pages_without_online_unmap(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    tp_ipc_util._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events: list[tuple[str, int]] = []
-
-    async def exchange(rank, message, pp_rank=0):
-        events.append((message["cmd"], rank))
-        if message["cmd"] == "commit_prepared_map" and rank == 1:
+def test_commit_failure_retains_mapped_pages_without_online_unmap(ipc, worker_replies):
+    def reply(rank, command):
+        if command == "commit_prepared_map" and rank == 1:
             return {
                 "status": "error",
                 "message": "map failed after partial commit",
                 "transaction_state": "mapped",
             }
-        return _success_response(message["cmd"])
 
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(tp_ipc_util.MapRetainedError, match="map failed after partial commit"):
-            tp_ipc_util.broadcast_map_to_kv_tensors(2, [0])
-        assert ("orphan_map_transaction", 0) in events
-        assert ("orphan_map_transaction", 1) in events
-        assert not any("unmap" in command for command, _ in events)
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(ipc.MapRetainedError, match="map failed after partial commit"):
+        ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert ("orphan_map_transaction", 0) in events
+    assert ("orphan_map_transaction", 1) in events
+    assert not any("unmap" in command for command, _ in events)
 
 
-def test_commit_response_loss_reconciles_before_finalize(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    tp_ipc_util._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events: list[tuple[str, int]] = []
-
-    async def exchange(rank, message, pp_rank=0):
-        events.append((message["cmd"], rank))
-        if message["cmd"] == "commit_prepared_map" and rank == 1:
+def test_commit_response_loss_reconciles_before_finalize(ipc, worker_replies):
+    def reply(rank, command):
+        if command == "commit_prepared_map" and rank == 1:
             return {"status": "error", "message": "success response lost"}
-        if message["cmd"] == "get_map_transaction_state":
+        if command == "get_map_transaction_state":
             return {"status": "success", "transaction_state": "prepared"}
-        return _success_response(message["cmd"])
 
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", exchange)
-    try:
-        tp_ipc_util.broadcast_map_to_kv_tensors(2, [0])
-        assert ("get_map_transaction_state", 1) in events
-        assert events[-2:] == [
-            ("finalize_map_to_kv_tensors", 0),
-            ("finalize_map_to_kv_tensors", 1),
-        ]
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert ("get_map_transaction_state", 1) in events
+    assert events[-2:] == [
+        ("finalize_map_to_kv_tensors", 0),
+        ("finalize_map_to_kv_tensors", 1),
+    ]
 
 
-def test_physical_growth_stats_include_worker_wait_and_both_phases(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    try:
-        responses = [
-            {
-                "physical_growth": {
-                    "reserve_us": 30,
-                    "ticket_wait_us": 4,
-                    "targets_count": 24,
-                    "capacity_checks": 1,
-                    "required_bytes": 1024,
-                }
-            },
-            {
-                "physical_growth": {
-                    "reserve_us": 40,
-                    "ticket_wait_us": 6,
-                    "targets_count": 24,
-                    "capacity_checks": 1,
-                    "capacity_rejections": 1,
-                    "required_bytes": 1024,
-                    "free_bytes": 900,
-                    "headroom_bytes": 100,
-                    "usable_bytes": 800,
-                    "shortfall_bytes": 224,
-                }
-            },
-            {"physical_growth": {"map_us": 50, "targets_count": 24}},
-            {"physical_growth": {"map_us": 60, "targets_count": 24}},
-        ]
-        counters = tp_ipc_util._build_physical_growth_operation_counters(
-            [0, 64], responses
-        )
-        assert counters["physical_growth_transactions_total"] == 1
-        assert counters["physical_growth_worker_operations_total"] == 4
-        assert counters["physical_growth_ticket_wait_us_total"] == 10
-        assert counters["physical_growth_reserve_us_total"] == 70
-        assert counters["physical_growth_map_us_total"] == 110
-        assert counters["physical_growth_worker_targets_total"] == 96
-        assert counters["physical_growth_capacity_checks_total"] == 2
-        assert counters["physical_growth_capacity_rejections_total"] == 1
-        assert counters["physical_growth_required_bytes_total"] == 2048
-        assert counters["physical_growth_required_bytes_max"] == 1024
-        assert counters["physical_growth_rejected_free_bytes_total"] == 900
-        assert counters["physical_growth_rejected_headroom_bytes_max"] == 100
-        assert counters["physical_growth_rejected_usable_bytes_total"] == 800
-        assert counters["physical_growth_rejected_shortfall_bytes_max"] == 224
-    finally:
-        _restore_tp_ipc_util(previous)
+def test_physical_growth_stats_include_worker_wait_and_both_phases(ipc):
+    reservation = {"targets_count": 24, "capacity_checks": 1, "required_bytes": 1024}
+    rejected = {"capacity_rejections": 1, "free_bytes": 900, "headroom_bytes": 100,
+                "usable_bytes": 800, "shortfall_bytes": 224}
+    workers = [
+        {**reservation, "reserve_us": 30, "ticket_wait_us": 4},
+        {**reservation, **rejected, "reserve_us": 40, "ticket_wait_us": 6},
+        {"map_us": 50, "targets_count": 24},
+        {"map_us": 60, "targets_count": 24},
+    ]
+    counters = ipc._build_physical_growth_operation_counters(
+        [0, 64], [{"physical_growth": stats} for stats in workers])
+    assert counters["physical_growth_transactions_total"] == 1
+    assert counters["physical_growth_worker_operations_total"] == 4
+    assert counters["physical_growth_ticket_wait_us_total"] == 10
+    assert counters["physical_growth_reserve_us_total"] == 70
+    assert counters["physical_growth_map_us_total"] == 110
+    assert counters["physical_growth_worker_targets_total"] == 96
+    assert counters["physical_growth_capacity_checks_total"] == 2
+    assert counters["physical_growth_capacity_rejections_total"] == 1
+    assert counters["physical_growth_required_bytes_total"] == 2048
+    assert counters["physical_growth_required_bytes_max"] == 1024
+    assert counters["physical_growth_rejected_free_bytes_total"] == 900
+    assert counters["physical_growth_rejected_headroom_bytes_max"] == 100
+    assert counters["physical_growth_rejected_usable_bytes_total"] == 800
+    assert counters["physical_growth_rejected_shortfall_bytes_max"] == 224
 
 
-def test_orphan_can_be_adopted_across_repeated_same_payload_retries(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    try:
-        registry = tp_ipc_util._MapTransactionRegistry()
-        registry.record_reserved("failed", 7, [64, 0])
-        registry.mark_mapped("failed", 7, [64, 0])
-        registry.mark_prepared("failed", 7, [64, 0])
-        assert registry.mark_orphan("failed", 7, [64, 0]) == "orphaned"
-        assert registry.adopt_orphan("retry", 7, [0, 64]) == "failed"
-        registry.mark_prepared("retry", 7, [0, 64])
-        assert registry.finalize("retry", 7, [0, 64]) == "committed"
-    finally:
-        _restore_tp_ipc_util(previous)
+def test_orphan_can_be_adopted_across_repeated_same_payload_retries(ipc):
+    registry = ipc._MapTransactionRegistry()
+    registry.record_reserved("failed", 7, [64, 0])
+    registry.mark_mapped("failed", 7, [64, 0])
+    registry.mark_prepared("failed", 7, [64, 0])
+    assert registry.mark_orphan("failed", 7, [64, 0]) == "orphaned"
+    assert registry.adopt_orphan("retry", 7, [0, 64]) == "failed"
+    registry.mark_prepared("retry", 7, [0, 64])
+    assert registry.finalize("retry", 7, [0, 64]) == "committed"
 
 
-def test_reserved_transaction_can_only_abort(monkeypatch):
-    tp_ipc_util, previous = _import_tp_ipc_util(monkeypatch)
-    try:
-        registry = tp_ipc_util._MapTransactionRegistry()
-        registry.record_reserved("reserved", 7, [0])
-        with pytest.raises(RuntimeError, match="cannot be orphaned"):
-            registry.mark_orphan("reserved", 7, [0])
-        assert registry.abort_reserved("reserved", 7, [0]) == "aborted"
-    finally:
-        _restore_tp_ipc_util(previous)
+def test_reserved_transaction_can_only_abort(ipc):
+    registry = ipc._MapTransactionRegistry()
+    registry.record_reserved("reserved", 7, [0])
+    with pytest.raises(RuntimeError, match="cannot be orphaned"):
+        registry.mark_orphan("reserved", 7, [0])
+    assert registry.abort_reserved("reserved", 7, [0]) == "aborted"
 
 
-def test_aborted_adopted_reservation_retains_mapping_for_another_retry(monkeypatch):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    try:
-        registry = module._MapTransactionRegistry(max_terminal=1)
-        registry.record_reserved("original", 7, [64, 0])
-        registry.mark_mapped("original", 7, [64, 0])
-        registry.mark_partial("original", 7, [64, 0])
-        registry.mark_prepared("original", 7, [64, 0])
-        registry.mark_orphan("original", 7, [64, 0])
-        owner = "original"
-        for retry in ("retry-1", "retry-2"):
-            assert registry.adopt_orphan(retry, 7, [0, 64]) == owner
-            registry.mark_reserved_after_orphan_adoption(retry, 7, [0, 64])
-            assert registry.abort_reserved(retry, 7, [0, 64]) == "orphaned"
-            assert registry.abort_reserved(retry, 7, [0, 64]) == "orphaned"
-            assert registry.has_live_transactions()
-            owner = retry
-        assert registry.adopt_orphan("complete", 7, [0, 64]) == owner
-        registry.mark_reserved_after_orphan_adoption("complete", 7, [0, 64])
-        registry.mark_mapped("complete", 7, [0, 64])
-        registry.mark_prepared("complete", 7, [0, 64])
-        assert registry.finalize("complete", 7, [0, 64]) == "committed"
-        assert not registry.has_live_transactions()
-        assert not registry._adopted_reservations
-    finally:
-        _restore_tp_ipc_util(previous)
+def test_aborted_adopted_reservation_retains_mapping_for_another_retry(ipc):
+    registry = ipc._MapTransactionRegistry(max_terminal=1)
+    registry.record_reserved("original", 7, [64, 0])
+    registry.mark_mapped("original", 7, [64, 0])
+    registry.mark_partial("original", 7, [64, 0])
+    registry.mark_prepared("original", 7, [64, 0])
+    registry.mark_orphan("original", 7, [64, 0])
+    owner = "original"
+    for retry in ("retry-1", "retry-2"):
+        assert registry.adopt_orphan(retry, 7, [0, 64]) == owner
+        registry.mark_reserved_after_orphan_adoption(retry, 7, [0, 64])
+        assert registry.abort_reserved(retry, 7, [0, 64]) == "orphaned"
+        assert registry.abort_reserved(retry, 7, [0, 64]) == "orphaned"
+        assert registry.has_live_transactions()
+        owner = retry
+    assert registry.adopt_orphan("complete", 7, [0, 64]) == owner
+    registry.mark_reserved_after_orphan_adoption("complete", 7, [0, 64])
+    registry.mark_mapped("complete", 7, [0, 64])
+    registry.mark_prepared("complete", 7, [0, 64])
+    assert registry.finalize("complete", 7, [0, 64]) == "committed"
+    assert not registry.has_live_transactions()
+    assert not registry._adopted_reservations
 
 
-def test_commit_failure_preserves_adopted_mapping_after_aborting_reservation(monkeypatch):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-
-    async def exchange(rank, message, pp_rank=0):
-        command = message["cmd"]
+def test_commit_failure_preserves_adopted_mapping_after_aborting_reservation(ipc, worker_replies):
+    def reply(rank, command):
         if command == "commit_prepared_map":
             return {"status": "error", "transaction_state": "reserved"}
         if command == "abort_prepared_map" and rank == 0:
             return {"status": "success", "transaction_state": "orphaned"}
-        return _success_response(command)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(module.MapRetainedError):
-            module.broadcast_map_to_kv_tensors(2, [0])
-        assert not module._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
-    finally:
-        _restore_tp_ipc_util(previous)
+    worker_replies(reply)
+    with pytest.raises(ipc.MapRetainedError):
+        ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert not ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
 
 
 @pytest.mark.parametrize("lost", ["request", "response"])
-def test_finalize_loss_reconciles_worker_bookkeeping(monkeypatch, lost):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    registries = [module._MapTransactionRegistry(), module._MapTransactionRegistry()]
+def test_finalize_loss_reconciles_worker_bookkeeping(ipc, monkeypatch, lost):
+    ipc._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
+    registries = [ipc._MapTransactionRegistry(), ipc._MapTransactionRegistry()]
     events = []
 
     async def exchange(rank, message, pp_rank=0):
@@ -451,135 +317,93 @@ def test_finalize_loss_reconciles_worker_bookkeeping(monkeypatch, lost):
             registry.finalize(*args)
         return {"status": "success", "transaction_state": registry.state(*args)}
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        module.broadcast_map_to_kv_tensors(2, [0])
-        assert events.count(("finalize_map_to_kv_tensors", 1)) == (2 if lost == "request" else 1)
-        assert events.count(("get_map_transaction_state", 1)) == 1
-        assert events.count(("finalize_map_to_kv_tensors", 0)) == 1
-        assert all(not registry.has_live_transactions() for registry in registries)
-        assert not module._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
-    finally:
-        _restore_tp_ipc_util(previous)
+    monkeypatch.setattr(ipc, "_send_and_receive_message", exchange)
+    ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert events.count(("finalize_map_to_kv_tensors", 1)) == (2 if lost == "request" else 1)
+    assert events.count(("get_map_transaction_state", 1)) == 1
+    assert events.count(("finalize_map_to_kv_tensors", 0)) == 1
+    assert all(not registry.has_live_transactions() for registry in registries)
+    assert not ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
 
 
 @pytest.mark.parametrize("state", ["prepared", "not_prepared", "unreachable"])
-def test_unconfirmed_finalize_blocks_growth_instead_of_leaking_live_state(monkeypatch, state):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE[(0, 0)] = "gpu-0"
-    events = []
-
-    async def exchange(rank, message, pp_rank=0):
-        command = message["cmd"]
-        events.append(command)
+def test_unconfirmed_finalize_blocks_growth_instead_of_leaking_live_state(ipc, worker_replies, state):
+    def reply(rank, command):
         if command == "finalize_map_to_kv_tensors":
             raise ConnectionError("finalize lost")
         if command == "get_map_transaction_state":
             if state == "unreachable":
                 raise ConnectionError("worker unreachable")
             return {"status": "success", "transaction_state": state}
-        return _success_response(command)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(module.MapTransactionOutcomeUnknownError, match="finalize"):
-            module.broadcast_map_to_kv_tensors(1, [0])
-        assert events.count("finalize_map_to_kv_tensors") == (2 if state == "prepared" else 1)
-        assert events.count("prepare_map_to_kv_tensors") == 1
-        assert events.count("commit_prepared_map") == 1
-        with pytest.raises(module.MapTransactionOutcomeUnknownError):
-            module.raise_if_physical_growth_unresolved()
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError, match="finalize"):
+        ipc.broadcast_map_to_kv_tensors(1, [0])
+    assert events.count(("finalize_map_to_kv_tensors", 0)) == (2 if state == "prepared" else 1)
+    assert events.count(("prepare_map_to_kv_tensors", 0)) == 1
+    assert events.count(("commit_prepared_map", 0)) == 1
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError):
+        ipc.raise_if_physical_growth_unresolved()
 
 
 @pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
-def test_transient_state_query_failure_retries_only_unknown_rank(monkeypatch, phase):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events = []
-
-    async def exchange(rank, message, pp_rank=0):
-        command = message["cmd"]
-        events.append((command, rank))
+def test_transient_state_query_failure_retries_only_unknown_rank(ipc, worker_replies, phase):
+    def reply(rank, command):
         if command == phase and rank == 1:
             raise ConnectionError("response lost")
         if command == "get_map_transaction_state":
             if events.count((command, rank)) == 1:
                 raise ConnectionError("query response lost")
             return _success_response(phase)
-        return _success_response(command)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        module.broadcast_map_to_kv_tensors(2, [0])
-        assert events.count(("get_map_transaction_state", 1)) == 2
-        assert ("get_map_transaction_state", 0) not in events
-        assert events.count((phase, 1)) == 1
-        assert not module._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
-        assert events[-1] == ("finalize_map_to_kv_tensors", 1)
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert events.count(("get_map_transaction_state", 1)) == 2
+    assert ("get_map_transaction_state", 0) not in events
+    assert events.count((phase, 1)) == 1
+    assert not ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
+    assert events[-1] == ("finalize_map_to_kv_tensors", 1)
 
 
 @pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
-def test_unreconciled_outcome_is_terminal_without_cleanup_or_retry(monkeypatch, phase):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-    events = []
-
-    async def exchange(rank, message, pp_rank=0):
-        command = message["cmd"]
-        events.append((command, rank))
+def test_unreconciled_outcome_is_terminal_without_cleanup_or_retry(ipc, worker_replies, phase):
+    def reply(rank, command):
         if (command == phase and rank == 1) or command == "get_map_transaction_state":
             raise ConnectionError("listener unavailable")
-        return _success_response(command)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(module.MapTransactionOutcomeUnknownError, match="restart"):
-            module.broadcast_map_to_kv_tensors(2, [0], group_id=7)
-        assert events.count(("get_map_transaction_state", 1)) == 2
-        assert not any(
-            "unmap" in cmd or cmd in {"abort_prepared_map", "orphan_map_transaction"}
-            for cmd, _ in events
-        )
-        calls = len(events)
-        with pytest.raises(module.MapTransactionOutcomeUnknownError):
-            module.broadcast_map_to_kv_tensors(2, [16], group_id=8)
-        assert len(events) == calls
-        assert issubclass(module.MapTransactionOutcomeUnknownError, module.StateConsistencyError)
-    finally:
-        _restore_tp_ipc_util(previous)
+    events = worker_replies(reply)
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError, match="restart"):
+        ipc.broadcast_map_to_kv_tensors(2, [0], group_id=7)
+    assert events.count(("get_map_transaction_state", 1)) == 2
+    assert not any(
+        "unmap" in cmd or cmd in {"abort_prepared_map", "orphan_map_transaction"}
+        for cmd, _ in events
+    )
+    calls = len(events)
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError):
+        ipc.broadcast_map_to_kv_tensors(2, [16], group_id=8)
+    assert len(events) == calls
+    assert issubclass(ipc.MapTransactionOutcomeUnknownError, ipc.StateConsistencyError)
 
 
 @pytest.mark.parametrize("cleanup", ["abort_prepared_map", "orphan_map_transaction"])
-def test_unconfirmed_cleanup_latches_terminal_failure(monkeypatch, cleanup):
-    module, previous = _import_tp_ipc_util(monkeypatch)
-    module._PHYSICAL_DEVICE_ID_CACHE.update({(0, 0): "gpu-0", (0, 1): "gpu-1"})
-
-    async def exchange(rank, message, pp_rank=0):
-        command = message["cmd"]
+def test_unconfirmed_cleanup_latches_terminal_failure(ipc, worker_replies, cleanup):
+    def reply(rank, command):
         if command == "prepare_map_to_kv_tensors" and rank == 1:
             return {"status": "error", "transaction_state": "not_prepared"}
         if command == "prepare_map_to_kv_tensors" and cleanup == "orphan_map_transaction":
             return {"status": "success", "transaction_state": "prepared"}
         if command == cleanup:
             raise ConnectionError("cleanup response lost")
-        return _success_response(command)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    try:
-        with pytest.raises(module.MapTransactionOutcomeUnknownError, match="cleanup"):
-            module.broadcast_map_to_kv_tensors(2, [0])
-        with pytest.raises(module.MapTransactionOutcomeUnknownError, match="cleanup"):
-            module.raise_if_physical_growth_unresolved()
-    finally:
-        _restore_tp_ipc_util(previous)
+    worker_replies(reply)
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError, match="cleanup"):
+        ipc.broadcast_map_to_kv_tensors(2, [0])
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError, match="cleanup"):
+        ipc.raise_if_physical_growth_unresolved()
 
 
-def test_state_queries_have_a_deadline_and_cancel_stalled_reads(monkeypatch):
-    module, previous = _import_tp_ipc_util(monkeypatch)
+def test_state_queries_have_a_deadline_and_cancel_stalled_reads(ipc, monkeypatch):
     cancelled = []
 
     async def exchange(rank, message, pp_rank=0):
@@ -588,21 +412,17 @@ def test_state_queries_have_a_deadline_and_cancel_stalled_reads(monkeypatch):
         finally:
             cancelled.append(rank)
 
-    monkeypatch.setattr(module, "_send_and_receive_message", exchange)
-    monkeypatch.setattr(module, "IPC_TIMEOUT_S", 0.01)
-    try:
-        states, failures = asyncio.run(module._reconcile_map_transaction_states(
-            [(0, 0)], [ConnectionError("lost")], [0], 0, "stalled"
-        ))
-        assert states == {}
-        assert len(failures) == 1
-        assert cancelled == [0, 0]
-    finally:
-        _restore_tp_ipc_util(previous)
+    monkeypatch.setattr(ipc, "_send_and_receive_message", exchange)
+    monkeypatch.setattr(ipc, "IPC_TIMEOUT_S", 0.01)
+    states, failures = asyncio.run(ipc._reconcile_map_transaction_states(
+        [(0, 0)], [ConnectionError("lost")], [0], 0, "stalled"
+    ))
+    assert states == {}
+    assert len(failures) == 1
+    assert cancelled == [0, 0]
 
 
-def test_readiness_timeout_cancels_stalled_exchange(monkeypatch):
-    module, previous = _import_tp_ipc_util(monkeypatch)
+def test_readiness_timeout_cancels_stalled_exchange(ipc, monkeypatch):
     cancelled = []
 
     async def stalled(*args):
@@ -611,23 +431,18 @@ def test_readiness_timeout_cancels_stalled_exchange(monkeypatch):
         finally:
             cancelled.append(True)
 
-    monkeypatch.setattr(module, "_broadcast_kv_tensors_created", stalled)
-    try:
-        with pytest.raises(asyncio.TimeoutError):
-            module.broadcast_kv_tensors_created(2, timeout_s=0.01)
-        assert cancelled == [True]
-    finally:
-        _restore_tp_ipc_util(previous)
+    monkeypatch.setattr(ipc, "_broadcast_kv_tensors_created", stalled)
+    with pytest.raises(asyncio.TimeoutError):
+        ipc.broadcast_kv_tensors_created(2, timeout_s=0.01)
+    assert cancelled == [True]
 
 
 @pytest.mark.parametrize("bad_payload", [b"", b"\x00", b"\x00" * 4, None])
-def test_listener_survives_malformed_first_message(monkeypatch, tmp_path, bad_payload):
-    module, previous = _import_tp_ipc_util(monkeypatch)
+def test_listener_survives_malformed_first_message(ipc, monkeypatch, tmp_path, bad_payload):
     torch = sys.modules["torch"]
     monkeypatch.setattr(torch, "cuda", types.SimpleNamespace(
         current_device=lambda: 0, set_device=lambda device: None,
     ), raising=False)
-    targets = []
 
     def wire(message):
         payload = pickle.dumps(message)
@@ -651,40 +466,21 @@ def test_listener_survives_malformed_first_message(monkeypatch, tmp_path, bad_pa
 
     bad = Connection(wire([]) if bad_payload is None else bad_payload)
     good = Connection(wire({"cmd": "get_physical_device_id"}))
-    connections = iter([bad, good])
+    server = Mock(spec=["bind", "listen", "accept"])
+    server.accept.side_effect = [(bad, None), (good, None)]
+    thread_factory = Mock()
 
-    class Server:
-        def bind(self, path):
-            pass
-
-        def listen(self):
-            pass
-
-        def accept(self):
-            return next(connections), None
-
-    class Thread:
-        def __init__(self, target, daemon):
-            targets.append(target)
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(module, "SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(module.socket, "AF_UNIX", 1, raising=False)
-    monkeypatch.setattr(module.socket, "socket", lambda *args: Server())
-    monkeypatch.setattr(module.threading, "Thread", Thread)
-    try:
-        module.start_worker_listener_thread(0)
-        with pytest.raises(StopIteration):
-            targets[0]()
-        assert bad.response is not None
-        assert bad.response["status"] == "error"
-        assert "transaction_state" not in bad.response
-        assert good.response == {
-            "status": "success", "physical_device_id": "0000:00:00.0",
-        }
-        assert bad.closed and good.closed
-    finally:
-        module._listeners.clear()
-        _restore_tp_ipc_util(previous)
+    monkeypatch.setattr(ipc, "SOCKET_DIR", str(tmp_path))
+    monkeypatch.setattr(ipc.socket, "AF_UNIX", 1, raising=False)
+    monkeypatch.setattr(ipc.socket, "socket", lambda *args: server)
+    monkeypatch.setattr(ipc.threading, "Thread", thread_factory)
+    ipc.start_worker_listener_thread(0)
+    with pytest.raises(StopIteration):
+        thread_factory.call_args.kwargs["target"]()
+    assert bad.response is not None
+    assert bad.response["status"] == "error"
+    assert "transaction_state" not in bad.response
+    assert good.response == {
+        "status": "success", "physical_device_id": "0000:00:00.0",
+    }
+    assert bad.closed and good.closed
