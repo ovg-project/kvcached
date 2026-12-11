@@ -23,7 +23,6 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
-from packaging.specifiers import Specifier
 
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
@@ -1313,7 +1312,9 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
                 block_bytes = getattr(planning, "_get_kv_cache_bytes_per_block", None)
                 if block_bytes is not None and not self._is_already_patched(block_bytes, "packed_dsa"):
-                    from kvcached.integration.vllm.model_runner_v2 import with_packed_dsa_block_bytes
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        with_packed_dsa_block_bytes,
+                    )
 
                     aligned_block_bytes = with_packed_dsa_block_bytes(block_bytes)
 
