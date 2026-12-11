@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.34, and 0.30–0.34 event support.
+"""Native hash semantics in vLLM 0.26 through 0.35, and 0.30–0.35 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -52,10 +52,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.34")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.35")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.34")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.35")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -73,8 +73,8 @@ def native_pool_factory(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0, geometry=None):
-        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.")):
-            pytest.skip("Elastic KV event checks target vLLM 0.30–0.34")
+        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30–0.35")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         setattr(interface, "_create_cache_manager", lambda *args: physical)
@@ -175,6 +175,39 @@ def cache_full(pool, block):
 
 def cache_partial(pool, block, num_tokens):
     return pool.cache_partial_block(request(), block, num_tokens, 0, 16)
+
+
+def test_superseded_checkpoints_keep_fifo_eviction_order(native_pool_factory):
+    pool, _ = native_pool_factory(size=7)
+    ordinary, first, second, immediate, held, reused = pool.get_new_blocks(6)
+    for block in (ordinary, first, second, immediate, held, reused):
+        cache_full(pool, block)
+    pool.free_blocks([ordinary, first, second, reused])
+    pool.deprioritize_blocks([first, held, reused])
+    pool.deprioritize_blocks([second])
+    pool.touch([reused])
+    pool.free_blocks([reused])
+    pool.free_blocks([immediate], evict_first=True)
+    assert [pool.get_new_blocks(1)[0] for _ in range(5)] == [
+        immediate, first, second, ordinary, reused,
+    ]
+    assert held.ref_cnt == 1
+
+
+def test_deprioritizing_foreign_or_released_id_preserves_local_owner(native_pool_factory):
+    pool, _ = native_pool_factory(size=4)
+    other, _ = native_pool_factory(size=4)
+    ordinary, latest, uncached = pool.get_new_blocks(3)
+    _, foreign = other.get_new_blocks(2)
+    assert foreign.block_id == latest.block_id
+    cache_full(other, foreign)
+    other.free_blocks([foreign])
+    for block in (ordinary, latest):
+        cache_full(pool, block)
+    pool.free_blocks([ordinary, latest, uncached])
+    pool.deprioritize_blocks([foreign, uncached, pool.null_block])
+    assert pool.get_new_blocks(1) == [uncached]
+    assert pool.get_new_blocks(1) == [ordinary]
 
 
 def test_deferred_free_returns_blocks_to_their_owner(native_pool_factory):

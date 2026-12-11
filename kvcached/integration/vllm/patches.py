@@ -19,6 +19,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from copy import copy
 from functools import wraps
+from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
@@ -655,7 +656,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         native_kv_events = bool(
             self.detected_version
-            and VersionRange(">=0.30.0,<0.35.0.dev0").contains(self.detected_version)
+            and VersionRange(">=0.30.0,<0.36.0.dev0").contains(self.detected_version)
         )
 
         class ElasticBlockPool(BlockPool):  # type: ignore
@@ -689,7 +690,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 if enable_kv_cache_events and not native_kv_events:
                     raise KVCachedConfigError(
-                        "Elastic KV cache events require vLLM 0.30.x through 0.34.x")
+                        "Elastic KV cache events require vLLM 0.30.x through 0.35.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
                 self._qsa_allocatable_blocks = (
@@ -760,6 +761,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 # LRU evictable pool: blocks with ref_cnt==0 retained for
                 # cross-request prefix reuse. Insertion order = LRU order.
                 self._evictable_blocks: OrderedDict[int, KVCacheBlock] = OrderedDict()
+                self._early_evictions: OrderedDict[int, None] = OrderedDict()
                 self._page_eviction: DenseEvictionIndex | PageEvictionIndex | None = None
                 if enable_caching and self._dense_blocks is not None:
                     self._page_eviction = DenseEvictionIndex(self._dense_blocks)
@@ -788,6 +790,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         len(self._evictable_blocks) - self.max_cached_blocks)
 
             def _remove_evictable(self, block_id: int) -> Optional[KVCacheBlock]:
+                self._early_evictions.pop(block_id, None)
                 block = self._evictable_blocks.pop(block_id, None)
                 if block is not None and self._page_eviction is not None:
                     self._page_eviction.remove(block_id)
@@ -898,6 +901,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     return []
                 return self._page_eviction.victims(num_to_evict)
 
+            def _eviction_order(self) -> Iterable[int]:
+                ordinary = (bid for bid in self._evictable_blocks if bid not in self._early_evictions)
+                return chain(self._early_evictions, ordinary)
+
             def _evict_blocks_from_pool(self,
                                         num_to_evict: int,
                                         page_aware: bool = True) -> int:
@@ -909,7 +916,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 release (cap trimming): a page returns memory only once every
                 block on it is free.
 
-                With page_aware clear, evicts in pure LRU order. Callers that
+                With page_aware clear, honors early evictions, then LRU order. Callers that
                 reuse the freed logical slot immediately (allocation shortage)
                 get no page benefit -- the page is neither unmapped nor
                 remapped -- so reordering victims by page only trades away a
@@ -927,7 +934,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 # Stop as soon as the budget is filled, including for pure LRU
                 # allocation shortages. Never copy the whole evictable pool.
                 if len(ordered) < num_to_evict:
-                    for bid in self._evictable_blocks:
+                    for bid in self._eviction_order():
                         if bid not in chosen:
                             ordered.append(bid)
                             if len(ordered) == num_to_evict:
@@ -1012,7 +1019,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                         fresh = (max(0, num_blocks - len(self._evictable_blocks)) if attempt
                                  else min(num_blocks, self._dense_blocks.available_size()))
-                        reused = list(islice(self._evictable_blocks, num_blocks - fresh))
+                        reused = list(islice(self._eviction_order(), num_blocks - fresh))
                         if fresh + len(reused) == num_blocks:
                             block_ids = self._dense_blocks.alloc(fresh)
                             if block_ids is not None:
@@ -1109,7 +1116,8 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                             block.reset_hash()
                             uncached_to_free.append(block.block_id)
                 for block_id in reversed(priority_ids):
-                    self._evictable_blocks.move_to_end(block_id, last=False)
+                    self._early_evictions[block_id] = None
+                    self._early_evictions.move_to_end(block_id, last=False)
                 if uncached_to_free:
                     self._free_block_ids(uncached_to_free)
 
@@ -1155,6 +1163,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         block.reset_hash()
                     ids_to_free = list(self._evictable_blocks.keys())
                     self._evictable_blocks.clear()
+                    self._early_evictions.clear()
                     self._free_block_ids(ids_to_free)
 
                 if self._page_eviction is not None:
@@ -1201,7 +1210,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.35.0.dev0").contains(self.detected_version):
+        if self.detected_version and VersionRange(">=0.26.0,<0.36.0.dev0").contains(self.detected_version):
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
