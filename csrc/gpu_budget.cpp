@@ -22,7 +22,7 @@
 
 namespace kvcached {
 namespace {
-constexpr uint64_t kMagic = 0x4b56425544473131ULL;
+constexpr uint64_t kMagic = 0x4b56425544473132ULL;
 constexpr size_t kInstances = 128;
 constexpr size_t kPools = 1024;
 constexpr size_t kName = 192;
@@ -182,6 +182,7 @@ struct GpuBudget::Shared {
     Observed<uint64_t> min;
     Observed<int64_t> priority;
     Observed<uint64_t> headroom;
+    Observed<uint64_t> allow_running_reclaim;
     Observed<uint64_t> demand;
     Observed<uint64_t> empty;
     Observed<uint64_t> cache;
@@ -530,6 +531,7 @@ size_t GpuBudget::register_pool(const std::string &instance, int64_t group,
         entry.min = startup.min_bytes;
         entry.priority = startup.priority;
         entry.headroom = startup.headroom_bytes;
+        entry.allow_running_reclaim = 1;
         entry.generation = add(shared_->next_generation, 1);
         shared_->next_generation = entry.generation;
         publish(entry.valid, 1);
@@ -823,6 +825,8 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
       const Tier tier = step == 0 ? kEmpty : step == 1 ? kCache : kRunning;
       std::vector<size_t> victims;
       for (size_t i = 0; i < kInstances; ++i) {
+        if (tier == kRunning && !data->instances[i].allow_running_reclaim)
+          continue;
         if (detailed[i]) {
           if (left[tier][i] && priority(i) < priority(requester) &&
               std::any_of(live_pools[i].begin(), live_pools[i].end(),
@@ -1153,6 +1157,7 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
   state.min_bytes = entry.min;
   state.priority = entry.priority;
   state.headroom_bytes = entry.headroom;
+  state.allow_running_reclaim = entry.allow_running_reclaim != 0;
   state.watermark_bytes = watermark_locked(instance, data);
   const auto plan = reclaim_locked(instance, data);
   state.reclaim_bytes = plan.total();
@@ -1261,6 +1266,9 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
           (update.min_bytes && *update.min_bytes != entry.min) ||
           (update.priority && *update.priority != entry.priority) ||
           (update.headroom_bytes && *update.headroom_bytes != entry.headroom) ||
+          (update.allow_running_reclaim.has_value() &&
+           *update.allow_running_reclaim !=
+               (entry.allow_running_reclaim != 0)) ||
           (update.retention_tokens &&
            (entry.retention_revision != *revision ||
             *update.retention_tokens != entry.retention_tokens)))
@@ -1308,6 +1316,8 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
     entry.priority = *update.priority;
   if (update.headroom_bytes)
     publish(entry.headroom, *update.headroom_bytes);
+  if (update.allow_running_reclaim.has_value())
+    publish(entry.allow_running_reclaim, *update.allow_running_reclaim);
   entry.revision =
       revision.value_or(entry.has_revision ? entry.revision + 1 : 1);
   entry.has_revision = 1;

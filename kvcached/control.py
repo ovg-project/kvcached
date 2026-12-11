@@ -116,6 +116,7 @@ def set_instance_memory_limit(
 def set_instance_controls(
     *, limit_bytes: int | None = None, min_bytes: int | None = None,
     priority: int | None = None, headroom_bytes: int | None = None,
+    allow_running_reclaim: bool | None = None,
     revision: int | Mapping[str, int] | None = None,
     instance_name: str | None = None,
     generations: Mapping[str, int] | None = None,
@@ -126,16 +127,24 @@ def set_instance_controls(
     Besides max (``limit_bytes``), an instance has a reclaim floor
     (``min_bytes``), a priority (an integer, larger is more important) and a
     ``headroom_bytes`` kept from lower priorities, in bytes per GPU as max is.
+    Set ``allow_running_reclaim=False`` to keep this instance's running KV out
+    of cross-instance reclaim plans. Empty pages and evictable prefixes can
+    still be reclaimed. New instances allow running reclaim by default.
     Fields left None keep their value. All controls share one revision, with
     the retry rules of set_instance_memory_limit(): a retry of a revision must
     carry the values it published.
     """
     given = {"limit_bytes": limit_bytes, "min_bytes": min_bytes,
-             "priority": priority, "headroom_bytes": headroom_bytes}
+             "priority": priority, "headroom_bytes": headroom_bytes,
+             "allow_running_reclaim": allow_running_reclaim}
     fields = {name: value for name, value in given.items() if value is not None}
     if not fields:
         raise ValueError("set_instance_controls needs at least one control")
     for name, value in fields.items():
+        if name == "allow_running_reclaim":
+            if not isinstance(value, bool):
+                raise ValueError("allow_running_reclaim must be a bool")
+            continue
         low, high, kind = ((-(1 << 63), (1 << 63) - 1, "an int64") if name == "priority"
                            else (0, (1 << 64) - 1, "a uint64 byte count"))
         if not isinstance(value, int) or not low <= value <= high:
@@ -148,7 +157,7 @@ def set_instance_controls(
 
 def _publish(
     publish_one: Callable[[Any, str, str, int, int | None], Mapping[str, Any]],
-    fields: dict[str, int], revision: int | Mapping[str, int] | None,
+    fields: dict[str, int | bool], revision: int | Mapping[str, int] | None,
     instance_name: str | None, generations: Mapping[str, int] | None,
     gpu_ids: list[str] | None,
     *, snapshot: dict[str, Any] | None = None,

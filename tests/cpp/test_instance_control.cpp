@@ -18,6 +18,88 @@
 
 using namespace kvcached;
 
+void test_running_reclaim_policy(const std::string &directory) {
+  const auto ledger = directory + "/running-reclaim";
+  auto budget = GpuBudget::connect(ledger, [] { return 64; });
+  const auto low = budget->register_pool("low", 0);
+  const auto low_sibling = budget->register_pool("low", 1);
+  const auto mid = budget->register_pool("mid", 0, InstancePolicy{0, 1, 0});
+  const auto high = budget->register_pool("high", 0, InstancePolicy{0, 2, 0});
+  for (const auto slot : {low, low_sibling, mid, high}) {
+    budget->configure_control_pool(slot, slot == high ? 64 : 32, 4, true,
+                                   slot == low || slot == low_sibling ? 2 : 1);
+    budget->ready_control_pool(slot);
+  }
+  std::vector<std::unique_ptr<BudgetReceipt>> held;
+  for (const auto slot : {low, low_sibling, mid}) {
+    auto grant = budget->grant(slot, 16);
+    held.push_back(grant->take(16));
+    grant->finish();
+  }
+
+  auto writer = GpuBudget::open_control(ledger);
+  const auto initial = writer->query_control("low");
+  const auto generation = initial.generation;
+  assert(initial.allow_running_reclaim);
+  const auto limit = writer->publish_control("low", 64, generation);
+  assert(limit.status == "accepted");
+  budget->set_demand(high, 48);
+
+  ControlUpdate enable, disable;
+  enable.allow_running_reclaim = true;
+  disable.allow_running_reclaim = false;
+  for (bool detailed : {false, true}) {
+    if (detailed) {
+      assert(writer->post_pool_reclaimable(
+          "low", generation,
+          {{low, budget->control_state(low).pool_owner, 4, 4, 0},
+           {low_sibling, budget->control_state(low_sibling).pool_owner, 0, 4,
+            0}}));
+    } else {
+      budget->set_reclaimable(low, 4, 8, 0);
+    }
+    // With 16 bytes free, high needs 32 back. Low can supply 12 idle bytes.
+    assert(budget->reclaim_plan(low).running_bytes == 20);
+    assert(budget->reclaim_plan(mid).running_bytes == 0);
+
+    const auto protected_state =
+        writer->publish_control("low", disable, generation);
+    assert(protected_state.status == "accepted");
+    assert(!protected_state.allow_running_reclaim);
+    assert(!writer->observe_control("low").allow_running_reclaim);
+    assert(!budget->control_state(low_sibling).allow_running_reclaim);
+    assert(protected_state.limit_revision == limit.revision);
+    assert(budget->control_state(low).pool_target_bytes == 32);
+    const auto low_plan = budget->reclaim_plan(low);
+    assert(low_plan.empty_bytes == 4 && low_plan.cache_bytes == 8);
+    assert(low_plan.running_bytes == 0);
+    assert(budget->reclaim_plan(mid).running_bytes == 16);
+
+    const auto revision = protected_state.revision;
+    assert(
+        writer->publish_control("low", disable, generation, revision).status ==
+        "idempotent");
+    assert(
+        writer->publish_control("low", enable, generation, revision).status ==
+        "conflict");
+    assert(writer->publish_control("low", enable, generation + 1).status ==
+           "instance_changed");
+    assert(writer->publish_control("low", enable, generation).status ==
+           "accepted");
+    assert(
+        writer->publish_control("low", disable, generation, revision).status ==
+        "stale");
+    assert(writer->query_control("low").allow_running_reclaim);
+  }
+  assert(budget->acknowledge_control(low, limit.revision));
+  assert(budget->acknowledge_control(low_sibling, limit.revision));
+  assert(writer->query_control("low").convergence == "converged");
+  held.clear();
+  writer.reset();
+  budget.reset();
+  unlink(ledger.c_str());
+}
+
 void test_pool_reclaim(const std::string &directory) {
   {
     const auto ledger = directory + "/pool-registration-order";
@@ -237,6 +319,7 @@ void test_pool_reclaim(const std::string &directory) {
 int main(int argc, char **argv) {
   char directory[] = "/tmp/kvcached-control-XXXXXX";
   assert(mkdtemp(directory));
+  test_running_reclaim_policy(directory);
   if (argc == 2 && std::string(argv[1]) == "--pool-reclaim") {
     test_pool_reclaim(directory);
     std::filesystem::remove_all(directory);
@@ -519,8 +602,12 @@ int main(int argc, char **argv) {
     old->configure_control_pool(slot, 120, 12, true);
     old->ready_control_pool(slot);
     auto writer = GpuBudget::open_control(path);
-    auto before = writer->publish_control(
-        "restart", 60, old->query_control("restart").generation);
+    const auto generation = old->query_control("restart").generation;
+    ControlUpdate disable;
+    disable.allow_running_reclaim = false;
+    assert(!writer->publish_control("restart", disable, generation)
+                .allow_running_reclaim);
+    auto before = writer->publish_control("restart", 60, generation);
     old.reset();
     auto replacement = GpuBudget::connect(path, [] { return 1000; });
     slot = replacement->register_pool("restart", 0);
@@ -528,6 +615,7 @@ int main(int argc, char **argv) {
     replacement->ready_control_pool(slot);
     auto after = replacement->control_state(slot);
     assert(after.generation != before.generation && !after.published);
+    assert(after.allow_running_reclaim);
     assert(
         writer
             ->publish_control("restart", 60, before.generation, before.revision)
