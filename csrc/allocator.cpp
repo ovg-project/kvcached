@@ -355,7 +355,6 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
     throw std::invalid_argument(
         "num_layers and num_kv_buffers must both be positive");
   }
-  num_layers_ = num_layers;
   num_kv_buffers_ = num_kv_buffers;
   unified_pool_ = unified_pool;
   // Ensure size is aligned to page size.
@@ -370,22 +369,25 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
       checked_transaction_bytes(page_size_, static_cast<size_t>(num_layers)),
       static_cast<size_t>(num_kv_buffers));
 
-  if (contiguous_layout_) {
-    // For contiguous layout, we use compound page which groups all layers
-    // together for a single page. num_kv_buffers is 2 for MHA (K+V) and
-    // 1 for MLA (combined KV).
-    size_t compound_page_size = page_size_ * num_layers * num_kv_buffers;
-    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, compound_page_size);
-    // We can use the aligned size directly for contiguous layout too because
-    // both compound_page_size and aligned_size are already/will be multiplied
-    // by num_layers.
-    return create_kv_tensors_contiguous_(aligned_size, dtype, dev_str,
-                                         num_layers, compound_page_size);
-  } else {
-    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, page_size_);
-    return create_kv_tensors_per_layer_(kv_prefix, aligned_size, dtype, dev_str,
-                                        num_layers);
-  }
+  const size_t zero_bytes =
+      contiguous_layout_ ? physical_bytes_per_offset_ : page_size_;
+  auto allocate = [&] {
+    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, zero_bytes);
+  };
+  ensure_budget_locked_();
+  if (budget_)
+    budget_->allocate_zero_page(
+        budget_slot_, zero_bytes, [this] { return sample_budget_capacity_(); },
+        allocate);
+  else
+    allocate();
+  auto tensors = contiguous_layout_
+                     ? create_kv_tensors_contiguous_(
+                           aligned_size, dtype, dev_str, num_layers, zero_bytes)
+                     : create_kv_tensors_per_layer_(kv_prefix, aligned_size,
+                                                    dtype, dev_str, num_layers);
+  num_layers_ = num_layers;
+  return tensors;
 }
 
 int64_t FTensorAllocator::sample_budget_capacity_() {
@@ -416,6 +418,18 @@ BudgetSnapshot FTensorAllocator::physical_budget_state() {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_budget_locked_();
   return budget_ ? budget_->snapshot(budget_slot_) : BudgetSnapshot{};
+}
+
+std::optional<BudgetSnapshot>
+FTensorAllocator::startup_physical_budget_state() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_budget_locked_();
+  BudgetSnapshot state;
+  if (budget_ &&
+      budget_->recalibrate([this] { return sample_budget_capacity_(); },
+                           budget_slot_, &state))
+    return state;
+  return std::nullopt;
 }
 
 int64_t FTensorAllocator::available_physical_bytes() {
@@ -754,8 +768,10 @@ void FTensorAllocator::reserve_targets_(
             receipt->release();
           throw;
         }
-        if (receipt)
+        if (receipt) {
+          grant->materialized(ftensor->page_size_);
           page->attach_budget(std::move(receipt));
+        }
         reserved.push_back(ReservedMapping{ftensor, offset, std::move(page)});
       }
     }

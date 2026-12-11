@@ -175,7 +175,7 @@ vmm_ops.shutdown_kvcached()
             assert vmm_ops.physical_budget_state()["instance_limit_bytes"] == (1 << 64) - 1
             assert vmm_ops.map_to_kv_tensors([0], 0)
             if case == "missing-ledger-teardown":
-                paths = list(Path(os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"]).glob("*.budget*"))
+                paths = list(Path(os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"]).glob("*.budget-v2"))
                 assert len(paths) == 1
                 ledger = paths[0]
                 retained = ledger.with_name(ledger.name + ".retained")
