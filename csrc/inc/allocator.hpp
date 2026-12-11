@@ -86,6 +86,7 @@ public:
   static FTensorAllocator *global_allocator(int64_t group_id = 0);
   void destroy();
   BudgetSnapshot physical_budget_state();
+  std::optional<BudgetSnapshot> startup_physical_budget_state();
   int64_t available_physical_bytes();
   // Post the instance's demand on this GPU (see GpuBudget::set_demand).
   void set_kv_demand(uint64_t bytes);
@@ -102,6 +103,7 @@ public:
                                              uint64_t minimum_pages = 0);
   InstanceControl instance_control_state();
   bool acknowledge_instance_control(uint64_t revision);
+  bool set_instance_control_can_shrink(bool can_shrink);
   std::string instance_control_path();
   static std::string instance_control_name() { return g_instance_name_; }
 

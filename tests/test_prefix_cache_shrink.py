@@ -12,6 +12,7 @@ engine idled and under traffic alike.
 No GPU, vLLM or C++ extension required.
 """
 
+import logging
 import queue
 import random
 import sys
@@ -136,6 +137,9 @@ class ShrinkablePageAllocator:
 
     def get_num_free_pages(self) -> int:
         return max(0, self.total_pages - len(self.inuse))
+
+    def get_num_total_pages(self) -> int:
+        return self.total_pages
 
     def get_avail_physical_pages(self) -> int:
         return MAX_PAGES
@@ -657,8 +661,10 @@ def sglang_scheduler(monkeypatch):
     monkeypatch.setattr("kvcached.integration.sglang.scheduler.pipeline.sum_pipeline_counts",
                         lambda scheduler, count: count)
     def initialize(*args, **kwargs):
-        state = getattr(manager, "_runtime_control").test_state
-        state["can_shrink"] = kwargs["can_shrink"](manager)
+        control = getattr(manager, "_runtime_control")
+        control.can_shrink = kwargs["can_shrink"](manager)
+        control.test_state["can_shrink"] = control.can_shrink and not kwargs.get("initially_held", False)
+        state = control.test_state
         if "count_participants" in kwargs:
             state["expected_participants"] = kwargs["count_participants"](1)
         return (manager,)
@@ -763,7 +769,8 @@ def tp_lockstep(monkeypatch):
         assert op == "MAX"
         state.groups.append(list(groups))
         state.reduces.append(list(counts))
-        return [max(here, there) for here, there in zip(counts, state.peer or [0] * len(counts))]
+        peer = state.peer + [0] * (len(counts) - len(state.peer))
+        return [max(here, there) for here, there in zip(counts, peer)]
 
     parallel_state = SimpleNamespace(
         get_attn_tp_group=lambda: SimpleNamespace(world_size=2, cpu_group="tp-cpu-group"),
@@ -843,53 +850,66 @@ def test_sglang_tensor_parallel_hicache_without_victim_agreement_keeps_cap(
     assert len(scheduler.tree_cache.cached) == 32
 
 
+@pytest.mark.parametrize("write_policy", ["write_through", "write_back"])
 def test_sglang_tensor_parallel_hicache_evicts_agreed_victims(
-        sglang_scheduler, tp_lockstep, monkeypatch):
+        sglang_scheduler, tp_lockstep, monkeypatch, write_policy):
     """With victim agreement available, the agreed count goes through it
-    instead of native eviction."""
-    from kvcached.integration.sglang import hicache_retention
-
-    hicache = _hicache("write_through")
-    trims: List[tuple] = []
-    monkeypatch.setattr(hicache_retention, "parallel_trim_cache", lambda scheduler: hicache)
-
-    def evict_agreed(cache, tokens):
-        trims.append((cache, tokens))
-        victims, fake.cached = fake.cached[:tokens], fake.cached[tokens:]
-        fake.manager.free(victims)
-        return True
-
-    monkeypatch.setattr(hicache_retention, "evict_parallel_hicache", evict_agreed)
-    monkeypatch.setattr(sglang_scheduler, "enable_hierarchical_cache", True, raising=False)
-    scheduler = sglang_scheduler(tp_size=2)
+    instead of native eviction, under either write policy."""
+    scheduler, _, trims = _hicache_scheduler(sglang_scheduler, monkeypatch, write_policy)
     fake = scheduler.tree_cache
     fake.evicting_threads.clear()
-    manager = fake.manager
-    manager.set_memory_limit(manager.page_size * LIMIT_PAGES)
 
     _idle_round(scheduler)
 
-    assert trims == [(hicache, (9 - LIMIT_PAGES) * BLOCKS_PER_PAGE)]
+    excess_tokens = (9 - LIMIT_PAGES) * BLOCKS_PER_PAGE
+    through = write_policy == "write_through"
+    assert tp_lockstep.reduces == [[tokens, 0, int(through), int(not through), 0]
+                                  for tokens in (0, excess_tokens)]
+    assert trims == [excess_tokens]
     assert fake.evicting_threads == []  # native evict() never ran
-    assert manager._runtime_control.test_state["can_shrink"] is True
+    assert fake.manager._runtime_control.test_state["can_shrink"] is True
 
 
 def _hicache(write_policy: str) -> SimpleNamespace:
     """A HiCache whose device leaves the victim protocol (#641) tracks."""
     from kvcached.integration.sglang.hicache_retention import _DeviceLeaves
 
-    return SimpleNamespace(cache_controller=SimpleNamespace(write_policy=write_policy),
+    return SimpleNamespace(cache_controller=SimpleNamespace(write_policy=write_policy,
+                                                            mem_pool_host=SimpleNamespace(available_size=lambda: 32)),
                            evictable_leaves=_DeviceLeaves())
 
 
+@pytest.mark.parametrize("pools, room", [
+    ("single", 32),
+    ("group", 32),       # 0.5.20 unified cache, FULL only
+    ("group+swa", None),    # a side pool may be the one that is full
+    ("slotted", None),      # rounds allocations up to its own slots
+    ("buffer", None),       # buffer-only mode keeps nothing on host
+])
+def test_write_back_host_room_counts_one_kv_host_pool(pools, room):
+    from kvcached.integration.sglang.hicache_retention import _host_room
+
+    pool = SimpleNamespace(available_size=lambda: 32)
+    if pools == "slotted":
+        pool.slot_page_size = 64
+    host = {"single": pool, "slotted": pool, "buffer": pool,
+            "group": SimpleNamespace(entries=[SimpleNamespace(host_pool=pool)]),
+            "group+swa": SimpleNamespace(entries=[SimpleNamespace(host_pool=pool)] * 2)}[pools]
+    cache = SimpleNamespace(cache_controller=SimpleNamespace(mem_pool_host=host),
+                            buffer_pipeline=object() if pools == "buffer" else None)
+    assert _host_room(cache) == room
+
+
+@pytest.mark.parametrize("write_policy", ["write_through", "write_back"])
 def test_sglang_tensor_parallel_hicache_without_victim_protocol_keeps_cap(
-        sglang_scheduler, tp_lockstep, monkeypatch):
+        sglang_scheduler, tp_lockstep, monkeypatch, write_policy):
     """Before 0.5.18 a TP HiCache has the controller and write policy, but
     the victim protocol is not installed and the leaves stay a native set.
-    An agreed count would evict nothing, so the pool keeps the cap."""
+    An agreed count would evict nothing, so the pool keeps the cap. So does
+    a write-back cache, which could switch to write-through at runtime."""
     from kvcached.integration.sglang import hicache_retention
 
-    hicache = _hicache("write_through")
+    hicache = _hicache(write_policy)
     hicache.evictable_leaves = set()
     monkeypatch.setattr(hicache_retention, "parallel_trim_cache", lambda scheduler: hicache)
     monkeypatch.setattr(sglang_scheduler, "enable_hierarchical_cache", True, raising=False)
@@ -959,7 +979,7 @@ def test_sglang_tensor_parallel_continues_a_hicache_trim_every_pass(
     scheduler.on_idle()
     # Continued on the next two passes, each after the group still needs space.
     assert calls[1:] == [0, 0]
-    assert len(tp_lockstep.reduces) == 3
+    assert len(tp_lockstep.reduces) == 4  # startup agreement and three trim polls
     scheduler.on_idle()
     assert len(calls) == 3
 
@@ -977,7 +997,7 @@ def test_sglang_tensor_parallel_hicache_trim_stops_once_no_rank_needs_space(
 
     def evict_agreed(cache, tokens):
         calls.append(tokens)
-        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0)
+        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0, cache.cache_controller.write_policy)
 
     monkeypatch.setattr(hicache_retention, "evict_parallel_hicache", evict_agreed)
     monkeypatch.setattr(sglang_scheduler, "enable_hierarchical_cache", True, raising=False)
@@ -1021,23 +1041,98 @@ def test_lockstep_evicts_once_per_component(monkeypatch):
     assert reclaimed == [0, 1, 2]
 
 
-def test_sglang_tensor_parallel_hicache_write_back_keeps_cap(
-        sglang_scheduler, tp_lockstep, monkeypatch):
-    """Victim agreement trims only a write-through cache, so a write-back
-    HiCache keeps the native cap instead of a shrink that never finishes."""
+def _hicache_scheduler(sglang_scheduler, monkeypatch, write_policy, *, hicache=None):
+    """A TP2 scheduler over a fake HiCache whose agreed trims free the
+    oldest cached tokens. Returns the scheduler and the trims requested."""
     from kvcached.integration.sglang import hicache_retention
 
-    monkeypatch.setattr(hicache_retention, "parallel_trim_cache",
-                        lambda scheduler: _hicache("write_back"))
+    if hicache is None:
+        hicache = _hicache(write_policy)
+    trims: List[int] = []
+
+    def evict_agreed(cache, tokens):
+        trims.append(tokens)
+        fake = scheduler.tree_cache
+        victims, fake.cached = fake.cached[:tokens], fake.cached[tokens:]
+        fake.manager.free(victims)
+        cache._kvcached_shrink_trim = None
+        return True
+
+    monkeypatch.setattr(hicache_retention, "parallel_trim_cache", lambda scheduler: hicache)
+    monkeypatch.setattr(hicache_retention, "evict_parallel_hicache", evict_agreed)
     monkeypatch.setattr(sglang_scheduler, "enable_hierarchical_cache", True, raising=False)
     scheduler = sglang_scheduler(tp_size=2)
     manager = scheduler.tree_cache.manager
+    manager.set_memory_limit(manager.page_size * LIMIT_PAGES)
+    return scheduler, hicache, trims
 
+
+def test_sglang_tensor_parallel_hicache_holds_while_write_policies_differ(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """Ranks on different write policies cannot agree on what a victim is.
+    Every rank holds off: kvctl sees the lower max unsupported, a warning is
+    logged once, and the shrink resumes once the policies agree again."""
+    scheduler, _, trims = _hicache_scheduler(sglang_scheduler, monkeypatch, "write_back")
+    manager = scheduler.tree_cache.manager
+    tp_lockstep.peer.extend([0, 0, 1, 0])  # the peer switched to write-through
+
+    warnings: List[str] = []
+    # The kvcached logger does not propagate to caplog.
+    monkeypatch.setattr(logging.getLogger("kvcached"), "warning",
+                        lambda message, *args: warnings.append(message % args))
+    _idle_round(scheduler)
     _idle_round(scheduler)
 
-    assert manager._runtime_control.test_state["can_shrink"] is False
-    assert tp_lockstep.reduces == []
-    assert len(scheduler.tree_cache.cached) == 32
+    assert trims == [] and len(scheduler.tree_cache.cached) == 32
+    assert manager.memory_limit_state()["status"] == "unsupported"
+    assert len([message for message in warnings if "Holding KV pool shrinks" in message]) == 1
+
+    tp_lockstep.peer[:] = [0, 0, 0, 1]
+    for _ in range(4):
+        if manager.memory_limit_state()["status"] == "converged":
+            break
+        _idle_round(scheduler)
+    _assert_sglang_within_limit(scheduler)
+
+
+@pytest.mark.parametrize("unsupported_peer", [False, True])
+def test_sglang_holds_write_back_for_unsupported_host_pool(
+        sglang_scheduler, tp_lockstep, monkeypatch, unsupported_peer):
+    hicache = _hicache("write_back")
+    if unsupported_peer:
+        tp_lockstep.peer[:] = [0, 0, 0, 1, 1]
+    else:
+        hicache.cache_controller.mem_pool_host = SimpleNamespace(entries=[object(), object()])
+    scheduler, _, trims = _hicache_scheduler(sglang_scheduler, monkeypatch, "write_back", hicache=hicache)
+    manager = scheduler.tree_cache.manager
+    assert manager.memory_limit_state()["status"] == "unsupported"
+    manager.alloc(0)
+    assert not manager.in_shrink
+    _idle_round(scheduler)
+    assert trims == []
+    assert manager.memory_limit_state()["status"] == "unsupported"
+
+
+def test_sglang_tensor_parallel_hicache_trim_stops_once_write_policies_differ(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """A pending victim-agreement trim stops on every rank once the ranks'
+    write policies differ at runtime."""
+    from kvcached.integration.sglang import hicache_retention
+
+    scheduler, hicache, trims = _hicache_scheduler(sglang_scheduler, monkeypatch, "write_through")
+
+    def evict_agreed(cache, tokens):
+        trims.append(tokens)
+        # Still pending.
+        cache._kvcached_shrink_trim = hicache_retention._ShrinkTrim(0, cache.cache_controller.write_policy)
+
+    monkeypatch.setattr(hicache_retention, "evict_parallel_hicache", evict_agreed)
+    _idle_round(scheduler)
+    tp_lockstep.peer.extend([0, 0, 0, 1])  # the peer switched to write-back
+    scheduler.on_idle()
+
+    assert trims[1:] == []
+    assert not hicache_retention.parallel_hicache_trim_pending(hicache)
 
 
 @pytest.mark.parametrize("hicache", [False, True])
@@ -1314,6 +1409,20 @@ def test_component_limit_reclaims_only_its_unprotected_prefix(
     assert 0 in manager.page_allocator.inuse  # Permanent sentinel survives.
     assert other.page_allocator.inuse == other_pages
     assert cached[component]  # Stop once the physical target is satisfied.
+
+
+def test_full_only_dsa_reclaimer_reads_the_ordinary_radix_counter():
+    from kvcached.integration.sglang import patches
+
+    manager = SimpleNamespace(page_size=16, block_mem_size=16)
+    backing = SimpleNamespace(manager=manager, native_page_bytes=8)
+    cache = SimpleNamespace(page_size=4, evictable_size=lambda: 24,
+                            full_evictable_size=lambda: 0)
+    allocator = SimpleNamespace(page_size=4, _kvcached_native_dsa=True,
+                                _kvcached_dsa_mla_backing=backing)
+    scheduler = type("Scheduler", (), {"tree_cache": cache, "token_to_kv_pool_allocator": allocator})()
+    reclaimer = patches._PrefixCacheShrinkReclaimer(scheduler, manager)
+    assert reclaimer.count_pages() == 3
 
 
 def test_dsv4_reclaimer_converts_physical_bytes_to_native_tokens():

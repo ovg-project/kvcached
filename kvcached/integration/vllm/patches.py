@@ -1326,6 +1326,42 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
+        if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
+            scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
+            if scheduler_config is not None:
+                from vllm.v1.core import kv_cache_utils
+
+                block_bytes = getattr(kv_cache_utils, "_get_kv_cache_bytes_per_block", None)
+                if block_bytes is not None and not self._is_already_patched(block_bytes, "packed_dsa"):
+                    from kvcached.integration.vllm.model_runner_v2 import packed_dsa_block_bytes
+
+                    @wraps(block_bytes)
+                    def aligned_block_bytes(kv_cache_groups):
+                        return packed_dsa_block_bytes(kv_cache_groups, block_bytes(kv_cache_groups))
+
+                    self._mark_as_patched(aligned_block_bytes, "packed_dsa")
+                    kv_cache_utils._get_kv_cache_bytes_per_block = aligned_block_bytes
+                plan = getattr(engine_mod, "get_kv_cache_configs", None)
+                initialize = getattr(EngineCore, "_initialize_kv_caches", None)
+                if plan is not None and block_bytes is not None and initialize is not None:
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        with_pipeline_dsa_geometry,
+                        with_pipeline_executor,
+                    )
+
+                    setattr(EngineCore, "_initialize_kv_caches", with_pipeline_executor(initialize))
+                    setattr(engine_mod, "get_kv_cache_configs", with_pipeline_dsa_geometry(plan))
+
+                @wraps(scheduler_config)
+                def checked_scheduler_config(kv_cache_configs):
+                    if enable_kvcached():
+                        from kvcached.integration.vllm.model_runner_v2 import check_worker_geometry
+
+                        check_worker_geometry(kv_cache_configs)
+                    return scheduler_config(kv_cache_configs)
+
+                setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
+
         planner = getattr(engine_mod, "get_kv_cache_configs", None)
         if planner is not None and VersionRange(VLLM_MRV2_RANGE).contains(detected_version or "0"):
             from kvcached.integration.vllm.model_runner_v2 import (

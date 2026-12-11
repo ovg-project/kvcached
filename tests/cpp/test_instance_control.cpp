@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <fcntl.h>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <sys/file.h>
@@ -238,7 +239,7 @@ int main(int argc, char **argv) {
   assert(mkdtemp(directory));
   if (argc == 2 && std::string(argv[1]) == "--pool-reclaim") {
     test_pool_reclaim(directory);
-    rmdir(directory);
+    std::filesystem::remove_all(directory);
     return 0;
   }
   const auto path = std::string(directory) + "/ledger";
@@ -384,6 +385,36 @@ int main(int argc, char **argv) {
         "model", 120, budget->query_control("model").generation);
     assert(restored.convergence == "pending");
     assert(budget->acknowledge_control(slot, restored.revision));
+    assert(budget->control_state(slot).status == "converged");
+  }
+  {
+    // An engine that can no longer evict clears can_shrink: the lower max
+    // then reports unsupported and caps growth, until the engine sets it.
+    auto budget = GpuBudget::connect(path, [] { return 1000; });
+    auto slot = budget->register_pool("held", 0);
+    assert(!budget->set_control_can_shrink(slot, false)); // not ready yet
+    budget->configure_control_pool(slot, 120, 12, true);
+    budget->ready_control_pool(slot);
+    auto grant = budget->grant(slot, 48);
+    auto receipt = grant->take(48);
+    grant->finish();
+    auto lowered = budget->publish_control(
+        "held", 24, budget->query_control("held").generation);
+    assert(budget->control_state(slot).status == "pending");
+    assert(budget->set_control_can_shrink(slot, false));
+    assert(!budget->control_state(slot).can_shrink);
+    assert(budget->control_state(slot).status == "unsupported");
+    bool blocked = false;
+    try {
+      budget->grant(slot, 12);
+    } catch (const std::runtime_error &) {
+      blocked = true;
+    }
+    assert(blocked);
+    assert(budget->set_control_can_shrink(slot, true));
+    assert(budget->control_state(slot).status == "pending");
+    receipt->release();
+    assert(budget->acknowledge_control(slot, lowered.revision));
     assert(budget->control_state(slot).status == "converged");
   }
   {
@@ -1304,5 +1335,5 @@ int main(int argc, char **argv) {
   }
   test_pool_reclaim(directory);
   unlink(path.c_str());
-  rmdir(directory);
+  std::filesystem::remove_all(directory);
 }
