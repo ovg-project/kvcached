@@ -23,7 +23,6 @@ from itertools import chain
 from queue import Queue
 from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
-
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
@@ -1337,7 +1336,9 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                         from kvcached.integration.vllm.model_runner_v2 import check_worker_geometry
 
                         if any(hasattr(group, "manager_config") for cfg in kv_cache_configs for group in cfg.kv_cache_groups):
-                            from kvcached.integration.vllm.model_runner_v2 import validate_stage_mappings
+                            from kvcached.integration.vllm.model_runner_v2 import (
+                                validate_stage_mappings,
+                            )
 
                             if len(kv_cache_configs) > 1:
                                 validate_stage_mappings(kv_cache_configs)

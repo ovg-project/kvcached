@@ -343,7 +343,7 @@ def test_engine_core_rejects_partial_integration_before_initialization(
 
     patch = patches.EngineCorePatch()
     patch.detected_version = version
-    engine_mod = types.SimpleNamespace(EngineCore=EngineCore, generate_scheduler_kv_cache_config=mock.Mock())
+    engine_mod = types.SimpleNamespace(EngineCore=EngineCore)
     assert patch.patch_engine_init(engine_mod)
     config = types.SimpleNamespace(parallel_config=types.SimpleNamespace(
         tensor_parallel_size=1, pipeline_parallel_size=1,
@@ -370,10 +370,17 @@ def test_manager_groups_validate_stage_mappings_before_scheduler_config(monkeypa
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
     validate = mock.Mock(side_effect=patches.KVCachedConfigError("incompatible stage mappings"))
     monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.validate_stage_mappings", validate)
+    planning = types.ModuleType("vllm.v1.core.kv_cache_planning")
+    core = types.ModuleType("vllm.v1.core")
+    setattr(core, "kv_cache_planning", planning)
+    monkeypatch.setitem(sys.modules, core.__name__, core)
     native = mock.Mock()
     engine_mod = types.SimpleNamespace(EngineCore=type("EngineCore", (), {}), generate_scheduler_kv_cache_config=native)
     assert patch.patch_engine_init(engine_mod)
-    stages = [object(), object()]
+    stages = [
+        types.SimpleNamespace(kv_cache_groups=[types.SimpleNamespace(manager_config=object())])
+        for _ in range(2)
+    ]
     with pytest.raises(patches.KVCachedConfigError, match="incompatible stage mappings"):
         engine_mod.generate_scheduler_kv_cache_config(stages)
     validate.assert_called_once_with(stages)
