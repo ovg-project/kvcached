@@ -474,6 +474,7 @@ def test_other_connectors_are_untouched():
     from kvcached.integration.vllm.offload_pins import check_offloading_config
 
     check_offloading_config(_config("NixlConnector", tp=4), "0.20.0")
+    check_offloading_config(_config("OffloadingConnector", nested=["SimpleCPUOffloadConnector"]), "0.30.0")
     check_offloading_config(types.SimpleNamespace(kv_transfer_config=None), "0.30.0")
 
 

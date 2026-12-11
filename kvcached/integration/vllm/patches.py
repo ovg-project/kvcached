@@ -119,32 +119,16 @@ def _publish_kv_cache_events_if_idle(engine_core: Any) -> None:
 
 
 def _is_attention_spec(spec: Any) -> bool:
-    """Check if a KV cache spec is an attention-type spec.
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 
-    MLAAttentionSpec only exists in vLLM >=0.11.0. Older versions express MLA
-    as FullAttentionSpec(use_mla=True), which still matches FullAttentionSpec
-    here, so resolving MLAAttentionSpec dynamically is sufficient.
-    """
-    from vllm.v1 import kv_cache_interface
-
-    candidates = tuple(
-        cls for cls in (
-            getattr(kv_cache_interface, name, None)
-            for name in ("FullAttentionSpec", "SlidingWindowSpec", "MLAAttentionSpec")
-        )
-        if isinstance(cls, type)
-    )
-    return isinstance(spec, candidates)
+    # MLAAttentionSpec inherits FullAttentionSpec.
+    return isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
 
 
 def _is_mamba_spec(spec: Any) -> bool:
-    """Check if a KV cache spec is a MambaSpec."""
-    try:
-        from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.kv_cache_interface import MambaSpec
 
-        return isinstance(spec, MambaSpec)
-    except ImportError:
-        return False
+    return isinstance(spec, MambaSpec)
 
 
 def _get_first_attention_group(kv_cache_config: Any) -> Any:
@@ -286,11 +270,6 @@ def _infer_attention_type(kv_cache_config: Any) -> str:
     Returns one of: "MLA", "HYBRID_LINEAR", "MHA". HYBRID_LINEAR
     requires both a FullAttentionSpec group and a linear-attention
     (mamba/SSM) group to be present.
-
-    Uses `_is_mla_kv_cache_spec` for MLA detection so this works on vLLM
-    versions that express MLA via `use_mla=True` on FullAttentionSpec
-    (pre-0.11.0) as well as via the dedicated MLAAttentionSpec class
-    (0.11.0+).
     """
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
@@ -432,16 +411,13 @@ def _reshape_mamba_contiguous(
 
 
 # Version ranges for vLLM support
-VLLM_V8_RANGE = ">=0.8.4,<0.9.0"  # vLLM 0.8.x versions, need to cover 0.8.5.post1
-VLLM_V9_PLUS_RANGE = ">=0.9.0"  # vLLM 0.9.x and 0.9+.x versions
-VLLM_V9_RANGE = ">=0.9.0,<=0.9.2"  # vLLM 0.9.x versions
-VLLM_V10_RANGE = ">0.9.2"  # vLLM 0.10.x+ versions, need to cover 0.10.0rc1
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
 _MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0")
 _SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
-VLLM_ALL_RANGE = f">=0.17.0,{_SUPPORTED_CEILING}"
+VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
+VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
 VLLM_028_PLUS_RANGE = f">=0.28.0,{_SUPPORTED_CEILING}"
 VLLM_MRV2_RANGE = f">=0.29.0,{_SUPPORTED_CEILING}"
 VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
@@ -503,17 +479,8 @@ def _get_kv_cache_params(
 
 
 def _is_mla_kv_cache_spec(kv_cache_spec: Any) -> bool:
-    """Return whether this KV cache spec should use MLA layout.
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    Some vLLM versions mark MLA via `use_mla` on generic attention specs,
-    while others expose `MLAAttentionSpec`.
-    """
-    if getattr(kv_cache_spec, "use_mla", False):
-        return True
-    try:
-        from vllm.v1.kv_cache_interface import MLAAttentionSpec
-    except ImportError:
-        return False
     return isinstance(kv_cache_spec, MLAAttentionSpec)
 
 
@@ -627,18 +594,6 @@ def _make_cache_key(block_hash: Any, group_id: int) -> bytes:
     return bytes(block_hash) + group_id.to_bytes(4, "big", signed=False)
 
 
-def _reset_block_hash(block: Any) -> None:
-    """Clear vLLM's cached block hash before returning a block to kvcached."""
-    reset_hash = getattr(block, "reset_hash", None)
-    if callable(reset_hash):
-        reset_hash()
-        return
-    if hasattr(block, "_block_hash"):
-        block._block_hash = None
-    if hasattr(block, "_block_hash_num_tokens"):
-        block._block_hash_num_tokens = None
-
-
 def _set_block_hash(block: Any, key: Any) -> None:
     """Set vLLM's cached block hash across API versions.
 
@@ -652,23 +607,13 @@ def _set_block_hash(block: Any, key: Any) -> None:
         block.block_hash = key
 
 
-def _get_native_hash_block_size(
-    block_pool: Any, block_size: int, vllm_version: Optional[str],
-) -> int:
-    """Preserve native hash granularity; only pre-0.12 uses allocation blocks."""
+def _get_native_hash_block_size(block_pool: Any) -> int:
+    """Preserve the prefix hash granularity of the native block pool."""
     if block_pool is None:
         raise RuntimeError("vLLM coordinator is missing its native BlockPool")
-    if hasattr(block_pool, "hash_block_size"):
-        hash_block_size = block_pool.hash_block_size
-    elif vllm_version and VersionRange(">=0.9.0,<0.12.0").contains(vllm_version):
-        # These versions require a common block size for prefix caching and
-        # do not yet store a separate hash granularity on BlockPool.
-        hash_block_size = block_size
-    else:
-        raise RuntimeError(
-            f"vLLM {vllm_version}: native BlockPool.hash_block_size is missing; "
-            "refusing to substitute the KV allocation block size"
-        )
+    if not hasattr(block_pool, "hash_block_size"):
+        raise RuntimeError("Native BlockPool.hash_block_size is missing")
+    hash_block_size = block_pool.hash_block_size
     if not isinstance(hash_block_size, int) or hash_block_size <= 0:
         raise RuntimeError("vLLM BlockPool.hash_block_size must be a positive integer")
     return hash_block_size
@@ -682,15 +627,13 @@ def _convert_block_hashes(
     if target_block_size == hash_block_size:
         return block_hashes
 
-    import importlib
-
-    kv_cache_utils = importlib.import_module("vllm.v1.core.kv_cache_utils")
-    converter = getattr(kv_cache_utils, "BlockHashListWithBlockSize", None)
-    if converter is None:
+    try:
+        from vllm.v1.core.kv_cache_utils import BlockHashListWithBlockSize
+    except ImportError as exc:
         raise RuntimeError(
             "This vLLM version does not support heterogeneous block-hash conversion"
-        )
-    return converter(block_hashes, hash_block_size, target_block_size)
+        ) from exc
+    return BlockHashListWithBlockSize(block_hashes, hash_block_size, target_block_size)
 
 
 class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
@@ -721,6 +664,8 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
         # class declared in the TYPE_CHECKING block above stays visible for
         # type annotations inside the nested ``ElasticBlockPool`` class.
         KVCacheBlockClass = getattr(block_pool_mod, "KVCacheBlock")
+        from kvcached.integration.vllm.dense_dsa import DenseEvictionIndex
+        from kvcached.integration.vllm.page_eviction import PageEvictionIndex
 
         logger = self.logger  # Capture logger in closure
 
@@ -746,6 +691,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 num_kv_cache_groups: int = 1,
                 num_hash_lookahead_tokens: int = 0,
                 mrv2_geometry=None,
+                dense_layout=None,
             ) -> None:
                 assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
                 self.enable_prefix_cache = enable_caching
@@ -778,16 +724,25 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self.kv_event_queue = []  # type: ignore[var-annotated]
                 self.kv_block_pool = [KVCacheBlockClass(i) for i in range(num_gpu_blocks)]
 
-                if mrv2_geometry is None:
+                self._dense_blocks = None
+                if mrv2_geometry is not None:
+                    from kvcached.integration.vllm.model_runner_v2 import create_cache_manager
+
+                    self.kv_cache_manager = create_cache_manager(num_gpu_blocks, mrv2_geometry)
+                elif dense_layout is not None:
+                    from kvcached.integration.vllm.dense_dsa import DenseBlocks
+                    from kvcached.integration.vllm.interfaces import get_kv_cache_manager
+
+                    self.kv_cache_manager = get_kv_cache_manager(
+                        dense_layout.num_pages, 1, dense_layout.page_size, 1, num_kv_buffers=1,
+                        permanent_block_ids=tuple(dense_layout.null_pages()[1:]), pool_name="block_pool")
+                    self._dense_blocks = DenseBlocks(dense_layout, self.kv_cache_manager)
+                else:
                     from kvcached.integration.vllm.interfaces import get_kv_cache_manager
 
                     self.kv_cache_manager = get_kv_cache_manager(
                         num_gpu_blocks, block_size, cell_size, num_layers,
                         num_kv_buffers=num_kv_buffers, pool_name="block_pool")
-                else:
-                    from kvcached.integration.vllm.model_runner_v2 import create_cache_manager
-
-                    self.kv_cache_manager = create_cache_manager(num_gpu_blocks, mrv2_geometry)
 
                 # Allocate a dedicated null block – a placeholder for skipped
                 # positions (e.g. sliding-window / chunked-local attention).
@@ -822,13 +777,11 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 # cross-request prefix reuse. Insertion order = LRU order.
                 self._evictable_blocks: OrderedDict[int, KVCacheBlock] = OrderedDict()
                 self._early_evictions: OrderedDict[int, None] = OrderedDict()
-                from kvcached.integration.vllm.page_eviction import PageEvictionIndex
-
-                self._page_eviction = (
-                    PageEvictionIndex(self.kv_cache_manager)
-                    if enable_caching and getattr(self.kv_cache_manager, "page_allocator", None) is not None
-                    else None
-                )
+                self._page_eviction: DenseEvictionIndex | PageEvictionIndex | None = None
+                if enable_caching and self._dense_blocks is not None:
+                    self._page_eviction = DenseEvictionIndex(self._dense_blocks)
+                elif enable_caching and getattr(self.kv_cache_manager, "page_allocator", None) is not None:
+                    self._page_eviction = PageEvictionIndex(self.kv_cache_manager)
                 register_reclaimer = getattr(
                     self.kv_cache_manager, "_register_shrink_reclaimer", None)
                 if self._page_eviction is not None and register_reclaimer is not None:
@@ -859,7 +812,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return block
 
             def _free_block_ids(self, block_ids: list[int]) -> None:
-                self.kv_cache_manager.free(block_ids)
+                self._block_allocator.free(block_ids)
                 if self._page_eviction is not None:
                     self._page_eviction.changed(block_ids)
 
@@ -883,21 +836,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
             def get_cached_block(
                 self,
                 block_hash: Any,
-                kv_cache_group_ids: Optional[Iterable[int]] = None,
-            ) -> Optional[Any]:
+                kv_cache_group_ids: list[int],
+            ) -> Optional[list[KVCacheBlock]]:
                 if not self.enable_prefix_cache:
                     return None
-
-                # Backward compatibility:
-                # - Older vLLM versions call get_cached_block(block_hash)
-                #   and expect a single KVCacheBlock.
-                # - Newer hybrid-attention paths pass multiple group ids and
-                #   expect one block per group.
-                if kv_cache_group_ids is None:
-                    key = _make_cache_key(block_hash, 0)
-                    return self._get_one_cached_block(key)
-                if isinstance(kv_cache_group_ids, int):
-                    kv_cache_group_ids = [int(kv_cache_group_ids)]
 
                 cached_blocks: list[KVCacheBlock] = []
                 for group_id in kv_cache_group_ids:
@@ -915,53 +857,14 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self,
                 request: "Request",
                 blocks: list[KVCacheBlock],
-                *args: Any,
-                **kwargs: Any,
+                num_cached_blocks: int,
+                num_full_blocks: int,
+                block_size: int,
+                kv_cache_group_id: int,
+                block_mask: Optional[list[bool]] = None,
             ) -> None:
                 if not self.enable_prefix_cache:
                     return
-
-                # Compatibility with vLLM call signatures across versions:
-                # - (request, blocks, num_cached_blocks, num_full_blocks, block_size[, kv_cache_group_id])
-                # - (request, blocks, block_hashes, num_cached_blocks, num_full_blocks, block_size[, kv_cache_group_id], hash_fn)
-                # - keyword variants containing block_hashes/hash_fn.
-                block_hashes = kwargs.pop("block_hashes", None)
-                num_cached_blocks = kwargs.pop("num_cached_blocks", None)
-                num_full_blocks = kwargs.pop("num_full_blocks", None)
-                _block_size = kwargs.pop("block_size", None)
-                kv_cache_group_id = kwargs.pop("kv_cache_group_id", 0)
-                block_mask = kwargs.pop("block_mask", None)
-                _hash_fn = kwargs.pop("hash_fn", None)
-
-                remaining_args = list(args)
-                if block_hashes is None and remaining_args and isinstance(remaining_args[0], (list, tuple)):
-                    block_hashes = remaining_args.pop(0)
-
-                if num_cached_blocks is None and remaining_args:
-                    num_cached_blocks = remaining_args.pop(0)
-                if num_full_blocks is None and remaining_args:
-                    num_full_blocks = remaining_args.pop(0)
-                if _block_size is None and remaining_args:
-                    _block_size = remaining_args.pop(0)
-                if remaining_args and isinstance(remaining_args[0], int):
-                    kv_cache_group_id = remaining_args.pop(0)
-                if (
-                    block_mask is None
-                    and remaining_args
-                    and isinstance(remaining_args[0], (list, tuple))
-                ):
-                    block_mask = remaining_args.pop(0)
-                if remaining_args:
-                    # Final positional argument is typically hash_fn; ignored.
-                    _hash_fn = remaining_args.pop(0)
-
-                if num_cached_blocks is None or num_full_blocks is None:
-                    raise TypeError(
-                        "cache_full_blocks requires num_cached_blocks and num_full_blocks"
-                    )
-                num_cached_blocks = int(num_cached_blocks)
-                num_full_blocks = int(num_full_blocks)
-                kv_cache_group_id = int(kv_cache_group_id)
 
                 if num_cached_blocks >= num_full_blocks:
                     return
@@ -969,18 +872,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
                 assert block_mask is None or len(block_mask) == len(new_full_blocks)
 
-                if block_hashes is None:
-                    assert hasattr(request, "block_hashes"), "Request missing block_hashes attribute"
-                    target_block_size = (
-                        self.hash_block_size
-                        if _block_size is None
-                        else int(_block_size)
-                    )
-                    block_hashes = _convert_block_hashes(
-                        request.block_hashes,
-                        self.hash_block_size,
-                        target_block_size,
-                    )
+                block_hashes = _convert_block_hashes(
+                    request.block_hashes, self.hash_block_size, block_size,
+                )
                 assert len(block_hashes) >= num_full_blocks, \
                     f"Request has {len(block_hashes)} hashes but need {num_full_blocks}"
 
@@ -1002,7 +896,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     previous_key = self._block_id_to_key.get(block.block_id)
                     if previous_key is not None and previous_key != key:
                         self._remove_cached_block(previous_key, block.block_id)
-                        _reset_block_hash(block)
+                        block.reset_hash()
                     if getattr(block, "block_hash", None) is None:
                         _set_block_hash(block, key)
                     self._cached_blocks.setdefault(key, {})[block.block_id] = block
@@ -1060,15 +954,18 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 return self._evict_block_ids(ordered)
 
-            def _evict_block_ids(self, block_ids: list[int]) -> int:
-                """Drop evictable blocks from the prefix cache, free to kvcached."""
+            def _forget_prefixes(self, block_ids: list[int]) -> None:
                 for bid in block_ids:
                     block = self._remove_evictable(bid)
                     key = self._block_id_to_key.pop(bid, None)
                     if key is not None:
                         self._remove_cached_block(key, bid)
                     if block is not None:
-                        _reset_block_hash(block)
+                        block.reset_hash()
+
+            def _evict_block_ids(self, block_ids: list[int]) -> int:
+                """Drop evictable blocks from the prefix cache, free to kvcached."""
+                self._forget_prefixes(block_ids)
                 if block_ids:
                     self._free_block_ids(block_ids)
                 if not self._evictable_blocks and self._page_eviction is not None:
@@ -1104,6 +1001,11 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     return 0
                 victims = self._page_eviction.victims(
                     len(self._evictable_blocks), max_pages=pages)
+                if isinstance(self._page_eviction, DenseEvictionIndex):
+                    backing = self._page_eviction.blocks
+                    before = backing.unclaimed_pages
+                    self._evict_block_ids(victims)
+                    return backing.unclaimed_pages - before
                 evicted = len({self._page_eviction.page_id(bid) for bid in victims})
                 self._evict_block_ids(victims)
                 return evicted
@@ -1111,6 +1013,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
             def get_new_blocks(
                 self, num_blocks: int
             ) -> list[KVCacheBlock]:
+                if self._dense_blocks is not None:
+                    self.kv_cache_manager.apply_resize_target()
+                    self.kv_cache_manager.reclaim_for_shrink()
                 if num_blocks > self.get_num_free_blocks():
                     # Scheduler preflight is a snapshot, not a reservation:
                     # a colocated engine may have consumed physical capacity.
@@ -1118,7 +1023,23 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         f"Cannot get {num_blocks} free blocks from the pool")
 
                 block_ids: Optional[list[int]] = None
-                for _ in range(2):
+                for attempt in range(2):
+                    if self._dense_blocks is not None:
+                        # Reuse cached IDs only after all new backing is secured.
+                        # A rejected map must leave their native prefix keys live.
+                        from itertools import islice
+
+                        fresh = (max(0, num_blocks - len(self._evictable_blocks)) if attempt
+                                 else min(num_blocks, self._dense_blocks.available_size()))
+                        reused = list(islice(self._evictable_blocks, num_blocks - fresh))
+                        if fresh + len(reused) == num_blocks:
+                            block_ids = self._dense_blocks.alloc(fresh)
+                            if block_ids is not None:
+                                self._forget_prefixes(reused)
+                                block_ids.extend(reused)
+                                self._dense_blocks.step_blocks += num_blocks
+                                break
+                        continue
                     if self.enable_prefix_cache:
                         kvcached_free = self.kv_cache_manager.available_size()
                         if kvcached_free < num_blocks and self._evictable_blocks:
@@ -1140,7 +1061,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     # without also swallowing real contract violations.
                     raise KVCachePoolExhausted(
                         "Unable to allocate KV cache blocks from physical pool; "
-                        f"requested={num_blocks}, available={self.kv_cache_manager.available_size()}"
+                        f"requested={num_blocks}, available={self._block_allocator.available_size()}"
                     )
 
                 # alloc() returns either None or exactly num_blocks ids
@@ -1159,20 +1080,13 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return blocks
 
             def touch(
-                self, blocks: list[KVCacheBlock] | tuple[list[KVCacheBlock], ...]
+                self, blocks: Iterable[KVCacheBlock]
             ) -> None:
                 if not self.enable_prefix_cache:
                     return
-                if isinstance(blocks, tuple):
-                    for block_list in blocks:
-                        for block in block_list:
-                            block.ref_cnt += 1
-                            # Reactivate: remove from evictable pool
-                            self._remove_evictable(block.block_id)
-                else:
-                    for block in blocks:
-                        block.ref_cnt += 1
-                        self._remove_evictable(block.block_id)
+                for block in blocks:
+                    block.ref_cnt += 1
+                    self._remove_evictable(block.block_id)
 
             def free_blocks(
                 self,
@@ -1192,7 +1106,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         if block is not None and not getattr(block, "is_null", False)
                     ]
                     if block_ids:
-                        self.kv_cache_manager.free(block_ids)
+                        self._block_allocator.free(block_ids)
                     return
 
                 uncached_to_free: list[int] = []
@@ -1211,7 +1125,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                                 self._page_eviction.add(block.block_id)
                         else:
                             # Uncached block (e.g. partial): free immediately
-                            _reset_block_hash(block)
+                            block.reset_hash()
                             uncached_to_free.append(block.block_id)
                 for block_id in reversed(priority_ids):
                     self._early_evictions[block_id] = None
@@ -1239,11 +1153,11 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     if key is not None:
                         block = self._remove_cached_block(key, bid)
                         if block is not None:
-                            _reset_block_hash(block)
+                            block.reset_hash()
                         removed += 1
-                    if bid in self._evictable_blocks:
-                        block = self._remove_evictable(bid)
-                        _reset_block_hash(block)
+                    block = self._remove_evictable(bid)
+                    if block is not None:
+                        block.reset_hash()
                         ids_to_free.append(bid)
 
                 if ids_to_free:
@@ -1258,7 +1172,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 # Free all evictable blocks back to kvcached
                 if self._evictable_blocks:
                     for block in self._evictable_blocks.values():
-                        _reset_block_hash(block)
+                        block.reset_hash()
                     ids_to_free = list(self._evictable_blocks.keys())
                     self._evictable_blocks.clear()
                     self._early_evictions.clear()
@@ -1272,19 +1186,31 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 logger.info("Prefix cache reset")
                 return True
 
+            @property
+            def _block_allocator(self):
+                return self._dense_blocks or self.kv_cache_manager
+
             def get_num_free_blocks(self) -> int:
-                return (self.kv_cache_manager.available_size() + len(self._evictable_blocks)) if self.enable_prefix_cache else self.kv_cache_manager.available_size()
+                free = self._block_allocator.available_size()
+                return free + len(self._evictable_blocks) if self.enable_prefix_cache else free
 
             def begin_demand_step(self) -> None:
                 self.kv_cache_manager.take_step_alloc_blocks()
+                if self._dense_blocks is not None:
+                    self._dense_blocks.step_blocks = 0
 
             def post_demand_blocks(self, unfit_blocks: int) -> None:
                 # The step's need: what it allocated, including blocks freed
                 # by evicting this pool's own prefix cache, plus what did not
                 # fit. It forecasts the next step (#585).
                 manager = self.kv_cache_manager
-                need = manager.take_step_alloc_blocks() + max(0, unfit_blocks)
-                manager.post_demand(manager.demand_pages(need))
+                unfit = max(0, unfit_blocks)
+                need = manager.take_step_alloc_blocks() + unfit
+                if self._dense_blocks is not None:
+                    need = self._dense_blocks.missing_pages(self._dense_blocks.step_blocks + unfit)
+                    manager.post_demand(manager.dense_demand_pages(need))
+                else:
+                    manager.post_demand(manager.demand_pages(need))
 
             def get_usage(self) -> float:
                 capacity = self.num_gpu_blocks if self._qsa_allocatable_blocks is None else self._qsa_allocatable_blocks
@@ -1356,19 +1282,69 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
-        if detected_version and any(Specifier(f"=={release}").contains(detected_version)
-                                    for release in _MANAGER_GROUP_RELEASES):
-            make_scheduler_config = engine_mod.generate_scheduler_kv_cache_config
+        release = getattr(EngineCore, "release_kv_cache_memory", None)
+        if release is not None:
+            @wraps(release)
+            def release_kv_cache_memory(self, *args, **kwargs):
+                if enable_kvcached():
+                    raise KVCachedConfigError("Selective KV memory release is not supported with elastic KV backing")
+                return release(self, *args, **kwargs)
 
-            @wraps(make_scheduler_config)
-            def checked_scheduler_config(kv_cache_configs):
-                if enable_kvcached() and len(kv_cache_configs) > 1:
-                    from kvcached.integration.vllm.model_runner_v2 import validate_stage_mappings
+            setattr(EngineCore, "release_kv_cache_memory", release_kv_cache_memory)
 
-                    validate_stage_mappings(kv_cache_configs)
-                return make_scheduler_config(kv_cache_configs)
+        engine_proc = getattr(engine_mod, "EngineCoreProc", None)
+        prepare = getattr(engine_proc, "checkpoint_prepare", None)
+        if prepare is not None:
+            @wraps(prepare)
+            def checkpoint_prepare(self, *args, **kwargs):
+                if enable_kvcached():
+                    return "Checkpoint preparation is not supported with elastic KV backing"
+                return prepare(self, *args, **kwargs)
 
-            setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
+            setattr(engine_proc, "checkpoint_prepare", checkpoint_prepare)
+
+        if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
+            scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
+            if scheduler_config is not None:
+                if VersionRange(">=0.33.0.dev0").contains(detected_version):
+                    from vllm.v1.core import kv_cache_planning as planning
+                else:
+                    from vllm.v1.core import kv_cache_utils as planning
+
+                block_bytes = getattr(planning, "_get_kv_cache_bytes_per_block", None)
+                if block_bytes is not None and not self._is_already_patched(block_bytes, "packed_dsa"):
+                    from kvcached.integration.vllm.model_runner_v2 import with_packed_dsa_block_bytes
+
+                    aligned_block_bytes = with_packed_dsa_block_bytes(block_bytes)
+
+                    self._mark_as_patched(aligned_block_bytes, "packed_dsa")
+                    planning._get_kv_cache_bytes_per_block = aligned_block_bytes
+                plan = getattr(engine_mod, "get_kv_cache_configs", None)
+                initialize = getattr(EngineCore, "_initialize_kv_caches", None)
+                if plan is not None and block_bytes is not None and initialize is not None:
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        with_pipeline_dsa_geometry,
+                        with_pipeline_executor,
+                    )
+
+                    setattr(EngineCore, "_initialize_kv_caches", with_pipeline_executor(initialize))
+                    setattr(engine_mod, "get_kv_cache_configs", with_pipeline_dsa_geometry(plan))
+
+                @wraps(scheduler_config)
+                def checked_scheduler_config(kv_cache_configs):
+                    if enable_kvcached():
+                        from kvcached.integration.vllm.model_runner_v2 import check_worker_geometry
+
+                        if any(hasattr(group, "manager_config") for cfg in kv_cache_configs for group in cfg.kv_cache_groups):
+                            from kvcached.integration.vllm.model_runner_v2 import validate_stage_mappings
+
+                            if len(kv_cache_configs) > 1:
+                                validate_stage_mappings(kv_cache_configs)
+                        else:
+                            check_worker_geometry(kv_cache_configs)
+                    return scheduler_config(kv_cache_configs)
+
+                setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
 
         planner = getattr(engine_mod, "get_kv_cache_configs", None)
         if planner is not None and VersionRange(VLLM_MRV2_RANGE).contains(detected_version or "0"):
@@ -1633,6 +1609,21 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
             thread = threading.Thread(target=watch, name="kvcached-limit-watch", daemon=True)
             self._kvcached_limit_watch = (stop, thread)
             thread.start()
+
+        generate = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
+        if generate is not None and detected_version and VersionRange(VLLM_DENSE_DSA_RANGE).contains(detected_version):
+            @wraps(generate)
+            def generate_with_dense_layout(kv_cache_configs):
+                config = generate(kv_cache_configs)
+                if enable_kvcached():
+                    from kvcached.integration.vllm.dense_dsa import scheduler_layout
+
+                    layout = scheduler_layout(kv_cache_configs)
+                    if layout is not None:
+                        config._kvcached_dense_layout = layout
+                return config
+
+            setattr(engine_mod, "generate_scheduler_kv_cache_config", generate_with_dense_layout)
 
         self._mark_as_patched(_patched_engine_init, "init")
         EngineCore.__init__ = _patched_engine_init  # type: ignore[assignment]
@@ -2102,7 +2093,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
         # Apply version-specific patches
         return self.patch_coordinator(kvcoord_mod)
 
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def patch_coordinator(self, kvcoord_mod: types.ModuleType) -> bool:
         """Patch KVCacheCoordinator"""
         KVCacheCoordinator = self._get_target_class(kvcoord_mod)
@@ -2115,7 +2106,6 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
         original_init = KVCacheCoordinator.__init__
         logger = self.logger  # Capture logger in closure
-        detected_version = self.detected_version
         use_mrv2_geometry = bool(
             self.detected_version
             and VersionRange(VLLM_MRV2_RANGE).contains(self.detected_version)
@@ -2157,7 +2147,12 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
             geometry = None
             groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
             retention_groups = _count_prefix_cacheable_groups(groups)
-            if use_mrv2_geometry:
+            dense_layout = getattr(kv_cache_config, "_kvcached_dense_layout", None)
+            if dense_layout is not None:
+                block_size = dense_layout.block_size
+                cell_size = dense_layout.page_size
+                num_kv_buffers = group_size = 1
+            elif use_mrv2_geometry:
                 from kvcached.integration.vllm.model_runner_v2 import cache_geometry
 
                 geometry = cache_geometry(kv_cache_config)
@@ -2181,7 +2176,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 group_size = _get_group_size(kv_cache_config)
 
             hash_block_size = _get_native_hash_block_size(
-                getattr(self, "block_pool", None), block_size, detected_version,
+                getattr(self, "block_pool", None),
             )
 
             from kvcached.integration.vllm import interfaces as kvi
@@ -2228,6 +2223,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 num_hash_lookahead_tokens=getattr(native_pool, "num_hash_lookahead_tokens", 0),
                 num_kv_cache_groups=retention_groups,
                 mrv2_geometry=geometry,
+                **({"dense_layout": dense_layout} if dense_layout is not None else {}),
             )
             for manager in self.single_type_managers:
                 manager.block_pool = self.block_pool
@@ -2238,126 +2234,6 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
         self._mark_as_patched(_patched_init, "init")
         KVCacheCoordinator.__init__ = _patched_init  # type: ignore[assignment]
-        return True
-
-
-class KVCacheManagerPatch(VersionAwarePatch, BasePatch):
-    """Patch KVCacheManager to use ElasticBlockPool.
-
-    Note: this patch targets vLLM 0.8.x only, which does not support hybrid
-    models (multiple KV cache groups / SlidingWindowSpec).  Hybrid model
-    support is handled by KVCacheCoordinatorPatch (v0.9+).
-    """
-
-    library = "vllm"
-    target_module = "vllm.v1.core.kv_cache_manager"
-    target_class = "KVCacheManager"
-    patch_name = "kv_cache_manager"
-
-    def apply(self, kvcache_manager_mod: types.ModuleType) -> bool:
-        # Initialize version info
-        if not self.initialize_version_info():
-            return False
-
-        # Apply version-specific patches
-        return self.patch_kvcache_manager(kvcache_manager_mod)
-
-    @version_range(VLLM_V8_RANGE)
-    def patch_kvcache_manager(self, kvcache_manager_mod: types.ModuleType) -> bool:
-        """Patch KVCacheManager"""
-        import inspect
-
-        KVCacheManager = self._get_target_class(kvcache_manager_mod)
-        if KVCacheManager is None:
-            return False
-
-        if self._is_already_patched(KVCacheManager.__init__, "init"):
-            self.logger.debug("KVCacheManager.__init__ already patched")
-            return True
-
-        original_init = KVCacheManager.__init__
-        sig = inspect.signature(original_init)
-        logger = self.logger  # Capture logger in closure
-
-        def _patched_init(self, *args: Any, **kwargs: Any) -> None:
-            original_init(self, *args, **kwargs)
-
-            if not enable_kvcached():
-                return
-
-            try:
-                bound_args = sig.bind(self, *args, **kwargs)
-                bound_args.apply_defaults()
-                kv_cache_config = bound_args.arguments.get("kv_cache_config")
-                if kv_cache_config is None:
-                    raise ValueError("kv_cache_config is required")
-
-                self._setup_kvcached_manager(kv_cache_config)
-            except Exception as e:
-                logger.warning("Failed to patch kv_cache_manager: %s", e)
-                return
-
-        def _setup_kvcached_manager(self, kv_cache_config: Any) -> None:
-            enable_caching = getattr(self, "enable_caching", False)
-            if enable_caching:
-                # v0.8 scheduler may not wire cache_full_blocks / block_hashes
-                # the same way as v0.9+; disable until verified.
-                logger.warning(
-                    "Prefix caching not yet supported for kvcached on vLLM v0.8.x, disabling")
-                enable_caching = False
-
-            # Import ElasticBlockPool from the patched module
-            import importlib
-
-            block_pool_mod = importlib.import_module("vllm.v1.core.block_pool")
-            ElasticBlockPool = getattr(block_pool_mod, "ElasticBlockPool")
-
-            # Get required attributes from the manager instance
-            # This is a bit hacky but simplest
-            if hasattr(self, "get_kv_cache_spec"):
-                kv_cache_spec = getattr(self, "get_kv_cache_spec")().items()[0][1]
-            elif hasattr(self, "specialized_manager"):
-                kv_cache_spec = getattr(self, "specialized_manager").kv_cache_spec
-            else:
-                raise ValueError(
-                    "Unable to determine kv_cache_spec: expected get_kv_cache_spec or specialized_manager"
-                )
-
-            block_size = getattr(self, "block_size")
-            num_gpu_blocks = getattr(self, "num_gpu_blocks")
-
-            cell_size, num_kv_buffers = _get_kv_cache_params(kv_cache_spec, block_size)
-
-            # Determine number of layers
-            if hasattr(kv_cache_config, "tensors"):
-                num_layers = len(kv_cache_config.tensors)
-            elif hasattr(kv_cache_config, "kv_cache_tensors"):
-                num_layers = len(kv_cache_config.kv_cache_tensors)
-            else:
-                raise ValueError(
-                    "Unable to determine num_layers: expected tensors or kv_cache_tensors in kv_cache_config"
-                )
-
-            # Replace the block pool with ElasticBlockPool
-            self.block_pool = ElasticBlockPool(
-                num_gpu_blocks,
-                block_size,
-                cell_size=cell_size,
-                num_layers=num_layers,
-                enable_caching=enable_caching,
-                num_kv_buffers=num_kv_buffers,
-                max_cached_blocks=_get_max_cached_blocks(block_size)
-            )
-            if hasattr(self, "specialized_manager"):
-                self.specialized_manager.block_pool = self.block_pool
-                if hasattr(self.specialized_manager, "_null_block"):
-                    self.specialized_manager._null_block = self.block_pool.null_block
-
-        # Add helper methods to the class
-        KVCacheManager._setup_kvcached_manager = _setup_kvcached_manager
-
-        self._mark_as_patched(_patched_init, "init")
-        KVCacheManager.__init__ = _patched_init  # type: ignore[assignment]
         return True
 
 
@@ -2397,7 +2273,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         return success
 
     def patch_block_copy(self, gpumr_mod: types.ModuleType) -> bool:
-        """Keep native scheduling order, replacing only the V1 byte-copy helper."""
+        """Use the runner's logical copy views for in-place block copies."""
         if not VersionRange(">=0.26.0").contains(self.detected_version or "0"):
             return True
         original = getattr(gpumr_mod, "copy_kv_cache_blocks_inplace", None)
@@ -2413,6 +2289,25 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
 
         self._mark_as_patched(_patched_copy, "block_copy")
         setattr(gpumr_mod, "copy_kv_cache_blocks_inplace", _patched_copy)
+        return True
+
+    @version_range(">=0.25.0,<0.26.0.dev0")
+    def patch_dense_fp8_spec(self, GPUModelRunner) -> bool:
+        original = GPUModelRunner.get_kv_cache_spec
+        if self._is_already_patched(original, "dense_fp8_spec"):
+            return True
+
+        @wraps(original)
+        def get_specs(runner):
+            specs = original(runner)
+            if enable_kvcached():
+                from kvcached.integration.vllm.dense_dsa import normalize_fp8_specs_025
+
+                normalize_fp8_specs_025(specs)
+            return specs
+
+        self._mark_as_patched(get_specs, "dense_fp8_spec")
+        GPUModelRunner.get_kv_cache_spec = get_specs
         return True
 
     @version_range(VLLM_ALL_RANGE)
@@ -2482,87 +2377,13 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         GPUModelRunner.__init__ = _patched_mr_init  # type: ignore[assignment]
         return True
 
-    @version_range(VLLM_V8_RANGE)
-    def patch_initialize_kv_cache(self, GPUModelRunner) -> bool:
-        """Patch __init__ to initialize kvcached in workers if enabled"""
-        if self._is_already_patched(GPUModelRunner.initialize_kv_cache, "init_kv_cache"):
-            return True
-
-        original_initialize_kv_cache = GPUModelRunner.initialize_kv_cache
-
-        def _patched_initialize_kv_cache(self, kv_cache_config: Any) -> None:
-            import torch
-            from vllm.v1.utils import bind_kv_cache
-
-            from kvcached.integration.vllm import interfaces as kvi
-
-            if not enable_kvcached():
-                return original_initialize_kv_cache(self, kv_cache_config)
-
-            _validate_kv_cache_groups(kv_cache_config)
-
-            kv_caches: dict[str, torch.Tensor] = {}
-            for kv_cache_group in kv_cache_config.kv_cache_groups:
-                kv_cache_spec = kv_cache_group.kv_cache_spec
-                for layer_name in kv_cache_group.layer_names:
-                    tensor_config = kv_cache_config.tensors[layer_name]
-                    assert tensor_config.size % kv_cache_spec.page_size_bytes == 0
-                    num_blocks = tensor_config.size // kv_cache_spec.page_size_bytes
-                    assert num_blocks >= kv_cache_config.num_blocks
-
-            num_layers = _count_kv_cache_layers(kv_cache_config)
-            layer_name = list(kv_cache_config.tensors.keys())[0]
-            # All groups validated to share the same block geometry by
-            # _validate_kv_cache_groups, so group 0's spec is representative.
-            kv_cache_spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
-            tensor_config = kv_cache_config.tensors[layer_name]
-
-            attention_type = _infer_attention_type(kv_cache_config)
-            dtype = kv_cache_spec.dtype
-            num_blocks = tensor_config.size // kv_cache_spec.page_size_bytes
-            assert num_blocks >= kv_cache_config.num_blocks
-            kv_cache_shape = _get_kv_cache_shape_compat(
-                self.attn_backend,
-                num_blocks,
-                kv_cache_spec.block_size,
-                kv_cache_spec.num_kv_heads,
-                kv_cache_spec.head_size,
-                _cache_dtype_str(self),
-            )
-
-            kv_cache_buffers = kvi.alloc_kv_cache(
-                kv_cache_shape,
-                kv_cache_spec.block_size,
-                dtype,
-                self.device.type,
-                num_layers,
-                attention_type=attention_type,
-                kv_layout="NHD",
-            )
-            layer_id = 0
-            for kv_cache_group in kv_cache_config.kv_cache_groups:
-                for layer_name in kv_cache_group.layer_names:
-                    kv_caches[layer_name] = kv_cache_buffers[layer_id]
-                    layer_id += 1
-
-            bind_kv_cache(
-                kv_caches,
-                self.vllm_config.compilation_config.static_forward_context,
-                self.kv_caches,
-            )
-
-        self._mark_as_patched(_patched_initialize_kv_cache, "init_kv_cache")
-        GPUModelRunner.initialize_kv_cache = _patched_initialize_kv_cache  # type: ignore[assignment]
-        return True
-
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def add_kvcache_allocator(self, GPUModelRunner) -> bool:
         """Add kvcache allocation method to the class"""
         if hasattr(GPUModelRunner, "_allocate_kv_cache_from_kvcached"):
             return True
 
-        # Capture patch instance for version-aware access
-        patch_instance = self
+        dense_dsa = VersionRange(VLLM_DENSE_DSA_RANGE).contains(self.detected_version or "0")
 
         def _allocate_kv_cache_from_kvcached(self, kv_cache_config):
             import torch
@@ -2570,6 +2391,12 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
 
             from kvcached.integration.vllm import interfaces as kvi
 
+            if dense_dsa:
+                from kvcached.integration.vllm.dense_dsa import worker_layout
+
+                layout = worker_layout(kv_cache_config)
+                if layout is not None:
+                    return layout.reserve(kv_cache_config, self.device)
             _validate_kv_cache_groups(kv_cache_config)
 
             # Cross-layer KV sharing (issue #417): vLLM appends sharing
@@ -2625,10 +2452,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
             rep_tensor_cfg = layer_to_tensor_cfg[first_layer_name]
             num_blocks = rep_tensor_cfg.size // kv_cache_spec.page_size_bytes
 
-            # Use version-aware attention backend access
-            attn_backend_cls = patch_instance._get_version_specific_attention_backend(
-                self, kv_cache_group_id=first_attn_group_id
-            )
+            attn_backend_cls = self.attn_groups[first_attn_group_id][0].backend
 
             backend_name = (
                 attn_backend_cls.get_name() if hasattr(attn_backend_cls, "get_name")
@@ -2806,9 +2630,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
                 layer_views: dict = {}
                 for gid, grp in attn_group_list:
                     gspec = grp.kv_cache_spec
-                    gbackend = patch_instance._get_version_specific_attention_backend(
-                        self, kv_cache_group_id=gid
-                    )
+                    gbackend = self.attn_groups[gid][0].backend
                     gshape = _get_kv_cache_shape_compat(
                         gbackend, num_blocks, gspec.block_size,
                         gspec.num_kv_heads, gspec.head_size,
@@ -2840,7 +2662,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         )
         return True
 
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def patch_allocation_methods(self, GPUModelRunner) -> bool:
         """Patch the allocation methods to use kvcached when enabled"""
         if not hasattr(GPUModelRunner, "_allocate_kv_cache_tensors"):
@@ -2850,8 +2672,28 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         if self._is_already_patched(original_method, "alloc_kv_cache_tensors"):
             return True
 
+        from contextvars import ContextVar
+
+        profiling = ContextVar("kvcached_legacy_kv_profile", default=False)
+        profile = getattr(GPUModelRunner, "_init_minimal_kv_cache_for_profiling", None)
+        if profile is not None and VersionRange(VLLM_DENSE_DSA_RANGE).contains(self.detected_version or "0"):
+            @wraps(profile)
+            def profile_cache(runner, *args, **kwargs):
+                token = profiling.set(True)
+                try:
+                    return profile(runner, *args, **kwargs)
+                finally:
+                    profiling.reset(token)
+
+            GPUModelRunner._init_minimal_kv_cache_for_profiling = profile_cache
+
         def _patched_alloc_kv(self, kv_cache_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
+                if profiling.get():
+                    from kvcached.integration.vllm.dense_dsa import DenseRawTensors, worker_layout
+
+                    if worker_layout(kv_cache_config) is not None:
+                        return DenseRawTensors(original_method(self, kv_cache_config, *args, **kwargs))
                 return self._allocate_kv_cache_from_kvcached(kv_cache_config)
             return original_method(self, kv_cache_config, *args, **kwargs)
 
@@ -2859,7 +2701,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         setattr(GPUModelRunner, "_allocate_kv_cache_tensors", _patched_alloc_kv)
         return True
 
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def add_reshape_methods(self, GPUModelRunner) -> bool:
         """Add kvcache reshape method to the class"""
         if hasattr(GPUModelRunner, "_reshape_kv_cache_tensors_from_kvcached"):
@@ -2872,10 +2714,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
             self, kv_cache_config, kv_cache_raw_tensors, *args: Any, **kwargs: Any
         ):
             import torch
-            try:
-                from vllm.utils.torch_utils import get_dtype_size
-            except ImportError:
-                from vllm.utils import get_dtype_size  # type: ignore[attr-defined]
+            from vllm.utils.torch_utils import get_dtype_size
 
             kv_caches: dict[str, torch.Tensor] = {}
 
@@ -2951,7 +2790,7 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         )
         return True
 
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def patch_reshape_methods(self, GPUModelRunner) -> bool:
         """Patch the reshape methods to use kvcached when enabled"""
         if not hasattr(GPUModelRunner, "_reshape_kv_cache_tensors"):
@@ -2961,58 +2800,22 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
         if self._is_already_patched(original_method, "reshape_kv_cache_tensors"):
             return True
 
-        def _patched_reshape_kv(self, *args: Any, **kwargs: Any):
+        def _patched_reshape_kv(self, kv_cache_raw_tensors, kernel_block_sizes):
             if enable_kvcached():
-                # vLLM <0.20:  _reshape_kv_cache_tensors(self, kv_cache_config, kv_cache_raw_tensors, ...)
-                # vLLM >=0.20: _reshape_kv_cache_tensors(self, kv_cache_raw_tensors, kernel_block_sizes)
-                #   -> the kv_cache_config arg was dropped; pull it from self.kv_cache_config.
-                if args and hasattr(args[0], "kv_cache_groups"):
-                    kv_cache_config, kv_cache_raw_tensors = args[0], args[1]
-                else:
-                    kv_cache_config = getattr(self, "kv_cache_config", None)
-                    kv_cache_raw_tensors = args[0]
+                from kvcached.integration.vllm.dense_dsa import DenseRawTensors
+
+                if isinstance(kv_cache_raw_tensors, DenseRawTensors):
+                    return kv_cache_raw_tensors.record_copies(
+                        original_method(self, kv_cache_raw_tensors, kernel_block_sizes),
+                        self.kv_cache_config.num_blocks)
                 return self._reshape_kv_cache_tensors_from_kvcached(
-                    kv_cache_config, kv_cache_raw_tensors
+                    self.kv_cache_config, kv_cache_raw_tensors
                 )
-            return original_method(self, *args, **kwargs)
+            return original_method(self, kv_cache_raw_tensors, kernel_block_sizes)
 
         self._mark_as_patched(_patched_reshape_kv, "reshape_kv_cache_tensors")
         setattr(GPUModelRunner, "_reshape_kv_cache_tensors", _patched_reshape_kv)
         return True
-
-    # Version-specific helper methods for attention backend access
-    def get_attention_backend_v8(self, model_runner_instance, kv_cache_group_id=0):
-        """Get attention backend for vLLM 0.8.x versions"""
-        return model_runner_instance.attn_backend
-
-    def get_attention_backend_v9(self, model_runner_instance, kv_cache_group_id=0):
-        """Get attention backend for vLLM 0.9.x versions"""
-        return model_runner_instance.attn_backends[kv_cache_group_id]
-
-    def get_attention_backend_v10(self, model_runner_instance, kv_cache_group_id=0):
-        """Get attention backend for vLLM 0.10.x+ versions"""
-        return model_runner_instance.attn_groups[kv_cache_group_id][0].backend
-
-    def _get_version_specific_attention_backend(
-        self, model_runner_instance, kv_cache_group_id=0
-    ):
-        """Get the appropriate attention backend based on detected version"""
-        if not self.detected_version:
-            raise ValueError("vLLM version not detected")
-
-        # Use the version range infrastructure to check version compatibility
-        v8_range = VersionRange(VLLM_V8_RANGE)
-        v9_range = VersionRange(VLLM_V9_RANGE)
-        v10_range = VersionRange(VLLM_V10_RANGE)
-
-        if v10_range.contains(self.detected_version):
-            return self.get_attention_backend_v10(model_runner_instance, kv_cache_group_id)
-        elif v9_range.contains(self.detected_version):
-            return self.get_attention_backend_v9(model_runner_instance, kv_cache_group_id)
-        elif v8_range.contains(self.detected_version):
-            return self.get_attention_backend_v8(model_runner_instance, kv_cache_group_id)
-        else:
-            raise ValueError(f"Unsupported vLLM version: {self.detected_version}")
 
 
 def _is_vllm_startup_memory_guard(error: ValueError) -> bool:
@@ -3034,17 +2837,6 @@ def _get_virtual_kv_capacity_bytes(init_snapshot: Any, cache_config: Any) -> int
     return math.ceil(
         init_snapshot.total_memory * cache_config.gpu_memory_utilization
     )
-
-
-def _get_worker_total_memory_bytes(worker: Any) -> int:
-    """Read device geometry without using mutable whole-device free memory."""
-    import torch
-
-    try:
-        properties = torch.cuda.get_device_properties(worker.device)
-        return int(properties.total_memory)
-    except (AttributeError, RuntimeError, TypeError, ValueError):
-        return int(torch.cuda.mem_get_info()[1])
 
 
 def _should_profile_cudagraph_memory(worker: Any, encoder_graphs_supported: bool) -> bool:
@@ -3266,16 +3058,6 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
 
                 return None
 
-            # vLLM 0.8.x predates MemorySnapshot/request_memory but is still
-            # supported by kvcached. Persist the same logical budget after its
-            # original init_device() succeeds so the patched profiler can use
-            # process-local accounting.
-            if not hasattr(self, "requested_memory"):
-                total_memory = _get_worker_total_memory_bytes(self)
-                snapshot = types.SimpleNamespace(total_memory=total_memory)
-                self.requested_memory = _get_virtual_kv_capacity_bytes(
-                    snapshot, self.cache_config
-                )
             return result
 
         self._mark_as_patched(_patched_init_device, "init_device")
@@ -3327,70 +3109,54 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                 return original_determine(self, *args, **kwargs)
 
             virtual_budget = int(self.requested_memory)
-            init_snapshot = getattr(self, "init_snapshot", None)
             persistent_profile_memory = 0
-            if init_snapshot is None:
-                # vLLM 0.8.x has no MemorySnapshot. Resetting peak stats after
-                # model load makes this peak process-local and includes both
-                # resident model weights and the profiling activation peak.
-                import torch
+            from vllm.utils.mem_utils import memory_profiling
 
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats()
-                self.model_runner.profile_run()
-                weights_memory = 0
-                torch_peak_increase = int(
-                    torch.cuda.memory_stats()["allocated_bytes.all.peak"]
-                )
-                cudagraph_memory_estimate = 0
-            else:
-                from vllm.utils.mem_utils import memory_profiling
-
-                weights_memory = int(self.model_runner.model_memory_usage)
-                cudagraph_memory_estimate = 0
-                with memory_profiling(
-                    init_snapshot, weights_memory=weights_memory
-                ) as profile_result:
-                    if use_dp_profile_inputs:
-                        # Restore the allocator limit before sampling the peak.
-                        config_scope = (
-                            gpuworker_mod.set_current_vllm_config(self.vllm_config)
-                            if profile_with_config else nullcontext()
-                        )
-                        with self._scoped_allocator_max_split(max_split_size_mb=20), config_scope:
-                            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
-                    else:
-                        self.model_runner.profile_run()
-
-                torch_peak_increase = int(profile_result.torch_peak_increase)
-                before_allocated = getattr(
-                    getattr(profile_result, "before_profile", None),
-                    "torch_allocated", None,
-                )
-                after_allocated = getattr(
-                    getattr(profile_result, "after_profile", None),
-                    "torch_allocated", None,
-                )
-                if (hasattr(profile_result, "transient_peak_headroom")
-                        and before_allocated is not None and after_allocated is not None):
-                    # Split the existing process-local charge into persistent
-                    # and transient parts for vLLM 0.28's warmup bookkeeping.
-                    # Their sum, and therefore the virtual KV budget, is unchanged.
-                    persistent_profile_memory = min(
-                        max(0, torch_peak_increase),
-                        max(0, int(after_allocated) - int(before_allocated)),
+            weights_memory = int(self.model_runner.model_memory_usage)
+            cudagraph_memory_estimate = 0
+            with memory_profiling(
+                self.init_snapshot, weights_memory=weights_memory
+            ) as profile_result:
+                if use_dp_profile_inputs:
+                    # Restore the allocator limit before sampling the peak.
+                    config_scope = (
+                        gpuworker_mod.set_current_vllm_config(self.vllm_config)
+                        if profile_with_config else nullcontext()
                     )
-                # Complete the normal profile before creating temporary graph
-                # caches. Keep graph initialization but exclude it from that peak.
-                if runner_selects_graphs:
-                    profile_graphs = (gpuworker_mod.current_platform.is_cuda_alike()
-                                      and gpuworker_mod.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS)
+                    with self._scoped_allocator_max_split(max_split_size_mb=20), config_scope:
+                        self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
                 else:
-                    profile_graphs = _should_profile_cudagraph_memory(self, encoder_graphs_supported)
-                if profile_graphs:
-                    cudagraph_memory_estimate = int(
-                        self.model_runner.profile_cudagraph_memory()
-                    )
+                    self.model_runner.profile_run()
+
+            torch_peak_increase = int(profile_result.torch_peak_increase)
+            before_allocated = getattr(
+                getattr(profile_result, "before_profile", None),
+                "torch_allocated", None,
+            )
+            after_allocated = getattr(
+                getattr(profile_result, "after_profile", None),
+                "torch_allocated", None,
+            )
+            if (hasattr(profile_result, "transient_peak_headroom")
+                    and before_allocated is not None and after_allocated is not None):
+                # Split the existing process-local charge into persistent
+                # and transient parts for vLLM 0.28's warmup bookkeeping.
+                # Their sum, and therefore the virtual KV budget, is unchanged.
+                persistent_profile_memory = min(
+                    max(0, torch_peak_increase),
+                    max(0, int(after_allocated) - int(before_allocated)),
+                )
+            # Complete the normal profile before creating temporary graph
+            # caches. Keep graph initialization but exclude it from that peak.
+            if runner_selects_graphs:
+                profile_graphs = (gpuworker_mod.current_platform.is_cuda_alike()
+                                  and gpuworker_mod.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS)
+            else:
+                profile_graphs = _should_profile_cudagraph_memory(self, encoder_graphs_supported)
+            if profile_graphs:
+                cudagraph_memory_estimate = int(
+                    self.model_runner.profile_cudagraph_memory()
+                )
             available_memory = (
                 virtual_budget
                 - weights_memory
@@ -3608,9 +3374,10 @@ def _kvcached_target_pages(scheduler: Any, kv: Any, running: list) -> list:
     native_blocks = getattr(block_pool, "blocks", getattr(block_pool, "kv_block_pool", None))
     if get_block_ids is None or occupancy_of is None or native_blocks is None:
         return []
-    owners: dict[int, list] = {}
-    blocks: dict[int, set[int]] = {}
+    owners: dict[Any, list] = {}
+    blocks: dict[Any, set[int]] = {}
     references: dict[int, int] = {}
+    dense = getattr(block_pool, "_dense_blocks", None)
     for request in running:
         try:
             groups = get_block_ids(request.request_id)
@@ -3620,19 +3387,23 @@ def _kvcached_target_pages(scheduler: Any, kv: Any, running: list) -> list:
             for block_id in group:
                 if block_id <= 0:
                     continue  # the null block
-                page = block_id * kv.block_mem_size // kv.page_size
-                blocks.setdefault(page, set()).add(block_id)
                 references[block_id] = references.get(block_id, 0) + 1
-                page_owners = owners.setdefault(page, [])
-                if not page_owners or page_owners[-1] is not request:
-                    page_owners.append(request)
-    occupancy = occupancy_of(list(blocks))
+                pages = ([block_id * kv.block_mem_size // kv.page_size] if dense is None
+                         else dense.layout.keys(block_id, block_id + 1))
+                for page in pages:
+                    blocks.setdefault(page, set()).add(block_id)
+                    page_owners = owners.setdefault(page, [])
+                    if not page_owners or page_owners[-1] is not request:
+                        page_owners.append(request)
+    occupancy = occupancy_of(list(blocks)) if dense is None else dense.refs
     # Waiting remote loads and deferred frees can hold additional references
     # to a running request's blocks. Occupancy alone cannot prove they empty.
     candidates = sorted(
         (page for page in blocks if len(blocks[page]) >= occupancy.get(page, 0)
          and all(native_blocks[bid].ref_cnt == references[bid] for bid in blocks[page])),
         key=lambda page: (len(owners[page]), len(blocks[page])))
+    if dense is not None:
+        return [(page, owners[key]) for key in candidates for page in dense.layout.physical_pages([key])]
     return [(page, owners[page]) for page in candidates]
 
 
@@ -3741,7 +3512,7 @@ class SchedulerDemandPatch(VersionAwarePatch, BasePatch):
             return False
         return self.patch_schedule(scheduler_mod)
 
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def patch_schedule(self, scheduler_mod: types.ModuleType) -> bool:
         Scheduler = self._get_target_class(scheduler_mod)
         if Scheduler is None:
@@ -3905,7 +3676,9 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
             coordinator = getattr(self, "coordinator", None)
             if coordinator is not None:
                 _record_blocks_to_allocate(coordinator)
-            if repair_native_retry and coordinator is not None:
+            dense = getattr(getattr(coordinator, "block_pool", None), "_dense_blocks", None)
+            step_before = dense.step_blocks if dense is not None else 0
+            if coordinator is not None and (repair_native_retry or dense is not None):
                 from kvcached.integration.vllm.allocation_attempt import AllocationAttempt
 
                 attempt = getattr(self, "_kvcached_allocation_attempt", None)
@@ -3919,6 +3692,8 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
             except KVCachePoolExhausted as exhausted:
                 if attempt is not None:
                     attempt.rollback()
+                    if dense is not None:
+                        dense.step_blocks = step_before
                 # Waiting requests remain queued on None; the scheduler does
                 # not free their partially allocated blocks for us.
                 logger.warning(
@@ -3970,7 +3745,7 @@ class TritonAttentionPatch(VersionAwarePatch, BasePatch):
             return False
         return self.patch_ensure_scale_caches(triton_attn_mod)
 
-    @version_range(VLLM_V9_PLUS_RANGE)
+    @version_range(VLLM_ALL_RANGE)
     def patch_ensure_scale_caches(self,
                                   triton_attn_mod: types.ModuleType) -> bool:
         if _uses_packed_attention_kv():

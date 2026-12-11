@@ -31,7 +31,7 @@ Options:
   -h, --help     Show this help and exit
 
 Example:
-  $0 vllm --venv-path ../../engine_integration/vllm-kvcached-venv --model meta-llama/Llama-3.2-1B
+  $0 vllm --venv-path ../../engine_integration/vllm-pip-venv --model meta-llama/Llama-3.2-1B
   $0 vllm --model meta-llama/Llama-3.2-1B
 EOF
 }
@@ -125,8 +125,6 @@ rm -f $SCRIPT_DIR/$engine.log
 if [[ "$engine" == "vllm" ]]; then
     # Activate virtual environment if provided
     if [[ -n "$VENV_PATH" ]]; then source "$VENV_PATH/bin/activate"; fi
-    export VLLM_USE_V1=1
-    export VLLM_ATTENTION_BACKEND=FLASH_ATTN
     export ENABLE_KVCACHED=true
     export KVCACHED_AUTOPATCH=1
 

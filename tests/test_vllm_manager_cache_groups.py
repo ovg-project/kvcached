@@ -153,3 +153,49 @@ def test_retry_without_hit_discards_abandoned_mamba_parent():
     assert hit.ref_cnt == 1
     manager.add_local_computed_blocks("req", [], 0, 0)
     assert "req" not in manager._req_hit
+
+
+def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, max_tp_shards=1,
+                           head_size=656, dtype=torch.uint8, cache_dtype_str="fp8_ds_mla", block_stride_alignment=656)
+    index = MLAAttentionSpec(block_size=64, num_kv_heads=1, max_tp_shards=1,
+                             head_size=132, dtype=torch.uint8, cache_role=SparseCacheRole.INDEXER)
+    layers = {"mla": FullAttentionManager.layer_config(mla),
+              "index": FullAttentionManager.layer_config(index)}
+    group = KVCacheGroup.from_layers(layers)
+    native_bytes = planning._get_kv_cache_bytes_per_block
+    aligned = adapter.with_packed_dsa_block_bytes(native_bytes)
+    assert aligned([group], KVCacheLayout.LBNHC) == native_bytes([group], KVCacheLayout.LBNHC)
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block", aligned)
+    engine_config = _engine(KVCacheLayout.BLNHC)
+    engine_config.cache_config.num_gpu_blocks_override = 128
+    engine_config.parallel_config = SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=1)
+    engine_config.model_config = SimpleNamespace(max_model_len=128, original_max_model_len=128)
+    groups = [group]
+
+    @adapter.with_pipeline_dsa_geometry
+    def plan(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+        assert global_kv_cache_groups is groups
+        assert layer_configs == [layers, layers]
+        return [planning.get_kv_cache_config_from_groups(vllm_config, groups, 128) for _ in available_memory]
+
+    @adapter.with_pipeline_executor
+    def initialize(engine):
+        return plan(engine_config, layer_configs=[layers, layers], available_memory=[2**30, 2**30],
+                    global_kv_cache_groups=groups)
+
+    executor = SimpleNamespace(collective_rpc=lambda method: [(2**30, 2**30, 2**30)] * 2)
+    stages = initialize(SimpleNamespace(model_executor=executor))
+    for stage in stages:
+        tensor = stage.kv_cache_tensors[0]
+        assert tensor.block_stride % mla.state_content_size_bytes == 0
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        geometry = adapter.cache_geometry(stage)
+        assert stage._kvcached_dsa_pool_count == geometry.num_pools
+        assert adapter.cache_geometry(generate_scheduler_kv_cache_config([stage])) == geometry
