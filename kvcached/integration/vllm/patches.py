@@ -1253,6 +1253,16 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
+        release = getattr(EngineCore, "release_kv_cache_memory", None)
+        if release is not None:
+            @wraps(release)
+            def release_kv_cache_memory(self, *args, **kwargs):
+                if enable_kvcached():
+                    raise KVCachedConfigError("Selective KV memory release is not supported with elastic KV backing")
+                return release(self, *args, **kwargs)
+
+            setattr(EngineCore, "release_kv_cache_memory", release_kv_cache_memory)
+
         if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
             scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
             if scheduler_config is not None:
@@ -1260,11 +1270,11 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
                 block_bytes = getattr(kv_cache_utils, "_get_kv_cache_bytes_per_block", None)
                 if block_bytes is not None and not self._is_already_patched(block_bytes, "packed_dsa"):
-                    from kvcached.integration.vllm.model_runner_v2 import packed_dsa_block_bytes
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        with_packed_dsa_block_bytes,
+                    )
 
-                    @wraps(block_bytes)
-                    def aligned_block_bytes(kv_cache_groups):
-                        return packed_dsa_block_bytes(kv_cache_groups, block_bytes(kv_cache_groups))
+                    aligned_block_bytes = with_packed_dsa_block_bytes(block_bytes)
 
                     self._mark_as_patched(aligned_block_bytes, "packed_dsa")
                     kv_cache_utils._get_kv_cache_bytes_per_block = aligned_block_bytes

@@ -75,7 +75,7 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
     if not rows:
         return {}, available_memory
     block_size = next(iter(specs)).block_size
-    alignment = lcm(block_size, *rows)
+    alignment = _dsa_stride_alignment(specs, block_size, rows)
     # Read the worker's virtual limit and current headroom in one startup RPC.
     # The snapshot selects placement; later physical grants still drive growth.
     memory = _pipeline_engine.get().model_executor.collective_rpc(_worker_dsa_memory)
@@ -213,25 +213,45 @@ def _packed_pool_count(cells, owners):
     return owners
 
 
+def with_packed_dsa_block_bytes(native):
+    @wraps(native)
+    def aligned(kv_cache_groups, layout=None):
+        if layout is None:
+            return packed_dsa_block_bytes(kv_cache_groups, native(kv_cache_groups))
+        size = native(kv_cache_groups, layout)
+        return packed_dsa_block_bytes(kv_cache_groups, size) if layout.is_block_outermost else size
+
+    return aligned
+
+
 def packed_dsa_block_bytes(groups, native_bytes: int) -> int:
     """Align block-outer FP8 MLA views for kernels that address whole rows."""
     if not CONTIGUOUS_LAYOUT or not enable_kvcached() or len(groups) != 1:
         return native_bytes
 
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     group = groups[0].kv_cache_spec
+    layers = getattr(group, "kv_cache_specs", None)
+    block_size = group.block_size
     pipeline = _pipeline_dsa_strides.get()
     if pipeline:
-        placement = pipeline.get((native_bytes, len(groups[0].layer_names)))
+        count = len(groups[0].layer_names)
+        # vLLM can round the native stride up after summing a stage's layer pages.
+        size = (sum(spec.page_size_bytes for spec in layers.values()) if layers is not None
+                else group.page_size_bytes * count)
+        placement = pipeline.get((size, count))
         if placement is not None:
             return placement[0]
-    if not isinstance(group, UniformTypeKVCacheSpecs):
+    if layers is None or not all(type(spec) is MLAAttentionSpec for spec in layers.values()):
         return native_bytes
-    specs = group.kv_cache_specs.values()
-    if not all(type(spec) is MLAAttentionSpec for spec in specs):
-        return native_bytes
-    return _local_dsa_stride(specs, native_bytes, group.block_size)
+    return _local_dsa_stride(layers.values(), native_bytes, block_size)
+
+
+def _dsa_stride_alignment(specs, block_size, rows):
+    native = (spec.get_block_stride_alignment() if hasattr(spec, "get_block_stride_alignment")
+              else getattr(spec, "block_stride_alignment", None) or 1 for spec in specs)
+    return lcm(block_size, *rows, *native)
 
 
 def _local_dsa_stride(specs, native_bytes, block_size):
@@ -244,7 +264,7 @@ def _local_dsa_stride(specs, native_bytes, block_size):
     if not rows:
         return native_bytes
     owners = len(specs)
-    alignment = lcm(block_size, *rows)
+    alignment = _dsa_stride_alignment(specs, block_size, rows)
     stride = (native_bytes + alignment - 1) // alignment * alignment
     # At the upper bound all owners divide the backing. Prefer the first
     # smaller stride whose resulting VMM pages can each hold a whole block.

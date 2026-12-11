@@ -40,6 +40,8 @@ def _connector_names(kv_transfer_config: Any) -> list[str]:
     name = getattr(kv_transfer_config, "kv_connector", None)
     if name is None:
         return []
+    if name != "MultiConnector":
+        return [name]
     names = [name]
     extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
     pending = list(extra.get("connectors", ())) if isinstance(extra, dict) else []
