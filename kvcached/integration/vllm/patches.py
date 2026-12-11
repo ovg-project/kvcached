@@ -901,6 +901,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     return []
                 return self._page_eviction.victims(num_to_evict)
 
+            def _eviction_order(self) -> Iterable[int]:
+                ordinary = (bid for bid in self._evictable_blocks if bid not in self._early_evictions)
+                return chain(self._early_evictions, ordinary)
+
             def _evict_blocks_from_pool(self,
                                         num_to_evict: int,
                                         page_aware: bool = True) -> int:
@@ -930,8 +934,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 # Stop as soon as the budget is filled, including for pure LRU
                 # allocation shortages. Never copy the whole evictable pool.
                 if len(ordered) < num_to_evict:
-                    ordinary = (bid for bid in self._evictable_blocks if bid not in self._early_evictions)
-                    for bid in chain(self._early_evictions, ordinary):
+                    for bid in self._eviction_order():
                         if bid not in chosen:
                             ordered.append(bid)
                             if len(ordered) == num_to_evict:
@@ -1016,7 +1019,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                         fresh = (max(0, num_blocks - len(self._evictable_blocks)) if attempt
                                  else min(num_blocks, self._dense_blocks.available_size()))
-                        reused = list(islice(self._evictable_blocks, num_blocks - fresh))
+                        reused = list(islice(self._eviction_order(), num_blocks - fresh))
                         if fresh + len(reused) == num_blocks:
                             block_ids = self._dense_blocks.alloc(fresh)
                             if block_ids is not None:
