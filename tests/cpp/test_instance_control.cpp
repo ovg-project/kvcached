@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <fcntl.h>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <sys/file.h>
@@ -238,7 +239,7 @@ int main(int argc, char **argv) {
   assert(mkdtemp(directory));
   if (argc == 2 && std::string(argv[1]) == "--pool-reclaim") {
     test_pool_reclaim(directory);
-    rmdir(directory);
+    std::filesystem::remove_all(directory);
     return 0;
   }
   const auto path = std::string(directory) + "/ledger";
@@ -1334,5 +1335,5 @@ int main(int argc, char **argv) {
   }
   test_pool_reclaim(directory);
   unlink(path.c_str());
-  rmdir(directory);
+  std::filesystem::remove_all(directory);
 }
