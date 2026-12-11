@@ -193,15 +193,17 @@ def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memor
     return get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
 
 
-@pytest.mark.parametrize(("mla_layers", "index_layers", "expected"),
-                         [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1151936)])
-def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected):
+@pytest.mark.parametrize(("mla_layers", "index_layers", "expected", "page_mib", "pools"),
+                         [(4, 3, 194176, 2, 1), (78, 21, 3453184, 2, 2),
+                          (78, 21, 3453184, 16, 1), (26, 7, 1151936, 2, 1)])
+def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected, page_mib, pools):
     from vllm.v1.core import kv_cache_utils
 
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
-    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    monkeypatch.setenv("KVCACHED_PAGE_SIZE_MB", str(page_mib))
+    monkeypatch.setattr(adapter, "PAGE_SIZE", page_mib * 1024**2)
     original = kv_cache_utils._get_kv_cache_bytes_per_block
     monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
                         lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
@@ -215,7 +217,10 @@ def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, ind
     assert expected % 656 == 0
     # Each layout can now use the first stride aligned to both tokens and rows.
     assert packed <= expected < packed + lcm(mla.block_size, mla.state_content_size_bytes)
-    adapter.cache_geometry(managed)
+    adapter.check_worker_geometry([managed])
+    geometry = adapter.cache_geometry(managed)
+    assert geometry.num_pools == pools and geometry.physical_page_size == page_mib * 1024**2
+    assert adapter.cache_geometry(generate_scheduler_kv_cache_config([managed])) == geometry
     for tensor in managed.kv_cache_tensors:
         assert tensor.block_stride == expected
         assert tensor.size == managed.num_blocks * expected
@@ -263,6 +268,7 @@ def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypa
 
 @pytest.mark.parametrize(("counts", "budget_mib", "override", "min_usable", "room_mib"), [
     ((30, 31), 1024, None, 631, 1024), ((30, 30), 1024, None, 669, 1024),
+    ((10, 30), 1024, None, 690, 1024),
     ((10, 10), 1024, None, 2056, 1024), ((10, 10), 1024, 50000, 37500, 1024),
     ((10, 10), 2048, 2000, 1973, 2048), ((30, 30), 24480, None, 16000, 24480),
     ((20, 20), 2048, 2105, 2000, 2048), ((20, 20), 2048, 2105, 41, 64),
@@ -321,6 +327,9 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
     stages = initialize(engine)
     assert rpc == ["_worker_dsa_memory"]
     adapter.check_worker_geometry(stages)
+    if counts in ((30, 31), (10, 30)):
+        expected_pools = [1, 1] if counts == (30, 31) else [1, 3]
+        assert [adapter.cache_geometry(stage).num_pools for stage in stages] == expected_pools
     blocks = min(stage.num_blocks for stage in stages)
     for stage in stages:
         geometry = adapter.cache_geometry(stage)
@@ -365,8 +374,8 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         assert (blocks - 1) * 64 >= 131072
 
 
-@pytest.mark.parametrize(("index_layers", "num_pools"), [(4, 8), (3, 6)])
-def test_resident_dsa_with_shared_topk(monkeypatch, index_layers, num_pools):
+@pytest.mark.parametrize("index_layers", [4, 3])
+def test_resident_dsa_with_shared_topk(monkeypatch, index_layers):
     from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
     from vllm.v1.worker.utils import allocate_kv_cache as native_allocate
 
@@ -374,16 +383,19 @@ def test_resident_dsa_with_shared_topk(monkeypatch, index_layers, num_pools):
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda _: types.SimpleNamespace(total_memory=16 * 1024**2))
-    config = resident_dsa_config(index_layers)
+    config = resident_dsa_config(index_layers, num_blocks=17)
+    adapter.check_worker_geometry([config])
     geometry = adapter.cache_geometry(config)
     assert adapter.cache_geometry(generate_scheduler_kv_cache_config([config])) == geometry
-    assert geometry.num_pools == num_pools
+    assert geometry.num_pools == 1
     packed_bytes = 64 * (4 * 576 * 2 + index_layers * 132)
     assert geometry.cell_size * geometry.block_size * geometry.num_pools == packed_bytes
 
     native = native_allocate(config, torch.device("cpu"), KVCacheLayout.BLNHC, [64])
     actual = adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLNHC, [64])
-    assert captured[0][3] == num_pools
+    page = geometry.physical_page_size
+    assert captured[0][0] == (config.num_blocks * packed_bytes + page - 1) // page * page
+    assert captured[0][3] == 1
     assert actual.keys() == native.keys()
     for layer_id, (name, view) in enumerate(actual.items()):
         reference = native[name]
@@ -396,7 +408,7 @@ def test_resident_dsa_with_shared_topk(monkeypatch, index_layers, num_pools):
     # Overwriting the scales must leave every MLA vector, key and neighbor intact.
     bound = types.SimpleNamespace()
     DeepseekV32IndexerCache.bind_kv_cache(bound, actual["index_0"])
-    assert bound.kv_cache.shape == (3, 64, 132)
+    assert bound.kv_cache.shape == (config.num_blocks, 64, 132)
     bound.kv_cache[1].view(-1)[64 * 128:].fill_(251)
     for name, view in actual.items():
         expected = native[name].clone()
@@ -428,8 +440,8 @@ def test_resident_dsa_worker_geometry_before_scheduler_collapse(monkeypatch):
     # Uneven PP partitions can map the same block IDs per page with different
     # stage-local strides. The worker translates each page ID on receipt.
     uneven = [resident_dsa_config(4), resident_dsa_config(2, mla_layers=2)]
-    assert adapter.cache_geometry(uneven[0]).num_pools != adapter.cache_geometry(uneven[1]).num_pools
     assert engine.generate_scheduler_kv_cache_config(uneven) == generate_scheduler_kv_cache_config(uneven)
+    assert [adapter.cache_geometry(stage).num_pools for stage in uneven] == [2, 1]
     with pytest.raises(adapter.KVCachedConfigError, match="rank 0 .*rank 1"):
         engine.generate_scheduler_kv_cache_config(stages)
 
