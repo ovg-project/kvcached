@@ -13,7 +13,9 @@ committed stream and let the client observe the failure.
 """
 
 import asyncio
+import functools
 import json
+import socket
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +23,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp import web
+from aiohttp.abc import AbstractResolver
 from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -501,3 +504,93 @@ def test_multiple_data_lines_are_joined_before_parsing():
         b'data: "abort"}]}\n\n')
     assert frontend_module._events_aborted(buffer)
     assert not buffer
+
+
+# --- Stream timeout ----------------------------------------------------------
+#
+# aiohttp's total timeout also covers reading the body, so the router's
+# 5-minute total cut off any stream that was still generating at 5 minutes.
+# A stream now times out only when connecting to the engine takes too long or
+# the engine stops sending.
+
+import router as router_module  # noqa: E402
+
+
+@asynccontextmanager
+async def _engine_stream(gaps, host="127.0.0.1"):
+    """A real engine that sends one event after each gap, in seconds."""
+
+    async def generate(request):
+        response = web.StreamResponse(
+            headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        for i, gap in enumerate(gaps):
+            await asyncio.sleep(gap)
+            await response.write(f"data: {i}\n\n".encode())
+        await response.write(b"data: [DONE]\n\n")
+        return response
+
+    app = web.Application()
+    app.router.add_post("/v1/completions", generate)
+    server = TestServer(app)
+    await server.start_server()
+    router = LLMRouter(
+        {"models": {"m": {"endpoint": {"host": host,
+                                       "port": server.port}}}},
+        sleep_manager=SleepManager(SleepConfig(),
+                                   traffic_monitor=TrafficMonitor()),
+        traffic_monitor=TrafficMonitor(),
+    )
+    try:
+        yield router
+    finally:
+        await router.close()
+        await server.close()
+
+
+async def test_a_stream_may_outlast_the_request_timeout(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    # 0.9 s in all, but never quiet for 0.3 s.
+    async with _engine_stream([0.03] * 30) as router:
+        stream = await router.route_request("m", {"model": "m", "stream": True})
+        body = b"".join([c async for c in stream.content.iter_chunked(1024)])
+        await stream.aclose()
+
+    assert body.endswith(b"data: 29\n\ndata: [DONE]\n\n")
+
+
+async def test_a_quiet_stream_still_times_out(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    async with _engine_stream([0, 1.0]) as router:
+        stream = await router.route_request("m", {"model": "m", "stream": True})
+        with pytest.raises(asyncio.TimeoutError):
+            async for _ in stream.content.iter_chunked(1024):
+                pass
+        await stream.aclose(success=False)
+
+
+class _SlowResolver(AbstractResolver):
+    """Resolves any hostname to 127.0.0.1, after a delay in seconds."""
+
+    def __init__(self, delay):
+        self._delay = delay
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        await asyncio.sleep(self._delay)
+        return [{"hostname": host, "host": "127.0.0.1", "port": port,
+                 "family": socket.AF_INET, "proto": 0,
+                 "flags": socket.AI_NUMERICHOST}]
+
+    async def close(self):
+        pass
+
+
+async def test_a_slow_hostname_lookup_still_times_out(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    # The router's connector resolves hostnames with this resolver.
+    monkeypatch.setattr(
+        aiohttp, "TCPConnector",
+        functools.partial(aiohttp.TCPConnector, resolver=_SlowResolver(1.0)))
+    async with _engine_stream([0], host="engine.test") as router:
+        with pytest.raises(router_module.GatewayTimeoutError):
+            await router.route_request("m", {"model": "m", "stream": True})
