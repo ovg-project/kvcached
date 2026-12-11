@@ -168,9 +168,9 @@ def with_pipeline_executor(initialize):
 
 def with_pipeline_dsa_geometry(plan):
     @wraps(plan)
-    def wrapped(vllm_config, kv_cache_specs, available_memory):
+    def wrapped(vllm_config, kv_cache_specs, available_memory, *args, **kwargs):
         if not (CONTIGUOUS_LAYOUT and enable_kvcached() and vllm_config.parallel_config.pipeline_parallel_size > 1):
-            return plan(vllm_config, kv_cache_specs, available_memory)
+            return plan(vllm_config, kv_cache_specs, available_memory, *args, **kwargs)
         dcp = vllm_config.parallel_config.decode_context_parallel_size
         model = vllm_config.model_config
         strides, available_memory = _pipeline_dsa_plan(
@@ -178,7 +178,7 @@ def with_pipeline_dsa_geometry(plan):
             (model.max_model_len + dcp - 1) // dcp, model.original_max_model_len == -1)
         token = _pipeline_dsa_strides.set(strides)
         try:
-            configs = plan(vllm_config, kv_cache_specs, available_memory)
+            configs = plan(vllm_config, kv_cache_specs, available_memory, *args, **kwargs)
             if strides:
                 limits = []
                 for config, specs in zip(configs, kv_cache_specs):
@@ -475,14 +475,24 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
     ]
     if min(budgets) <= 0:
         raise KVCachedConfigError("QSA pool needs a whole block in addition to its reserved null block")
+    sizing_args: tuple[Any, ...]
+    if hasattr(kv_cache_utils, "_auto_fit_max_model_len"):
+        planner = kv_cache_utils
+        sizing_args = (vllm_config,)
+    else:
+        from vllm.v1.core import kv_cache_planning
+        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+
+        planner = kv_cache_planning
+        sizing_args = (get_kv_cache_config_builder(vllm_config), vllm_config)
     if vllm_config.model_config.original_max_model_len == -1:
-        kv_cache_utils._auto_fit_max_model_len(vllm_config, groups, budgets)
+        planner._auto_fit_max_model_len(*sizing_args, groups, budgets)
     else:
         for worker_groups, budget in zip(groups, budgets):
-            kv_cache_utils._check_enough_kv_cache_memory(
-                budget, partial(kv_cache_utils._max_memory_usage_bytes_from_groups, vllm_config, worker_groups),
+            planner._check_enough_kv_cache_memory(
+                budget, partial(planner._max_memory_usage_bytes_from_groups, *sizing_args, worker_groups),
                 vllm_config.model_config.max_model_len,
-                partial(kv_cache_utils._estimate_max_model_len_from_groups, vllm_config, worker_groups),
+                partial(planner._estimate_max_model_len_from_groups, *sizing_args, worker_groups),
             )
 
 

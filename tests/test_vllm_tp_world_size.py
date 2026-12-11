@@ -316,9 +316,11 @@ def test_coordinator_propagates_uninitialized_world_size(
         ("0.30.0", True, False, True),
         ("0.31.0", True, True, False),
         ("0.32.0", True, True, False),
+        ("0.33.0", True, True, False),
         ("0.31.0", True, False, True),
         ("0.32.0", True, False, True),
-        ("0.33.0", True, None, True),
+        ("0.33.0", True, False, True),
+        ("0.34.0", True, None, True),
         ("0.29.0", False, None, False),
         ("0.30.0", False, None, False),
     ],
@@ -523,15 +525,16 @@ def test_engine_core_starts_with_kv_offloading_on_model_runner_v2(
     original_init.assert_called_once()
 
 
-@pytest.mark.parametrize("coordinator_flag,pool_flag,expected", [
-    (True, False, True),   # <= 0.29: the coordinator owns the flag
-    (False, True, False),
-    (None, True, True),    # 0.30: only the native pool has it
-    (None, False, False),
+@pytest.mark.parametrize("coordinator_flag,pool_flag,expected,lookahead", [
+    (True, False, True, None),   # <= 0.29: the coordinator owns the flag
+    (False, True, False, None),
+    (None, True, True, None),    # 0.30: only the native pool has it
+    (None, False, False, None),
+    (None, True, True, 2),       # 0.33: the pool also owns hash lookahead
 ])
 @pytest.mark.parametrize("events", [False, True])
-def test_coordinator_reads_caching_flag(
-    monkeypatch, vllm_modules, coordinator_flag, pool_flag, expected, events
+def test_coordinator_preserves_native_pool_settings(
+    monkeypatch, vllm_modules, coordinator_flag, pool_flag, expected, lookahead, events
 ):
     interfaces, patches = vllm_modules
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
@@ -559,6 +562,8 @@ def test_coordinator_reads_caching_flag(
             self.single_type_managers = [types.SimpleNamespace()]
             self.block_pool = types.SimpleNamespace(
                 hash_block_size=16, enable_caching=pool_flag, enable_kv_cache_events=events)
+            if lookahead is not None:
+                self.block_pool.num_hash_lookahead_tokens = lookahead
 
     kvcoord_mod = types.ModuleType("mock_kvcoord_mod")
     setattr(kvcoord_mod, "KVCacheCoordinator", FakeKVCacheCoordinator)
@@ -566,3 +571,4 @@ def test_coordinator_reads_caching_flag(
     coordinator = kvcoord_mod.KVCacheCoordinator()
     assert coordinator.block_pool.kwargs["enable_caching"] is expected
     assert coordinator.block_pool.kwargs.get("enable_kv_cache_events", False) is events
+    assert coordinator.block_pool.kwargs["num_hash_lookahead_tokens"] == (lookahead or 0)

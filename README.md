@@ -60,9 +60,9 @@ GPT-OSS support in SGLang updated to **v0.5.9**.
 | Engine | Versions | Attention types | Example models |
 |--------|----------|-----------------|----------------|
 | SGLang | ≥ v0.5.13 (tested up to v0.5.20) | MHA / GQA / MLA / sliding window / hybrid | DeepSeek-V3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it |
-| vLLM | ≥ v0.20.0 (tested up to v0.32.0) | MHA / GQA / MLA / sliding window / hybrid | DeepSeek-V3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it, Gemma-4-12B-it |
+| vLLM | ≥ v0.20.0 (tested up to v0.33.0) | MHA / GQA / MLA / sliding window / hybrid | DeepSeek-V3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it, Gemma-4-12B-it |
 
-vLLM 0.31 and 0.32 require Model Runner V2. Native CPU KV offloading with kvcached is supported on vLLM 0.29 and 0.30.
+vLLM 0.31–0.33 require Model Runner V2. Native CPU KV offloading with kvcached is supported on vLLM 0.29 and 0.30.
 See [#425](https://github.com/ovg-project/kvcached/issues/425) for per-model results on each engine and KV layout.
 
 ## Example use cases
@@ -133,7 +133,7 @@ Details can be found in [benchmarks/bench_latency_benefit](https://github.com/ov
 
 - Python (tested with 3.10 - 3.14)
 - PyTorch >= 2.10 (kvcached builds against the PyTorch stable ABI)
-- SGLang (tested with v0.5.20) or vLLM (tested with v0.32.0, which requires Python 3.11+)
+- SGLang (tested with v0.5.20) or vLLM (tested with v0.33.0, which requires Python 3.11+)
 
 kvcached can be installed as a plugin with existing SGLang or vLLM environment.
 

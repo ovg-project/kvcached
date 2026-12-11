@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with native vLLM 0.29–0.32 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.33 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
 import importlib.metadata
+import inspect
 import logging
 import sys
 import types
@@ -14,14 +15,12 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.")):
-    pytest.skip("requires the vLLM 0.29–0.32 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.", "0.33.")):
+    pytest.skip("requires the vLLM 0.29–0.33 view contract", allow_module_level=True)
 
 import torch
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    get_kv_cache_config_from_groups,
-)
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.kv_cache_interface import (
     CrossAttentionSpec,
     FullAttentionSpec,
@@ -37,6 +36,11 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
 
 from kvcached.integration.vllm import model_runner_v2 as adapter
+
+if hasattr(kv_cache_utils, "get_kv_cache_configs"):
+    planning = kv_cache_utils
+else:
+    planning = importlib.import_module("vllm.v1.core.kv_cache_planning")
 
 
 def uniform_config(contiguous):
@@ -189,20 +193,18 @@ def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memor
         num_gpu_blocks_override=num_blocks,
         prefix_cache_retention_interval=None,
     ), attention_config=types.SimpleNamespace(hisparse_config=None))
-    return get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
+    return planning.get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
 
 
 @pytest.mark.parametrize(("mla_layers", "index_layers", "expected"),
                          [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1154560)])
 def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected):
-    from vllm.v1.core import kv_cache_utils
-
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
+    original = planning._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block",
                         adapter.with_packed_dsa_block_bytes(original))
     monkeypatch.setenv("ENABLE_KVCACHED", "false")
     native = resident_dsa_config(index_layers, mla_layers, mla)
@@ -269,8 +271,6 @@ def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypa
     ((10, 10), 1024, None, 1, 0), ((30, 30), 1024, None, 1, 64),
 ])
 def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budget_mib, override, min_usable, room_mib):
-    from vllm.v1.core import kv_cache_utils
-
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
@@ -280,8 +280,8 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         mla = dataclasses.replace(mla, block_stride_alignment=mla.state_content_size_bytes)
     stages = [resident_dsa_config(n, n, mla) for n in counts]
     specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
+    original = planning._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block",
                         adapter.with_packed_dsa_block_bytes(original))
 
     @adapter.with_pipeline_dsa_geometry
@@ -430,6 +430,19 @@ def test_resident_dsa_worker_geometry_before_scheduler_collapse(monkeypatch):
         engine.generate_scheduler_kv_cache_config(stages)
 
 
+def plan_three_blocks(layout_name, groups):
+    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
+        num_gpu_blocks_override=3,
+        prefix_cache_retention_interval=None,
+    ), attention_config=types.SimpleNamespace(hisparse_config=None))
+    if importlib.metadata.version("vllm").startswith("0.33."):
+        from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+
+        return DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 3)
+    return planning.get_kv_cache_config_from_groups(config, groups, available_memory=384)
+
+
 def mixed_config(layout_name):
     small = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
     large = FullAttentionSpec(block_size=2, num_kv_heads=3, head_size=4, dtype=torch.bfloat16)
@@ -442,12 +455,7 @@ def mixed_config(layout_name):
         ),
         KVCacheGroupSpec(["c"], sliding),
     ]
-    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
-        num_gpu_blocks_override=3,
-        prefix_cache_retention_interval=None,
-    ), attention_config=types.SimpleNamespace(hisparse_config=None))  # read by 0.30
-    return get_kv_cache_config_from_groups(config, groups, available_memory=384)
+    return plan_three_blocks(layout_name, groups)
 
 
 @pytest.mark.parametrize("layout_name", ["BLNHC", "BLHNC", "LBNHC", "LBHNC"])
@@ -455,14 +463,7 @@ def mixed_config(layout_name):
 def test_native_borrowers_preserve_owner_geometry(monkeypatch, layout_name, borrower_count):
     config = uniform_config(layout_name.startswith("B"))
     # Use native allocation descriptors: discovery must not mutate their layers.
-    native_config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
-        num_gpu_blocks_override=3,
-        prefix_cache_retention_interval=None,
-    ), attention_config=types.SimpleNamespace(hisparse_config=None))  # read by 0.30
-    config = get_kv_cache_config_from_groups(
-        native_config, config.kv_cache_groups, available_memory=384,
-    )
+    config = plan_three_blocks(layout_name, config.kv_cache_groups)
     _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count)
 
 
@@ -737,7 +738,6 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
         QSACompressedKeyCache,
         QSAKeyStateCache,
     )
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
     engine = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(block_size=tokens, num_gpu_blocks_override=num_blocks,
                                            prefix_cache_retention_interval=None,
@@ -763,8 +763,8 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
                                   dtype=torch.bfloat16),
         "index": index.get_kv_cache_spec(engine),
     }
-    groups = get_kv_cache_groups(engine, specs)
-    config = get_kv_cache_config_from_groups(engine, groups, available_memory=16 * 1024**2)
+    groups = planning.get_kv_cache_groups(engine, specs)
+    config = planning.get_kv_cache_config_from_groups(engine, groups, available_memory=16 * 1024**2)
     return engine, specs, config, ring, index
 
 
@@ -773,7 +773,6 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
     (64, 0, 4, 2), (64, 2, 8, 2), (1024, 0, 4, 4), (1104, 6, 12, 4),
 ])
 def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens, ring_slots, page_mib):
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
     from vllm.v1.worker.utils import allocate_kv_cache as allocate_native
 
     layout = KVCacheLayout[layout]
@@ -791,8 +790,8 @@ def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens
     assert geometry.block_size == tokens
     assert geometry.physical_page_size == page_mib * 1024**2
     other_specs = {**specs, "main": dataclasses.replace(specs["main"], num_kv_heads=1)}
-    other_groups = get_kv_cache_groups(engine, other_specs)
-    other = get_kv_cache_config_from_groups(engine, other_groups, available_memory=16 * 1024**2)
+    other_groups = planning.get_kv_cache_groups(engine, other_specs)
+    other = planning.get_kv_cache_config_from_groups(engine, other_groups, available_memory=16 * 1024**2)
     with pytest.raises(adapter.KVCachedConfigError, match="different block-to-page mappings"):
         adapter.validate_qsa_cache_plan(engine, [config, other])
 
@@ -843,14 +842,12 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
-    from vllm.v1.core import kv_cache_utils
-
     from kvcached.integration.vllm import patches
 
     engine, specs, config, _, _ = make_qsa_plan(KVCacheLayout.BLNHC, 1024, 0, 128)
     hooks = types.SimpleNamespace(
         EngineCore=type("EngineCore", (), {}),
-        get_kv_cache_configs=kv_cache_utils.get_kv_cache_configs,
+        get_kv_cache_configs=planning.get_kv_cache_configs,
         update_kv_cache_capacity=kv_cache_utils.update_kv_cache_capacity,
     )
     patch = patches.EngineCorePatch()
@@ -864,8 +861,11 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     # One null and one request-private ring leave 94 token blocks.
     limit = 94 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
-    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    assert kv_cache_utils.get_kv_cache_configs(*args)[0].num_blocks == 128
+    group_args = (planning.get_kv_cache_groups(engine, specs),) if (
+        "global_kv_cache_groups" in inspect.signature(planning.get_kv_cache_configs).parameters
+    ) else ()
+    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes], *group_args)
+    assert planning.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
     engine.model_config.original_max_model_len = -1
