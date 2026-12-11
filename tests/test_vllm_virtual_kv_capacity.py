@@ -721,6 +721,27 @@ def test_legacy_determine_available_memory_runs_profile_without_device_delta(
     profile_run.assert_called_once_with()
 
 
+def test_dense_null_pages_retry_as_one_claim(monkeypatch, patches):
+    module = importlib.import_module("kvcached.kv_cache_manager")
+    manager = object.__new__(module.KVCacheManager)
+    manager.reserve_null_block = True
+    manager.permanent_block_ids = frozenset({4, 7})
+    manager._reserve_padding_together = True
+    manager.full_pages = {}
+    manager._lock = threading.Lock()
+    manager._shutdown_requested = threading.Event()
+    manager.available_size = mock.Mock(return_value=3)
+    manager.page_allocator = mock.Mock()
+    manager.page_allocator.get_transaction_state.return_value = {"quarantined_page_ids": []}
+    manager._alloc_exact_impl = mock.Mock(side_effect=[None, [0, 4, 7]])
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    manager._reserve_null_block()
+    assert manager.null_block == [0]
+    manager.page_allocator.trim_selected.assert_called_once_with([0, 4, 7])
+    assert manager._alloc_exact_impl.call_args_list == [
+        mock.call([0, 4, 7], apply_resize=False, initializing_null=True)] * 2
+
+
 def test_null_block_reservation_waits_for_physical_capacity(monkeypatch, patches):
     manager_module = importlib.import_module("kvcached.kv_cache_manager")
     log = types.SimpleNamespace(warning=mock.Mock(), info=mock.Mock())
