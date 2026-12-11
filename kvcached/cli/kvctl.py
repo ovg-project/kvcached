@@ -4,6 +4,7 @@
 import argparse
 import atexit
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -200,20 +201,20 @@ def _parse_size(size_str: str) -> int:
     s = size_str.strip().lower().replace(',', '').replace('_', '')
 
     # Try to match the longest suffix first ("mb" before "b", etc.)
-    for suf, mul in sorted(SIZE_SUFFIXES.items(), key=lambda kv: -len(kv[0])):
+    num_part, mul = s, 1
+    for suf, suf_mul in sorted(SIZE_SUFFIXES.items(), key=lambda kv: -len(kv[0])):
         if s.endswith(suf):
-            num_part = s[:-len(suf)] or "0"
-            try:
-                num = float(num_part)
-            except ValueError as exc:
-                raise ValueError(f"Invalid size string '{size_str}'") from exc
-            return int(num * mul)
+            num_part, mul = s[:-len(suf)], suf_mul
+            break
 
-    # No recognised suffix – assume the string is raw bytes
+    # A bare suffix ("g"), a negative or a non-finite number is not a size.
     try:
-        return int(float(s))
+        num = float(num_part)
     except ValueError as exc:
         raise ValueError(f"Invalid size string '{size_str}'") from exc
+    if not math.isfinite(num) or num < 0:
+        raise ValueError(f"Invalid size string '{size_str}'")
+    return int(num * mul)
 
 
 # ---------------------------------------------------------------------------
