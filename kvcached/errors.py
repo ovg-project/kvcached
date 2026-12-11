@@ -20,6 +20,10 @@ class StateConsistencyError(RuntimeError):
     """Mapping safety cannot be established; stop the affected engine."""
 
 
+class MapTransactionOutcomeUnknownError(StateConsistencyError):
+    """Terminal failure handled before recoverable allocation errors."""
+
+
 class QuarantinedResizeError(ValueError):
     """Capacity cannot be changed while the pool owns quarantined pages."""
 

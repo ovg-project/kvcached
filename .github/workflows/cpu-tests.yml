@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +28,11 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /python/sglang/srt/managers/schedule_policy.py
+            /python/sglang/srt/managers/scheduler_pp_mixin.py
+            /python/sglang/srt/mem_cache/base_prefix_cache.py
+            /python/sglang/srt/mem_cache/hiradix_cache.py
+            /python/sglang/srt/mem_cache/radix_cache.py
+            /python/sglang/srt/mem_cache/unified_radix_cache.py
             /python/sglang/srt/mem_cache/allocator/base.py
             /python/sglang/srt/mem_cache/allocator/paged.py
             /python/sglang/srt/mem_cache/allocator/swa.py

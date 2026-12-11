@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 from kvcached import prefix_cache_retention
@@ -13,12 +14,14 @@ from kvcached.errors import StateConsistencyError
 
 
 class RuntimeControl:
-    def __init__(self, manager: Any, *, worker_ipc: bool, can_shrink: bool, expected_participants: int):
+    def __init__(self, manager: Any, *, worker_ipc: bool, can_shrink: bool, expected_participants: int,
+                 initially_held: bool = False):
         from kvcached import _C  # type: ignore[attr-defined]
         from kvcached.tp_ipc_util import control_workers
 
         self.manager = manager
         self.worker_ipc = worker_ipc
+        self.can_shrink = can_shrink
         pins = getattr(manager, "permanent_block_ids", ())
         floor = {"minimum_pages": len(pins) + 1} if pins else {}
         if worker_ipc:
@@ -28,7 +31,8 @@ class RuntimeControl:
                                       startup_pages=manager.mem_size // manager.page_size,
                                       reserve_null=getattr(manager, "null_block", None) is not None, **floor)
         else:
-            sources = [_C.local_instance_control(manager.group_id, can_shrink, expected_participants,
+            sources = [_C.local_instance_control(manager.group_id, can_shrink and not initially_held,
+                                                  expected_participants,
                                                   manager.mem_size // manager.page_size,
                                                   getattr(manager, "null_block", None) is not None, **floor)]
         if not sources or any(not source["ready"] for source in sources):
@@ -102,7 +106,14 @@ class RuntimeControl:
         if any(not state["can_shrink"] and state["published"]
                and state["pool_target_bytes"] < state["pool_capacity_bytes"]
                for state in states):
-            return  # Native cap already blocks growth; no unsafe engine shrink.
+            current_pages = manager.page_allocator.get_num_total_pages()
+            if pages < current_pages:
+                # The native cap limits new allocations. Cancel an older
+                # deferred resize so free() cannot finish it during the hold.
+                if manager.in_shrink:
+                    manager.resize(current_pages * manager.page_size)
+                self.executing = ()  # Reapply this revision when the hold ends.
+                return
         signature = tuple((state["generation"], state["limit_revision"], state["published"])
                           for state in states)
         previous = tuple((state["generation"], state["limit_revision"], state["published"])
@@ -137,6 +148,19 @@ class RuntimeControl:
                 manager.free_reserved()
         if not manager.in_shrink and not getattr(manager, "_resize_rejected", False):
             self.acknowledge()
+
+    def hold_shrink(self, hold: bool) -> None:
+        """Report a lower max unsupported while the engine cannot evict for it.
+
+        The max then only caps growth, as for a pool that never could
+        shrink. Releasing the hold resumes the shrink. Only a pool configured
+        to shrink, in the engine process that owns it, is held.
+        """
+        from kvcached import _C  # type: ignore[attr-defined]
+
+        if self.can_shrink and not self.worker_ipc:
+            _C.set_instance_control_can_shrink(self.manager.group_id, not hold)
+            self.current = ()
 
     def fail(self, *, retained_quota: bool = False) -> None:
         """Report the executing max, even if newer controls were published."""
@@ -178,7 +202,9 @@ class RuntimeControl:
             self.acknowledged = signature
 
 
-def initialize_runtime_controls(integration: str, *, can_shrink=None, ranks: int = 1) -> tuple[Any, ...]:
+def initialize_runtime_controls(integration: str, *, can_shrink=None, ranks: int = 1,
+                                count_participants: Callable[[int], int] | None = None,
+                                initially_held: bool = False) -> tuple[Any, ...]:
     from kvcached.pool_registry import get_registered_kv_cache_pools
 
     managers = tuple(manager for manager, _ in
@@ -192,11 +218,12 @@ def initialize_runtime_controls(integration: str, *, can_shrink=None, ranks: int
     if worker_ipc and managers:
         from kvcached.tp_ipc_util import _target_pp_ranks
         ranks = managers[0].world_size * len(_target_pp_ranks(managers[0].pp_rank))
+    expected = count_participants(len(managers)) if count_participants is not None else len(managers) * ranks
     for manager in managers:
         supported = True if can_shrink is None else bool(can_shrink(manager))
         manager._runtime_control = RuntimeControl(
             manager, worker_ipc=worker_ipc, can_shrink=supported,
-            expected_participants=len(managers) * ranks)
+            expected_participants=expected, initially_held=initially_held)
     if managers:
         prefix_cache_retention._policy.instance_name = managers[0]._control_instance_name()
     return managers

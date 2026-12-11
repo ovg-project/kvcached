@@ -1383,6 +1383,16 @@ InstanceControl GpuBudget::control_state(size_t slot) {
   return control_state_locked(shared_->pools[slot].instance, slot);
 }
 
+bool GpuBudget::set_control_can_shrink(size_t slot, bool can_shrink) {
+  Locked lock(*this);
+  (void)snapshot_locked(slot);
+  auto &pool = shared_->pools[slot];
+  if (!pool.ready)
+    return false;
+  pool.can_shrink = can_shrink;
+  return true;
+}
+
 bool GpuBudget::acknowledge_control(size_t slot, uint64_t revision) {
   Locked lock(*this);
   (void)snapshot_locked(slot);

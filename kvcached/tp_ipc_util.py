@@ -6,6 +6,7 @@ import atexit
 import os
 import pickle
 import socket
+import stat
 import threading
 import uuid
 from collections import OrderedDict
@@ -16,6 +17,7 @@ from kvcached.errors import (
     MapQuarantinedError,
     MapRetainedError,
     MapRetainedQuotaError,
+    MapTransactionOutcomeUnknownError,
     StateConsistencyError,
 )
 from kvcached.utils import (
@@ -118,10 +120,6 @@ def _build_physical_growth_operation_counters(
             counters.get("physical_growth_worker_targets_max", 0), targets
         )
     return counters
-
-
-class MapTransactionOutcomeUnknownError(StateConsistencyError):
-    """Terminal failure handled before recoverable allocation errors."""
 
 
 _PHYSICAL_DEVICE_ID_CACHE: dict[tuple[int, int], str] = {}
@@ -683,6 +681,32 @@ def stop_worker_listener_threads(
         return all_stopped
 
 
+def _ensure_private_socket_dir(path: str) -> None:
+    """Create *path* as a 0700 directory, or accept an existing one only if it
+    is a real directory owned by this user that no one else can write to.
+
+    The directory lives under /tmp with a predictable name, and the engine
+    trusts the worker sockets inside it, so it must not be shared with another
+    user. The parent is not created: if it has gone, this fails.
+    """
+    try:
+        os.mkdir(path, 0o700)
+        return
+    except FileExistsError:
+        pass
+    _check_private_socket_dir(path)
+
+
+def _check_private_socket_dir(path: str) -> None:
+    info = os.lstat(path)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022):
+        raise RuntimeError(
+            f"Refusing to use {path} for TP worker sockets: it must be a "
+            f"directory owned by uid {os.geteuid()} that is not writable by "
+            "group or others")
+
+
 def start_worker_listener_thread(
     rank: int,
     pp_rank: int = 0,
@@ -745,7 +769,13 @@ def _start_worker_listener_thread(
 
     root_dir = SOCKET_DIR
     socket_dir = os.path.join(root_dir, f"pp{pp_rank}") if pp_rank > 0 else root_dir
-    os.makedirs(socket_dir, exist_ok=True)
+    _ensure_private_socket_dir(root_dir)
+    if socket_dir != root_dir:
+        _ensure_private_socket_dir(socket_dir)
+        # Another worker's stop() can remove the empty root between the two
+        # calls. The stage directory now keeps the root from being removed,
+        # so check that it is still ours.
+        _check_private_socket_dir(root_dir)
     socket_path = get_worker_socket_path(rank, pp_rank)
 
     if os.path.exists(socket_path):

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Backing leases for IDs allocated by SGLang's native SWA allocator.
+"""Backing leases for native SGLang SWA and compressed full-page IDs.
 
 The manager uses one block per VMM page. Native token pages can share or
 straddle those pages; neither their IDs nor SGLang's mappings are rewritten.
@@ -8,8 +8,9 @@ straddle those pages; neither their IDs nor SGLang's mappings are rewritten.
 
 import functools
 import inspect
+from bisect import bisect_right
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -18,7 +19,7 @@ from typing import Any
 class SWABacking:
     def __init__(self, manager: Any, *, native_pages: int, native_page_bytes: int,
                  physical_page_bytes: int, permanent_pages: frozenset[int] = frozenset({0}),
-                 addressable_pages: int | None = None) -> None:
+                 addressable_pages: int | None = None, padding_slots: int = 1) -> None:
         if min(native_pages, native_page_bytes, physical_page_bytes) <= 0:
             raise ValueError("SWA backing dimensions must be positive")
         if native_page_bytes > physical_page_bytes:
@@ -27,6 +28,9 @@ class SWABacking:
         self.native_pages = native_pages if addressable_pages is None else addressable_pages
         if not 0 < self.native_pages <= native_pages:
             raise ValueError("Addressable pages must fit the native allocation")
+        if not 1 <= padding_slots <= self.native_pages:
+            raise ValueError("Padding slots must fit the native allocation")
+        self.padding_slots = padding_slots
         self.native_page_bytes = native_page_bytes
         self.physical_page_bytes = physical_page_bytes
         physical_pages = (native_pages * native_page_bytes + physical_page_bytes - 1) // physical_page_bytes
@@ -93,17 +97,17 @@ class SWABacking:
         held = len(self.refs) * self.physical_page_bytes + self._permanent_bytes
         if self._tail_bytes and self._tail_page in self.refs:
             held -= self.physical_page_bytes - self._tail_bytes
-        return held - (len(self.live) + 1) * self.native_page_bytes
+        return held - (len(self.live) + self.padding_slots) * self.native_page_bytes
 
     def physical_demand(self, native_pages: int) -> int:
         """Forecast additional physical pages after using held native-page slack."""
         missing = max(0, native_pages * self.native_page_bytes - self._held_slack_bytes())
         return (missing + self.physical_page_bytes - 1) // self.physical_page_bytes
 
-    def available_pages(self) -> int:
+    def available_pages(self, reclaimable_bytes: int = 0) -> int:
         # An upper bound: placement can still fail for the exact native IDs.
-        free_bytes = self._held_slack_bytes() + self.manager.available_size() * self.physical_page_bytes
-        return max(0, min(self.native_pages - 1 - len(self.live), free_bytes // self.native_page_bytes))
+        free_bytes = self._held_slack_bytes() + self.manager.available_size() * self.physical_page_bytes + reclaimable_bytes
+        return max(0, min(self.native_pages - self.padding_slots - len(self.live), free_bytes // self.native_page_bytes))
 
 
 def _largest_fitting_prefix(limit: int, fits: Callable[[int], bool]) -> int:
@@ -127,11 +131,16 @@ def _largest_fitting_prefix(limit: int, fits: Callable[[int], bool]) -> int:
 def _exact_recovery_plan(pools: tuple[SWABacking, ...], pages: set[int],
                          room: int) -> list[tuple[Any, list[int]]] | None:
     """Select only the idle mappings needed to fund this exact prefix."""
+    return plan_reserve_recovery((
+        (item.manager, item.manager.exact_recovery_quote(sorted(item.missing_physical_pages(pages))))
+        for item in pools
+    ), room)
+
+
+def plan_reserve_recovery(quotes: Iterable, room: int) -> list[tuple[Any, list[int]]] | None:
     reclaim = []
     needed = 0
-    for item in pools:
-        manager = item.manager
-        quote = manager.exact_recovery_quote(sorted(item.missing_physical_pages(pages)))
+    for manager, quote in quotes:
         if quote is None:
             return None
         fresh, idle, local = quote
@@ -160,6 +169,77 @@ def _exact_recovery_plan(pools: tuple[SWABacking, ...], pages: set[int],
     return [(manager, idle[:count]) for (manager, idle, _, _), count in zip(reclaim, counts) if count]
 
 
+def reclaim_for_exact_retry(pools: tuple[SWABacking, ...], pages: set[int]) -> bool:
+    room = pools[0].manager.page_allocator.get_avail_physical_bytes()
+    plan = _exact_recovery_plan(pools, pages, room)
+    if plan is None:
+        return False
+    for manager, idle in plan:
+        manager.trim_selected_reserves(idle)
+    # A first claim may already have released enough reserves. In that
+    # case the empty plan still requires refreshed receiver capacity.
+    for item in pools:
+        item.manager.invalidate_physical_capacity()
+    return True
+
+
+class _PrefixPages:
+    """Missing physical IDs in the order each first appears in the native free list."""
+
+    def __init__(self, backing: SWABacking) -> None:
+        self.backing = backing
+        self.seen: set[int] = set()
+        self.positions: list[int] = []
+        self.ids: list[int] = []
+
+    def extend(self, pages: list[int], offset: int) -> None:
+        for length, page in enumerate(pages, offset + 1):
+            if page in self.backing.live:
+                continue
+            for physical in self.backing._span(page):
+                if physical not in self.backing.refs and physical not in self.seen:
+                    self.seen.add(physical)
+                    self.positions.append(length)
+                    self.ids.append(physical)
+
+    def quote(self, length: int):
+        end = bisect_right(self.positions, length)
+        return self.backing.manager.exact_recovery_quote(sorted(self.ids[:end]))
+
+
+def shared_prefix_capacity(backings: tuple[SWABacking, ...], census: Any, native: int,
+                           capacity: int, missed: int, page_size: int) -> tuple[int, bool]:
+    # Idle reserves from any sibling can fund an exact retry, even
+    # when the indexer alone reports zero physical capacity.
+    reserves = any(item.manager.page_allocator.get_num_reserved_pages() for item in backings)
+    limit = min(len(census), (native if reserves else capacity) // page_size)
+    if not limit:
+        return 0, False
+    room = backings[0].manager.page_allocator.get_avail_physical_bytes()
+    prefixes = [_PrefixPages(item) for item in backings]
+    scanned = 0
+    sampled: dict[int, Any] = {}
+
+    def quote(length: int):
+        nonlocal scanned
+        if length > scanned:
+            pages = census[scanned:length].tolist()
+            for prefix in prefixes:
+                prefix.extend(pages, scanned)
+            scanned = length
+        if length not in sampled:
+            sampled[length] = plan_reserve_recovery(
+                ((prefix.backing.manager, prefix.quote(length)) for prefix in prefixes), room)
+        return sampled[length]
+
+    # With selective reclamation smaller prefixes need at most as many
+    # new mappings and protect at most as many reserves. Probe a parked
+    # singleton once; expand the search only while requests can grow.
+    low = _largest_fitting_prefix(limit, lambda n: quote(n) is not None)
+    # Keep the miss until the request can map without an explicit trim.
+    return low, missed <= low and low == min(len(census), capacity // page_size) and quote(low) == []
+
+
 class _BackingMiss(Exception):
     pass
 
@@ -175,6 +255,8 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
     Child allocation returns before the composite publishes full-to-SWA
     mappings. An expected miss returns only newly acquired pages via native
     free_page_ids; an unexpected error poisons this adapter until teardown.
+    Compressed KV/indexer backing follows full IDs independently of SWA retirement.
+    Every selected pool must acquire its backing before native mappings publish.
     On 0.5.20 the reserved census prefix is exact only while it fits in the
     active free list and merging is suppressed. Staged pages are not active.
     Native free lists are never assigned by this adapter.
@@ -238,13 +320,7 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
         if id(child) not in placement_misses or len(pools) < 2:
             return
         if any(item.manager.page_allocator.get_num_reserved_pages() for item in pools):
-            room = pools[0].manager.page_allocator.get_avail_physical_bytes()
-            plan = _exact_recovery_plan(pools, pages, room)
-            if plan:
-                for manager, idle in plan:
-                    manager.trim_selected_reserves(idle)
-                for item in pools:
-                    item.manager.invalidate_physical_capacity()
+            reclaim_for_exact_retry(pools, pages)
 
     def remember_miss(child: Any, choices: tuple[int, ...]) -> None:
         placement_misses[id(child)] = choices
@@ -564,34 +640,13 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
                 failed = True
                 raise
 
-        def shared_prefix_capacity(census: Any, capacity: int, missed: int) -> tuple[int, bool]:
-            # Idle reserves from any sibling can fund an exact retry, even
-            # when the indexer alone reports zero physical capacity.
-            reserves = any(item.manager.page_allocator.get_num_reserved_pages() for item in child_backings)
-            limit = min(len(census), (native_available[id(child)]() if reserves else capacity) // page_size)
-            if not limit:
-                return 0, False
-            room = child_backings[0].manager.page_allocator.get_avail_physical_bytes()
-            sampled: dict[int, Any] = {}
-
-            def quote(length: int):
-                if length not in sampled:
-                    sampled[length] = _exact_recovery_plan(child_backings, set(census[:length].tolist()), room)
-                return sampled[length]
-
-            # With selective reclamation smaller prefixes need at most as many
-            # new mappings and protect at most as many reserves. Probe a parked
-            # singleton once; expand the search only while requests can grow.
-            low = _largest_fitting_prefix(limit, lambda n: quote(n) is not None)
-            # Keep the miss until the request can map without an explicit trim.
-            return low, missed <= low and low == min(len(census), capacity // page_size) and quote(low) == []
-
         def available_size() -> int:
             require_healthy()
             counts = budget.get()
             if counts is not None:
                 return max(0, min(native_available[id(child)](), counts[id(child)]))
-            capacity = min([native_available[id(child)](),
+            native = native_available[id(child)]()
+            capacity = min([native,
                             *((item.available_pages() + len(decode_reserved[id(child)])) * page_size
                               for item in child_backings)])
             missed = placement_misses.get(id(child))
@@ -600,7 +655,8 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
                     return 0
                 census = child.get_all_free_pages()
                 if len(child_backings) > 1:
-                    largest, recovered = shared_prefix_capacity(census, capacity, len(missed))
+                    largest, recovered = shared_prefix_capacity(
+                        child_backings, census, native, capacity, len(missed), page_size)
                     if recovered:
                         placement_misses.pop(id(child), None)
                     return largest * page_size
@@ -650,7 +706,27 @@ def bind_native_swa(allocator: Any, backing: SWABacking,
         bind_release(child, backings[id(child)])
     allocator._kvcached_prepare_transaction = Preparation
     allocator._kvcached_budget_context = budget_context
-    allocator._kvcached_budget_counts = lambda: (full.available_size(), swa.available_size())
+    def invalidate_token_capacity() -> None:
+        for pools in backings.values():
+            for item in pools:
+                item.manager.invalidate_physical_capacity()
+
+    allocator._kvcached_invalidate_token_capacity = invalidate_token_capacity
+
+    def physical_budget_counts() -> tuple[int, int]:
+        token = budget.set(None)
+        try:
+            return full.available_size(), swa.available_size()
+        finally:
+            budget.reset(token)
+
+    def update_budget(counts: tuple[int, int]) -> None:
+        active_counts = budget.get()
+        if active_counts is not None:
+            active_counts.update({id(full): counts[0], id(swa): counts[1]})
+
+    allocator._kvcached_budget_counts = physical_budget_counts
+    allocator._kvcached_update_budget = update_budget
 
     def backing_demand(native_pages: int) -> list[tuple[Any, int]]:
         demands = []

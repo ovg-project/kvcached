@@ -26,6 +26,8 @@ def attach_control(manager, monkeypatch):
         if state["published"]:
             state["status"] = state["convergence"] = (
                 "failed" if failed[0] == state["limit_revision"] else
+                "unsupported" if not state["can_shrink"]
+                and state["pool_target_bytes"] < state["pool_capacity_bytes"] else
                 "converged" if acked[0] == state["limit_revision"] and
                 state["charged_bytes"] <= min(state["pool_target_bytes"], state["requested_bytes"]) else "pending")
         return dict(state)
@@ -55,7 +57,12 @@ def attach_control(manager, monkeypatch):
                                    else "quarantined_pages_prevent_resize")
         return True
 
+    def set_can_shrink(group, can_shrink):
+        state["can_shrink"] = can_shrink
+        return True
+
     monkeypatch.setattr(kvcached, "_C", SimpleNamespace(
+        set_instance_control_can_shrink=set_can_shrink,
         local_instance_control=query, query_instance_control=query, observe_instance_control=query,
         publish_instance_control=publish, acknowledge_instance_control=ack,
         fail_instance_control=fail), raising=False)

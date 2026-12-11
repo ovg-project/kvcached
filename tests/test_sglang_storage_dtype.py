@@ -144,7 +144,7 @@ def test_mha_pool_uses_storage_dtype(monkeypatch, logical_name):
 
 
 @pytest.mark.parametrize(
-    "logical_name, storage_name, use_nsa, expected_dim",
+    "logical_name, storage_name, use_dsa, expected_dim",
     [
         ("float8_e4m3fn", "uint8", False, 48),
         ("float8_e5m2", "uint8", False, 48),
@@ -155,7 +155,7 @@ def test_mha_pool_uses_storage_dtype(monkeypatch, logical_name):
     ],
 )
 def test_mla_pool_uses_storage_dtype(
-    monkeypatch, logical_name, storage_name, use_nsa, expected_dim
+    monkeypatch, logical_name, storage_name, use_dsa, expected_dim
 ):
     patches, torch = _load_patches(monkeypatch)
     logical_dtype = getattr(torch, logical_name)
@@ -203,7 +203,7 @@ def test_mla_pool_uses_storage_dtype(
         2,
         "cuda:0",
         False,
-        use_nsa=use_nsa,
+        use_dsa=use_dsa,
         override_kv_cache_dim=64,
     )
 

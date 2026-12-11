@@ -100,6 +100,28 @@ def test_readiness_deadline_includes_time_spent_in_ipc(monkeypatch):
     assert calls == [10.0]
 
 
+@pytest.mark.parametrize("defer", [False, True])
+def test_optional_preallocation_follows_mandatory_page_and_can_be_deferred(monkeypatch, defer):
+    module = _import_kv_cache_manager(monkeypatch)
+    manager = module.KVCacheManager.__new__(module.KVCacheManager)
+    manager.null_block = None
+    manager.world_size, manager.group_id = 1, 0
+    manager._shutdown_requested = threading.Event()
+    manager._post_init_done = threading.Event()
+    manager._lifecycle = module.LifecycleState("paired-init")
+    manager._defer_initial_preallocation = defer
+    events = []
+    manager._reserve_null_block = lambda: events.append("zero")
+    manager.page_allocator = types.SimpleNamespace(start_prealloc_thread=lambda: events.append("reserves"))
+    monkeypatch.setattr(module, "kv_tensors_created", lambda group_id: True)
+    manager._post_init()
+    manager.wait_ready()
+    assert events == (["zero"] if defer else ["zero", "reserves"])
+    if defer:
+        manager.page_allocator.start_prealloc_thread()
+        assert events == ["zero", "reserves"]
+
+
 @pytest.mark.parametrize("contiguous", [False, True])
 @pytest.mark.parametrize("buffers", [1, 2])
 def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contiguous, buffers):
