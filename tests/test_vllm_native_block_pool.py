@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.30, and 0.30 event support.
+"""Native hash semantics in vLLM 0.26 through 0.31, and 0.30/0.31 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -9,6 +9,7 @@ stubs, which cannot validate inherited metadata methods.
 from __future__ import annotations
 
 import importlib
+import inspect
 import sys
 import types
 from importlib.metadata import PackageNotFoundError, version as distribution_version
@@ -51,10 +52,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.30")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.31")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.30")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.31")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -72,8 +73,8 @@ def native_pool_factory(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False, geometry=None):
-        if events and not installed_version.startswith("0.30."):
-            pytest.skip("Elastic KV event checks target vLLM 0.30")
+        if events and not installed_version.startswith(("0.30.", "0.31.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30/0.31")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         setattr(interface, "_create_cache_manager", lambda *args: physical)
@@ -154,7 +155,7 @@ def test_qsa_ring_keeps_one_private_block_until_request_free(native_pool_factory
     assert first.block_id != second.block_id
     assert physical.allocated == {first.block_id, second.block_id}
     # vLLM 0.30 added a required keyword to the cache publication hook.
-    if distribution_version("vllm").startswith("0.30."):
+    if "replay_boundaries" in inspect.signature(manager.cache_blocks).parameters:
         manager.cache_blocks(request(), 128, replay_boundaries=[])
     else:
         manager.cache_blocks(request(), 128)

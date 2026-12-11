@@ -429,6 +429,8 @@ def test_offloading_is_allowed_where_copies_are_pinned(version, tp, pp):
 @pytest.mark.parametrize("version,config", [
     ("0.28.0", _config()),
     ("0.31.0", _config()),
+    ("0.31.0rc5", _config()),
+    ("0.31.0.dev10", _config()),
     ("0.30.0", _config(v2=False)),
     ("0.30.0", _config(tp=2, data_parallel_size=2)),
     ("0.30.0", _config(tp=2, prefill_context_parallel_size=2)),
@@ -452,10 +454,27 @@ def test_offloading_is_rejected_elsewhere(version, config):
         check_offloading_config(config, version)
 
 
+@pytest.mark.parametrize("version", ["0.30.0", "0.31.0"])
+def test_simple_cpu_offload_is_rejected_before_pool_creation(version):
+    from kvcached.integration.vllm.offload_pins import check_offloading_config
+    from kvcached.utils import KVCachedConfigError
+
+    simple = _config("SimpleCPUOffloadConnector")
+    multi = _config("MultiConnector", nested=["SimpleCPUOffloadConnector"])
+    nested = _config("MultiConnector", nested=["MultiConnector"])
+    nested.kv_transfer_config.kv_connector_extra_config["connectors"][0]["kv_connector_extra_config"] = (
+        multi.kv_transfer_config.kv_connector_extra_config
+    )
+    for config in (simple, multi, nested):
+        with pytest.raises(KVCachedConfigError, match="SimpleCPUOffloadConnector"):
+            check_offloading_config(config, version)
+
+
 def test_other_connectors_are_untouched():
     from kvcached.integration.vllm.offload_pins import check_offloading_config
 
     check_offloading_config(_config("NixlConnector", tp=4), "0.20.0")
+    check_offloading_config(_config("OffloadingConnector", nested=["SimpleCPUOffloadConnector"]), "0.30.0")
     check_offloading_config(types.SimpleNamespace(kv_transfer_config=None), "0.30.0")
 
 

@@ -33,18 +33,27 @@ from kvcached.utils import KVCachedConfigError, get_kvcached_logger
 logger = get_kvcached_logger()
 
 OFFLOADING_CONNECTOR = "OffloadingConnector"
-SUPPORTED_RANGE = ">=0.29.0,<0.31.0"
+SUPPORTED_RANGE = ">=0.29.0,<0.31.0.dev0"
 
 
 def _connector_names(kv_transfer_config: Any) -> list[str]:
     name = getattr(kv_transfer_config, "kv_connector", None)
     if name is None:
         return []
+    if name != "MultiConnector":
+        return [name]
     names = [name]
     extra = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
-    for nested in extra.get("connectors", ()) if isinstance(extra, dict) else ():
-        if isinstance(nested, dict) and nested.get("kv_connector"):
-            names.append(nested["kv_connector"])
+    pending = list(extra.get("connectors", ())) if isinstance(extra, dict) else []
+    while pending:
+        nested = pending.pop()
+        if not isinstance(nested, dict) or not nested.get("kv_connector"):
+            continue
+        names.append(nested["kv_connector"])
+        if nested["kv_connector"] == "MultiConnector":
+            nested_extra = nested.get("kv_connector_extra_config") or {}
+            if isinstance(nested_extra, dict):
+                pending.extend(nested_extra.get("connectors", ()))
     return names
 
 
@@ -52,6 +61,12 @@ def check_offloading_config(vllm_config: Any, version: str | None) -> None:
     """Reject CPU offloading configurations whose copies are not pinned."""
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     names = _connector_names(kv_transfer_config)
+    if "SimpleCPUOffloadConnector" in names:
+        raise KVCachedConfigError(
+            "kvcached cannot pin transfers made by SimpleCPUOffloadConnector; "
+            "disable KV offloading, or use OffloadingConnector on vLLM 0.29 or 0.30 "
+            "with VLLM_USE_SIMPLE_KV_OFFLOAD=0"
+        )
     if OFFLOADING_CONNECTOR not in names:
         return
     parallel_config = vllm_config.parallel_config
