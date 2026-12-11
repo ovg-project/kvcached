@@ -276,6 +276,8 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    if counts == (30, 31) and hasattr(mla, "block_stride_alignment"):
+        mla = dataclasses.replace(mla, block_stride_alignment=mla.state_content_size_bytes)
     stages = [resident_dsa_config(n, n, mla) for n in counts]
     specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
     original = kv_cache_utils._get_kv_cache_bytes_per_block
