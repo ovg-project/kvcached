@@ -874,3 +874,23 @@ def test_kvcached_disabled_keeps_original_memory_paths(monkeypatch, patches):
     assert worker.determine_available_memory() == 123
     init_device.assert_called_once()
     determine.assert_called_once()
+
+
+def test_selective_kv_release_rejects_before_native_discard(patches, monkeypatch):
+    native = mock.Mock(return_value="native release")
+
+    class EngineCore:
+        def release_kv_cache_memory(self, **kwargs):
+            return native(**kwargs)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.31.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    engine = object.__new__(EngineCore)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    with pytest.raises(patches.KVCachedConfigError, match="Selective KV memory release"):
+        engine.release_kv_cache_memory()
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    assert engine.release_kv_cache_memory(reset_connector=False) == "native release"
+    native.assert_called_once_with(reset_connector=False)
