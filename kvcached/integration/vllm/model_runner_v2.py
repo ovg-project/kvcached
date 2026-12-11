@@ -456,9 +456,52 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
             )
 
 
+def _prefer_compact_dsa_pools(configs):
+    """Subdivide packed DSA mappings without changing native strides or increasing any grant."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec, UniformTypeKVCacheSpecs
+
+    geometries = []
+    for config in configs:
+        if len(config.kv_cache_groups) != 1:
+            return
+        group = config.kv_cache_groups[0].kv_cache_spec
+        if not isinstance(group, UniformTypeKVCacheSpecs):
+            return
+        specs = group.kv_cache_specs.values()
+        if not all(type(spec) is MLAAttentionSpec for spec in specs) or len({s.page_size_bytes for s in specs}) < 2:
+            return
+        geometries.append(cache_geometry(config))
+
+    first = geometries[0]
+    stride = first.page_bytes * first.num_pools
+    # At the configured page size all ranks need the same bytes per block per pool.
+    # An exact subdivision of the old compound page preserves every previously
+    # funded block, including at a tight physical quota or virtual reservation.
+    minimum = max(1, (stride + PAGE_SIZE - 1) // PAGE_SIZE)
+    for pools in range(minimum, first.num_pools + 1):
+        unit, rem = divmod(stride, pools)
+        if rem or unit % first.block_size:
+            continue
+        counts = []
+        for g in geometries:
+            count, rem = divmod(g.page_bytes * g.num_pools, unit)
+            if (rem or not 1 <= count <= g.num_pools or g.block_size != first.block_size
+                    or (g.physical_page_size * g.num_pools) % (PAGE_SIZE * count)):
+                break
+            counts.append(count)
+        else:
+            for config, count in zip(configs, counts):
+                config.kv_cache_tensors[0]._kvcached_dsa_pool_count = count
+            return
+
+
 def check_worker_geometry(configs):
     """A single elastic block pool issues the same page IDs to every rank."""
-    if len(configs) < 2 or not any(cfg.kv_cache_groups for cfg in configs):
+    if not configs or not any(cfg.kv_cache_groups for cfg in configs):
+        return
+    if CONTIGUOUS_LAYOUT:
+        _prefer_compact_dsa_pools(configs)
+    if len(configs) < 2:
         return
 
     def blocks_per_page(config):
@@ -535,8 +578,13 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
     per_pool_bytes = torch.cuda.get_device_properties(device).total_memory // geometry.num_pools
     page_size = geometry.physical_page_size
     per_pool_bytes = per_pool_bytes // page_size * page_size
-    if config.num_blocks * geometry.page_bytes > per_pool_bytes:
+    required = config.num_blocks * geometry.page_bytes
+    if required > per_pool_bytes:
         raise KVCachedConfigError("Configured KV blocks exceed the native virtual reservation")
+    if CONTIGUOUS_LAYOUT and hasattr(config.kv_cache_tensors[0], "_kvcached_dsa_pool_count"):
+        # The native views can only address these blocks. Each reserved page
+        # gets an eager zero mapping, including the final partially used page.
+        per_pool_bytes = (required + page_size - 1) // page_size * page_size
     raw = kvi.create_kv_tensors(
         per_pool_bytes,
         1,
