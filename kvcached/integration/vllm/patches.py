@@ -1261,21 +1261,45 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         patch_offload_initialization(EngineCore)
 
+        release = getattr(EngineCore, "release_kv_cache_memory", None)
+        if release is not None:
+            @wraps(release)
+            def release_kv_cache_memory(self, *args, **kwargs):
+                if enable_kvcached():
+                    raise KVCachedConfigError("Selective KV memory release is not supported with elastic KV backing")
+                return release(self, *args, **kwargs)
+
+            setattr(EngineCore, "release_kv_cache_memory", release_kv_cache_memory)
+
+        engine_proc = getattr(engine_mod, "EngineCoreProc", None)
+        prepare = getattr(engine_proc, "checkpoint_prepare", None)
+        if prepare is not None:
+            @wraps(prepare)
+            def checkpoint_prepare(self, *args, **kwargs):
+                if enable_kvcached():
+                    return "Checkpoint preparation is not supported with elastic KV backing"
+                return prepare(self, *args, **kwargs)
+
+            setattr(engine_proc, "checkpoint_prepare", checkpoint_prepare)
+
         if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
             scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
             if scheduler_config is not None:
-                from vllm.v1.core import kv_cache_utils
+                if VersionRange(">=0.33.0.dev0").contains(detected_version):
+                    from vllm.v1.core import kv_cache_planning as planning
+                else:
+                    from vllm.v1.core import kv_cache_utils as planning
 
-                block_bytes = getattr(kv_cache_utils, "_get_kv_cache_bytes_per_block", None)
+                block_bytes = getattr(planning, "_get_kv_cache_bytes_per_block", None)
                 if block_bytes is not None and not self._is_already_patched(block_bytes, "packed_dsa"):
-                    from kvcached.integration.vllm.model_runner_v2 import packed_dsa_block_bytes
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        with_packed_dsa_block_bytes,
+                    )
 
-                    @wraps(block_bytes)
-                    def aligned_block_bytes(kv_cache_groups):
-                        return packed_dsa_block_bytes(kv_cache_groups, block_bytes(kv_cache_groups))
+                    aligned_block_bytes = with_packed_dsa_block_bytes(block_bytes)
 
                     self._mark_as_patched(aligned_block_bytes, "packed_dsa")
-                    kv_cache_utils._get_kv_cache_bytes_per_block = aligned_block_bytes
+                    planning._get_kv_cache_bytes_per_block = aligned_block_bytes
                 plan = getattr(engine_mod, "get_kv_cache_configs", None)
                 initialize = getattr(EngineCore, "_initialize_kv_caches", None)
                 if plan is not None and block_bytes is not None and initialize is not None:
