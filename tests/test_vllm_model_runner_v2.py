@@ -193,21 +193,19 @@ def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memor
         num_gpu_blocks_override=num_blocks,
         prefix_cache_retention_interval=None,
     ), attention_config=types.SimpleNamespace(hisparse_config=None))
-    return get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
+    return planning.get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
 
 
 @pytest.mark.parametrize(("mla_layers", "index_layers", "expected"),
                          [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1154560)])
 def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected):
-    from vllm.v1.core import kv_cache_utils
-
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
-                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+    original = planning._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block",
+                        adapter.with_packed_dsa_block_bytes(original))
     monkeypatch.setenv("ENABLE_KVCACHED", "false")
     native = resident_dsa_config(index_layers, mla_layers, mla)
     packed = native.kv_cache_tensors[0].block_stride
@@ -273,18 +271,18 @@ def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypa
     ((10, 10), 1024, None, 1, 0), ((30, 30), 1024, None, 1, 64),
 ])
 def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budget_mib, override, min_usable, room_mib):
-    from vllm.v1.core import kv_cache_utils
-
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    if counts == (30, 31) and hasattr(mla, "block_stride_alignment"):
+        mla = dataclasses.replace(mla, block_stride_alignment=mla.state_content_size_bytes)
     stages = [resident_dsa_config(n, n, mla) for n in counts]
     specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
-                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+    original = planning._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block",
+                        adapter.with_packed_dsa_block_bytes(original))
 
     @adapter.with_pipeline_dsa_geometry
     def plan(vllm_config, kv_cache_specs, available_memory):
@@ -962,8 +960,6 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
-    from vllm.v1.core import kv_cache_utils
-
     from kvcached.integration.vllm import patches
 
     engine, specs, config, _, _ = make_qsa_plan(KVCacheLayout.BLNHC, 1024, 0, 128)
