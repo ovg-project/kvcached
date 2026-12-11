@@ -249,6 +249,10 @@ class LLMRouter:
         request_stats = self.traffic_monitor.record_request_start(
             model_name, endpoint_path)
 
+        # The sleep list lives in memory: confirm it against the engine so a
+        # sleep the controller missed (timeout, restart) is not routed blind.
+        await self.sleep_manager.resync_sleep_state_if_needed(model_name)
+
         # Check if model is sleeping and try to wake it up
         if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):
             logger.info(

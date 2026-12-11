@@ -11,6 +11,7 @@ was dropped on the floor. The frontend now forwards the upstream status and
 payload, and classifies router-side failures (404/503/504).
 """
 
+import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager
@@ -319,3 +320,36 @@ async def test_bad_query_parameters_are_client_errors():
                     assert body["error"]["type"] == "BadRequestError", path
     finally:
         await server.close()
+
+
+async def test_router_wakes_an_engine_the_controller_does_not_know_is_asleep():
+    """After a controller restart sleeping_models is empty but the engine sleeps."""
+    asleep, wakes = True, []
+
+    async def is_sleeping(request):
+        return web.json_response({"is_sleeping": asleep})
+
+    async def wake_up(request):
+        nonlocal asleep
+        wakes.append(1)
+        asleep = False
+        return web.json_response({})
+
+    async def completions(request):
+        if asleep:
+            await asyncio.sleep(60)
+        return web.json_response({"id": "cmpl-1", "choices": []})
+
+    app = web.Application()
+    app.router.add_get("/is_sleeping", is_sleeping)
+    app.router.add_post("/wake_up", wake_up)
+    app.router.add_post("/v1/completions", completions)
+    async with TestServer(app) as server:
+        router = _router(server.port, ["m"])
+        router.sleep_manager.add_vllm_model("m", "127.0.0.1", str(server.port))
+        try:
+            result = await asyncio.wait_for(router.route_request("m", {"model": "m"}), 5)
+            assert result == {"id": "cmpl-1", "choices": []}
+            assert wakes == [1]
+        finally:
+            await router.close()

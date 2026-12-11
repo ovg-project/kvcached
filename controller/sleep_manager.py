@@ -68,6 +68,10 @@ class SleepManager:
         )  # Models manually put to sleep
         self._model_locks: Dict[str, asyncio.Lock] = {}
         self._sleep_transitions: Set[str] = set()
+        # Models whose sleep state was last confirmed against the engine. A
+        # new controller knows nothing, and a sleep call that fails or times
+        # out may still have put the engine to sleep.
+        self._verified: Set[str] = set()
         self._running = False
         self._monitor_task: Optional[asyncio.Task] = None
         # Initialize default vLLM models config if not provided
@@ -154,6 +158,12 @@ class SleepManager:
 
                     success = await self._call_vllm_sleep_api(host, port, level=1)
                     if not success:
+                        # A timed-out `wait` sleep still completes in the
+                        # engine; ask it before reporting a failure.
+                        self._verified.discard(model_name)
+                        if await self._engine_is_sleeping(model_name):
+                            self._record_sleep(model_name, manual)
+                            return True
                         logger.error(
                             f"Failed to call vLLM sleep API for model {model_name}"
                         )
@@ -175,9 +185,7 @@ class SleepManager:
                         f"No vLLM or SGLang configuration found for model {model_name}, using fallback behavior"
                     )
 
-                self.sleeping_models[model_name] = time.time()
-                if manual:
-                    self.manual_sleep_models.add(model_name)
+                self._record_sleep(model_name, manual)
 
                 logger.info(f"Put model {model_name} to sleep (manual: {manual})")
                 return True
@@ -212,6 +220,8 @@ class SleepManager:
                             model_name: str,
                             *,
                             respect_manual_hold: bool) -> bool:
+        if model_name not in self.sleeping_models:
+            await self._resync_sleep_state(model_name)
         if model_name not in self.sleeping_models:
             logger.info(f"Model {model_name} is not sleeping")
             return False
@@ -266,6 +276,7 @@ class SleepManager:
                 )
 
             del self.sleeping_models[model_name]
+            self._verified.add(model_name)
             self.manual_sleep_models.discard(model_name)
             self._last_wakeup[model_name] = time.time()
 
@@ -277,6 +288,46 @@ class SleepManager:
         except Exception as e:
             logger.error(f"Failed to wake up model {model_name}: {e}")
             return False
+
+    def _record_sleep(self, model_name: str, manual: bool) -> None:
+        self.sleeping_models[model_name] = time.time()
+        self._verified.add(model_name)
+        if manual:
+            self.manual_sleep_models.add(model_name)
+
+    async def _engine_is_sleeping(self, model_name: str) -> bool:
+        return await self.check_model_sleep_status(model_name) is True
+
+    async def _resync_sleep_state(self, model_name: str) -> None:
+        """Adopt the engine's sleep state. Caller holds the model lock.
+
+        Only a confirmed answer changes anything: if the engine cannot be
+        reached or does not report its state, the model stays unverified and
+        the next request tries again.
+        """
+        status = await self.check_model_sleep_status(model_name)
+        if status is None:
+            return
+        self._verified.add(model_name)
+        if status and model_name not in self.sleeping_models:
+            logger.warning(f"Model {model_name} is asleep in the engine but "
+                           f"was not tracked; adopting its state")
+            self._record_sleep(model_name, manual=False)
+        elif not status and model_name in self.sleeping_models:
+            logger.warning(f"Model {model_name} is awake in the engine but "
+                           f"was tracked as sleeping; dropping the entry")
+            del self.sleeping_models[model_name]
+            self.manual_sleep_models.discard(model_name)
+
+    async def resync_sleep_state(self, model_name: str) -> None:
+        """Ask the engine whether the model sleeps and track the answer."""
+        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+            await self._resync_sleep_state(model_name)
+
+    async def resync_sleep_state_if_needed(self, model_name: str) -> None:
+        """Resync once per model, and again after a sleep call failed."""
+        if model_name not in self._verified:
+            await self.resync_sleep_state(model_name)
 
     def is_model_sleeping(self, model_name: str) -> bool:
         """Check if a model is currently sleeping"""
