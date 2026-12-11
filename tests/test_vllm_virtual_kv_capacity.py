@@ -262,31 +262,6 @@ def test_startup_memory_guard_preserves_requested_memory(monkeypatch, patches):
     report_usage.assert_called_once_with(worker.vllm_config)
 
 
-def test_legacy_init_device_persists_virtual_budget(monkeypatch, patches):
-    torch = sys.modules["torch"]
-    torch.cuda.get_device_properties.return_value = types.SimpleNamespace(
-        total_memory=1000
-    )
-
-    class Worker:
-        def __init__(self):
-            self.device = "cuda:0"
-            self.cache_config = _worker_config(utilization=0.75)
-
-        def init_device(self):
-            self.init_gpu_memory = 100
-
-        def determine_available_memory(self):
-            return 1
-
-    PatchedWorker = _patch_worker(patches, monkeypatch, Worker)
-    worker = PatchedWorker()
-    worker.init_device()
-
-    assert worker.requested_memory == 750
-    assert not hasattr(worker, "init_snapshot")
-
-
 def test_determine_available_memory_injects_automatic_virtual_budget(
     monkeypatch, patches
 ):
@@ -772,37 +747,25 @@ def test_reservation_failure_and_retry_keep_automatic_budget(
     assert worker.model_runner.profile_run.call_count == 2
 
 
-def test_legacy_determine_available_memory_runs_profile_without_device_delta(
-    monkeypatch, patches
-):
-    profile_run = mock.Mock()
-    torch = sys.modules["torch"]
-    torch.cuda.memory_stats.return_value = {
-        "allocated_bytes.all.peak": 125
-    }
-
-    class Worker:
-        def __init__(self):
-            self.cache_config = types.SimpleNamespace(gpu_memory_utilization=0.75)
-            self.model_runner = types.SimpleNamespace(
-                model_memory_usage=100, profile_run=profile_run
-            )
-            self.requested_memory = 750
-
-        def init_device(self):
-            return None
-
-        def determine_available_memory(self):
-            raise AssertionError("whole-device profiling must not run")
-
-    PatchedWorker = _patch_worker(patches, monkeypatch, Worker)
-    worker = PatchedWorker()
-
-    assert worker.determine_available_memory() == 625
-    assert worker.available_kv_cache_memory_bytes == 625
-    torch.cuda.empty_cache.assert_called_once_with()
-    torch.cuda.reset_peak_memory_stats.assert_called_once_with()
-    profile_run.assert_called_once_with()
+def test_dense_null_pages_retry_as_one_claim(monkeypatch, patches):
+    module = importlib.import_module("kvcached.kv_cache_manager")
+    manager = object.__new__(module.KVCacheManager)
+    manager.reserve_null_block = True
+    manager.permanent_block_ids = frozenset({4, 7})
+    manager._reserve_padding_together = True
+    manager.full_pages = {}
+    manager._lock = threading.Lock()
+    manager._shutdown_requested = threading.Event()
+    manager.available_size = mock.Mock(return_value=3)
+    manager.page_allocator = mock.Mock()
+    manager.page_allocator.get_transaction_state.return_value = {"quarantined_page_ids": []}
+    manager._alloc_exact_impl = mock.Mock(side_effect=[None, [0, 4, 7]])
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    manager._reserve_null_block()
+    assert manager.null_block == [0]
+    manager.page_allocator.trim_selected.assert_called_once_with([0, 4, 7])
+    assert manager._alloc_exact_impl.call_args_list == [
+        mock.call([0, 4, 7], apply_resize=False, initializing_null=True)] * 2
 
 
 def test_null_block_reservation_waits_for_physical_capacity(monkeypatch, patches):
@@ -911,3 +874,45 @@ def test_kvcached_disabled_keeps_original_memory_paths(monkeypatch, patches):
     assert worker.determine_available_memory() == 123
     init_device.assert_called_once()
     determine.assert_called_once()
+
+
+def test_selective_kv_release_rejects_before_native_discard(patches, monkeypatch):
+    native = mock.Mock(return_value="native release")
+
+    class EngineCore:
+        def release_kv_cache_memory(self, **kwargs):
+            return native(**kwargs)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.31.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    engine = object.__new__(EngineCore)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    with pytest.raises(patches.KVCachedConfigError, match="Selective KV memory release"):
+        engine.release_kv_cache_memory()
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    assert engine.release_kv_cache_memory(reset_connector=False) == "native release"
+    native.assert_called_once_with(reset_connector=False)
+
+
+def test_checkpoint_prepare_rejects_before_native_pause(patches, monkeypatch):
+    native = mock.Mock()
+
+    class EngineCore:
+        pass
+
+    class EngineCoreProc(EngineCore):
+        def checkpoint_prepare(self, mode):
+            return native(mode)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.34.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore, EngineCoreProc=EngineCoreProc))
+    engine = object.__new__(EngineCoreProc)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert "not supported" in engine.checkpoint_prepare("wait")
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    engine.checkpoint_prepare("wait")
+    native.assert_called_once_with("wait")

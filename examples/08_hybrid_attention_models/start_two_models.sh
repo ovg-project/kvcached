@@ -24,7 +24,7 @@ Defaults:
   tensor-parallel-size=1 (fixed)
 
 Example:
-  $0 --venv-vllm-path ../../engine_integration/vllm-v0.9.2/.venv
+  $0 --venv-vllm-path ../../engine_integration/vllm-pip-venv
 EOF
 }
 
@@ -85,8 +85,6 @@ run_vllm() {
     export ENABLE_KVCACHED=true
     export KVCACHED_AUTOPATCH=1
     export KVCACHED_IPC_NAME="$ipc_name"
-    export VLLM_USE_V1=1
-    export VLLM_ATTENTION_BACKEND=FLASH_ATTN
     vllm serve "$model" \
       --no-enable-prefix-caching \
       --port "$port" \
