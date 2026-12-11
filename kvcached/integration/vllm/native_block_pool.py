@@ -15,7 +15,7 @@ class NativeBlockPoolMixin:
 
     # Members supplied by the dynamically composed ElasticBlockPool.
     kv_block_pool: list[Any]
-    kv_cache_manager: Any
+    _free_block_ids: Callable[[list[int]], None]
     enable_prefix_cache: bool
     enable_kv_cache_events: bool
     kv_event_queue: list[Any]
@@ -152,7 +152,7 @@ class NativeBlockPoolMixin:
                 block.reset_hash()
                 block_ids.append(block.block_id)
         if block_ids:
-            self.kv_cache_manager.free(block_ids)
+            self._free_block_ids(block_ids)
 
     def reset_prefix_cache(self) -> bool:
         if self.enable_prefix_cache:
