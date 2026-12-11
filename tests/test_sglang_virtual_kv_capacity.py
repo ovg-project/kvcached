@@ -247,7 +247,7 @@ def test_virtual_capacity_patch_is_idempotent(monkeypatch):
 
 
 def test_legacy_virtual_capacity_still_patches_model_runner(monkeypatch):
-    """SGLang 0.5.11-0.5.15 still profiles capacity on ModelRunner."""
+    """SGLang 0.5.13-0.5.15 still profiles capacity on ModelRunner."""
     total_memory = 16 * 1024**3
     reserved_memory = 3 * 1024**3
     _install_fake_torch(monkeypatch, total_memory, reserved_memory)

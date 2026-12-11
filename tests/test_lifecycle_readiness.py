@@ -432,25 +432,88 @@ def test_cancelled_post_init_settles_readiness(monkeypatch, cancel_during_reserv
 def test_state_pins_are_claimed_before_background_preallocation(monkeypatch, success):
     manager = _bare_manager()
     manager.permanent_block_ids = frozenset({7})
+    manager._reserve_padding_together = True
+    manager.reserve_null_block = True
+    manager.full_pages = {}
+    monkeypatch.setattr(manager, "available_size", lambda: 2)
+    monkeypatch.setattr(manager.page_allocator, "trim_selected", lambda ids: len(ids), raising=False)
     monkeypatch.setattr(kcm, "broadcast_kv_tensors_created", lambda *a, **kw: True)
     claims = []
 
-    def claim(ids, *, apply_resize):
-        assert not apply_resize and "start_prealloc_thread" not in manager.page_allocator.calls
+    def claim(ids, *, apply_resize, initializing_null):
+        assert initializing_null and not apply_resize and "start_prealloc_thread" not in manager.page_allocator.calls
         claims.append(ids)
-        return ids if success else None
+        return ids if len(claims) > 1 else None
+
+    monkeypatch.setattr(manager.page_allocator, "get_transaction_state",
+                        lambda: {"quarantined_page_ids": [] if success else [7]}, raising=False)
 
     monkeypatch.setattr(manager, "_alloc_exact_impl", claim)
     thread = _run_post_init(manager)
     thread.join(timeout=5)
-    assert claims == [[7]]
+    assert claims == ([[0, 7], [0, 7]] if success else [[0, 7]])
     if success:
         manager.wait_ready(timeout=0)
         assert "start_prealloc_thread" in manager.page_allocator.calls
     else:
-        with pytest.raises(RuntimeError, match="permanent state pages"):
+        with pytest.raises(kcm.MapQuarantinedError, match="Required null page"):
             manager.wait_ready(timeout=0)
         assert "start_prealloc_thread" not in manager.page_allocator.calls
+
+
+@pytest.mark.parametrize("quarantined", [True, False])
+def test_companion_null_page_retries_only_recoverable_misses(monkeypatch, quarantined):
+    manager = _bare_manager()
+    manager.permanent_block_ids = frozenset({7})
+    manager.reserve_null_block = True
+    manager.full_pages = {}
+    monkeypatch.setattr(kcm, "broadcast_kv_tensors_created", lambda *a, **kw: True)
+    monkeypatch.setattr(manager, "available_size", lambda: 1)
+    attempts = []
+
+    def alloc(size, *, _skip_wait):
+        attempts.append(size)
+        return None if len(attempts) == 1 else [0]
+
+    monkeypatch.setattr(manager, "_alloc", alloc)
+    monkeypatch.setattr(manager, "_alloc_exact_impl", lambda ids, *, apply_resize: ids)
+    monkeypatch.setattr(manager.page_allocator, "get_transaction_state",
+                        lambda: {"quarantined_page_ids": [0] if quarantined else []}, raising=False)
+    thread = _run_post_init(manager)
+    thread.join(timeout=5)
+    if quarantined:
+        with pytest.raises(kcm.MapQuarantinedError, match="Required null page"):
+            manager.wait_ready(timeout=0)
+        assert attempts == [1]
+    else:
+        manager.wait_ready(timeout=0)
+        assert attempts == [1, 1]
+
+
+def test_companion_pin_shortfall_fails_readiness(monkeypatch):
+    manager = _bare_manager()
+    manager.permanent_block_ids = frozenset({7})
+    manager.reserve_null_block = True
+    manager.full_pages = {}
+    monkeypatch.setattr(kcm, "broadcast_kv_tensors_created", lambda *a, **kw: True)
+    monkeypatch.setattr(manager, "available_size", lambda: 1)
+    monkeypatch.setattr(manager, "_alloc", lambda *a, **kw: [0])
+    claims = []
+
+    def claim(ids, *, apply_resize):
+        claims.append(ids)
+        return None
+
+    monkeypatch.setattr(manager, "_alloc_exact_impl", claim)
+    thread = _run_post_init(manager)
+    try:
+        with pytest.raises(RuntimeError, match="Cannot back permanent state pages"):
+            manager.wait_ready(timeout=5)
+        assert claims == [[7]]
+        assert "start_prealloc_thread" not in manager.page_allocator.calls
+    finally:
+        manager._shutdown_requested.set()
+        thread.join(timeout=5)
 
 
 def test_post_init_failure_is_re_raised_by_wait_ready(monkeypatch):
@@ -466,7 +529,7 @@ def test_post_init_failure_is_re_raised_by_wait_ready(monkeypatch):
 
     assert manager.lifecycle_phase is LifecyclePhase.FAILED
     # The very object raised in the background thread, traceback included.
-    assert excinfo.value is manager.lifecycle_error
+    assert manager.lifecycle_error is not None and excinfo.value is manager.lifecycle_error
     frames = [frame.name for frame in traceback.extract_tb(excinfo.value.__traceback__)]
     assert "_post_init" in frames
     # Record-only: the soft gate still opens for the existing entry points.
@@ -795,6 +858,30 @@ def _assert_phase_matches_native(manager: kcm.KVCacheManager) -> None:
     native_failed = (
         manager.page_allocator.get_transaction_state()["state"] == "FAILED")
     assert (manager.lifecycle_phase is LifecyclePhase.FAILED) == native_failed
+
+
+def test_dense_capacity_retains_deferred_ids_until_release(monkeypatch):
+    manager = _make_manager(monkeypatch)
+    manager.wait_ready(timeout=5)
+    manager.avail_pages = dict.fromkeys([3, 7, 8], object())
+    manager._retired_pages = [(1, [3, 7])]
+    manager._priority_retired_ids = {7}
+    manager.reserved_blocks = [11]
+    monkeypatch.setattr(manager.page_allocator, "get_num_free_pages", lambda: 4)
+    monkeypatch.setattr(manager, "_get_cached_avail_physical_pages", lambda: 0)
+    monkeypatch.setattr(manager.page_allocator, "get_num_reserved_pages", lambda: 0)
+    fresh, retained, total = manager.dense_page_availability()
+    assert (fresh, retained, total) == (0, {3, 8, 11}, 3)
+    manager._claim_priority_retired_pages([3])
+    assert manager.dense_page_availability()[1] is retained
+    assert manager.dense_demand_pages(1) == 1
+    monkeypatch.setattr(manager.page_allocator, "get_num_reserved_pages", lambda: 1)
+    assert manager.dense_demand_pages(1) == 0
+    monkeypatch.setattr(manager.page_allocator, "get_num_free_pages", _raise_broadcast("capacity failed"))
+    monkeypatch.setattr(manager.page_allocator, "get_transaction_state", lambda: {"state": "FAILED"}, raising=False)
+    with pytest.raises(RuntimeError, match="capacity failed"):
+        manager.dense_page_availability()
+    assert manager.lifecycle_phase is LifecyclePhase.FAILED
 
 
 @pytest.mark.parametrize("defer_release", [False, True])

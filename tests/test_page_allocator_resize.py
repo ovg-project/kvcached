@@ -79,6 +79,24 @@ def test_real_geometry_revision_shrink_regrow(pools, buffers):
     assert manager.page_allocator.get_num_total_pages() == 8
     assert manager.page_allocator.get_resize_target() == -1
 
+def test_real_held_shrink_reports_unsupported_until_released(pools):
+    create, managers = pools
+    manager = create()
+    configure(managers)
+    bundle = PAGE * 4
+    blocks = manager.alloc(4)
+    assert blocks is not None
+    manager.set_memory_limit(2 * bundle)
+    apply(manager)
+    assert manager.in_shrink
+    manager._runtime_control.hold_shrink(True)
+    assert control.get_instance_memory_limit()["status"] == "unsupported"
+    manager._runtime_control.hold_shrink(False)
+    assert control.get_instance_memory_limit()["status"] == "pending"
+    manager.free(blocks)
+    apply(manager)
+    assert control.get_instance_memory_limit()["converged"]
+
 def test_real_mixed_pools_share_cap(pools):
     create, managers = pools
     create(1, 0)
@@ -183,11 +201,14 @@ def test_real_policy_preserves_resize_execution(pools, phase):
     counters = dict(manager._operation_counters)
     manager._avail_physical_pages_cache = 321
     policies: tuple[dict[str, Any], ...] = (
-        {"priority": 9}, {"min_bytes": PAGE}, {"headroom_bytes": PAGE})
+        {"priority": 9}, {"min_bytes": PAGE}, {"headroom_bytes": PAGE},
+        {"allow_running_reclaim": False})
     for policy in policies:
         assert control.set_instance_controls(**policy)["accepted"]
         apply(manager)
         after = control.get_instance_memory_limit()["gpus"][0]
+        if "allow_running_reclaim" in policy:
+            assert after["allow_running_reclaim"] is False
         assert after["limit_revision"] == before["limit_revision"]
         assert after["convergence"] == before["convergence"]
         assert after["published"] == before["published"]

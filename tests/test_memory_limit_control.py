@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 import threading
 import types
+from typing import List
 
 import pytest
 
@@ -67,6 +69,9 @@ class FakeAllocator:
 
     def get_num_free_pages(self):
         return max(0, self.total_pages - self.inuse_pages)
+
+    def get_num_total_pages(self):
+        return self.total_pages
 
     def get_num_reserved_pages(self):
         return self.reserved_pages
@@ -149,7 +154,8 @@ class NativeControlFake:
                       revision=0, limit_revision=0, published=False, pool_slot=0, pool_owner=123,
                       pool_target_bytes=16 * bundle, pool_capacity_bytes=16 * bundle,
                       page_bundle_bytes=bundle, can_shrink=True, ready=True,
-                      expected_participants=2, registered_participants=1)
+                      expected_participants=2, registered_participants=1,
+                      allow_running_reclaim=True)
             for gpu in ("gpu-a", "gpu-b")
         }
         self.acks = []
@@ -272,6 +278,30 @@ def test_partial_gpu_failure_can_be_repaired_by_caller(controls):
     assert native.states["gpu-a"]["revision"] == native.states["gpu-b"]["revision"] == 1
 
 
+def test_running_reclaim_policy_round_trips_per_gpu(controls):
+    _, _, control = controls
+    result = control.set_instance_controls(
+        gpu_ids=["gpu-a"], allow_running_reclaim=False)
+    assert result["accepted"]
+    assert result["gpus"][0]["allow_running_reclaim"] is False
+
+    assert control.set_instance_controls(priority=1)["accepted"]
+    state = control.get_instance_memory_limit()
+    assert [gpu["allow_running_reclaim"] for gpu in state["gpus"]] == [False, True]
+
+    assert control.set_instance_controls(allow_running_reclaim=True)["accepted"]
+    state = control.get_instance_memory_limit()
+    assert all(gpu["allow_running_reclaim"] is True for gpu in state["gpus"])
+
+
+@pytest.mark.parametrize("invalid", [0, 1, "false"])
+def test_running_reclaim_policy_requires_a_boolean(controls, invalid):
+    _, native, control = controls
+    with pytest.raises(ValueError, match="allow_running_reclaim must be a bool"):
+        control.set_instance_controls(priority=1, allow_running_reclaim=invalid)
+    assert all(gpu["revision"] == 0 for gpu in native.states.values())
+
+
 def test_missing_rank_does_not_report_complete_or_publish(controls):
     _, native, control = controls
     native.states["gpu-b"]["registered_participants"] = 0
@@ -320,12 +350,58 @@ def test_deferred_shrink_finishes_without_republishing(controls):
     assert native.states["gpu-a"]["revision"] == 1
 
 
+def test_refused_shrink_warns_once_per_target(controls, monkeypatch):
+    manager, _, control = controls
+    warnings: List[str] = []
+    # The kvcached logger does not propagate to caplog.
+    monkeypatch.setattr(logging.getLogger("kvcached"), "warning",
+                        lambda message, *args: warnings.append(message % args))
+    bundle = manager._memory_limit_page_bundle_bytes()
+    manager.page_allocator.inuse_pages = 6
+    control.set_instance_memory_limit(bundle * 4)
+    manager.apply_resize_target()
+    manager.page_allocator.inuse_pages = 2
+    manager.page_allocator.resize = lambda size: False
+    for _ in range(3):
+        manager._maybe_finish_shrink()
+    manager.target_num_pages = 3
+    manager._maybe_finish_shrink()
+    refused = [message for message in warnings if "refused by allocator" in message]
+    assert manager.in_shrink and len(refused) == 2 and "to 3 pages" in refused[-1]
+
+
 def test_unsupported_pool_does_not_execute_shrink(controls):
     manager, native, control = controls
     native.states["gpu-a"]["can_shrink"] = False
     control.set_instance_memory_limit(0)
     manager.apply_resize_target()
     assert manager.page_allocator.resize_calls == [] and native.acks == []
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_held_shrink_can_regrow_and_supersede_an_older_target(controls, pending):
+    manager, native, control = controls
+    bundle = manager._memory_limit_page_bundle_bytes()
+
+    def publish(pages):
+        control.set_instance_memory_limit(pages * bundle)
+        manager._runtime_control.poll(force=True)
+        manager.apply_resize_target()
+
+    manager.page_allocator.inuse_pages = 6 if pending else 2
+    publish(4)
+    assert manager.in_shrink is pending
+    native.states["gpu-a"]["can_shrink"] = False
+    publish(8)
+    assert not manager.in_shrink
+    assert manager.page_allocator.total_pages == (16 if pending else 8)
+    manager.page_allocator.inuse_pages = 0
+    manager._maybe_finish_shrink()
+    assert manager.page_allocator.total_pages == (16 if pending else 8)
+    native.states["gpu-a"]["can_shrink"] = True
+    manager._runtime_control.poll(force=True)
+    manager.apply_resize_target()
+    assert manager.page_allocator.total_pages == 8
 
 
 def test_shared_logical_pool_uses_minimum_rank_page_target(controls):
@@ -363,7 +439,8 @@ def test_invalid_generation_validated_before_any_gpu_write(controls, generation)
 
 
 @pytest.mark.parametrize("buffers", [1, 2])
-def test_runtime_uses_manager_startup_pages(controls, monkeypatch, buffers):
+@pytest.mark.parametrize("initially_held", [False, True])
+def test_runtime_uses_manager_startup_pages(controls, monkeypatch, buffers, initially_held):
     from kvcached.runtime_control import RuntimeControl
     manager, native, _ = controls
     manager.num_kv_buffers = buffers
@@ -372,8 +449,10 @@ def test_runtime_uses_manager_startup_pages(controls, monkeypatch, buffers):
         calls.append((group, shrink, participants, pages, reserve_null))
         return dict(native.states["gpu-a"], gpu="gpu-a", instance="model")
     monkeypatch.setattr(native, "local_instance_control", configure)
-    RuntimeControl(manager, worker_ipc=False, can_shrink=True, expected_participants=2)
-    assert calls == [(0, True, 2, 16, False)]
+    runtime = RuntimeControl(manager, worker_ipc=False, can_shrink=True, expected_participants=2,
+                             initially_held=initially_held)
+    assert calls == [(0, not initially_held, 2, 16, False)]
+    assert runtime.can_shrink
 
 
 @pytest.mark.parametrize("segment,exact,expected", [
@@ -571,7 +650,10 @@ def test_exact_page_floor_with_nondivisible_blocks(controls, reserve_null, defer
 
 
 @pytest.mark.parametrize("phase", ["unpublished", "converged", "pending", "failed"])
-@pytest.mark.parametrize("policy", [{"min_bytes": 123}, {"priority": 7}, {"headroom_bytes": 456}])
+@pytest.mark.parametrize("policy", [
+    {"min_bytes": 123}, {"priority": 7}, {"headroom_bytes": 456},
+    {"allow_running_reclaim": False},
+])
 def test_policy_does_not_execute_resize(controls, monkeypatch, phase, policy):
     """Run the real RuntimeControl and manager, with constructed native boundaries."""
     from kvcached.errors import QuarantinedResizeError

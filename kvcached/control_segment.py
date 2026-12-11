@@ -33,12 +33,16 @@ class _Flock(ctypes.Structure):
     ]
 
 
+# Some standalone Linux interpreters are built against headers predating OFD
+# locks. x86-64 and AArch64 use the commands from asm-generic/fcntl.h.
+_linux_lp64 = sys.platform.startswith("linux") and ctypes.sizeof(ctypes.c_long) == 8
+_generic_ofd = _linux_lp64 and os.uname().machine in ("x86_64", "aarch64")
+_OFD_GETLK = getattr(fcntl, "F_OFD_GETLK", 36 if _generic_ofd else -1)
+_OFD_SETLK = getattr(fcntl, "F_OFD_SETLK", 37 if _generic_ofd else -1)
+
+
 def supported() -> bool:
-    return (
-        sys.platform.startswith("linux")
-        and ctypes.sizeof(ctypes.c_long) == 8
-        and hasattr(fcntl, "F_OFD_SETLK")
-    )
+    return _linux_lp64 and _OFD_GETLK >= 0 and _OFD_SETLK >= 0
 
 
 def lock(fd: int, exclusive: bool = False) -> None:
@@ -47,7 +51,7 @@ def lock(fd: int, exclusive: bool = False) -> None:
     request = _Flock(fcntl.F_WRLCK if exclusive else fcntl.F_RDLCK, os.SEEK_SET, 0, 1, 0)
     while True:
         try:
-            fcntl.fcntl(fd, fcntl.F_OFD_SETLK, bytes(request))
+            fcntl.fcntl(fd, _OFD_SETLK, bytes(request))
             return
         except InterruptedError:
             continue
@@ -96,7 +100,7 @@ def active(path: str) -> Optional[bool]:
         if not known(fd) or not is_current(fd, path):
             return None
         request = _Flock(fcntl.F_WRLCK, os.SEEK_SET, 0, 1, 0)
-        result = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, bytes(request))
+        result = fcntl.fcntl(fd, _OFD_GETLK, bytes(request))
         return _Flock.from_buffer_copy(result).type != fcntl.F_UNLCK
     except OSError:
         return None
