@@ -16,6 +16,7 @@ CPU-only: the compiled extension is stubbed if absent.
 """
 
 import importlib.util
+import io
 import os
 import pickle
 import shutil
@@ -472,6 +473,27 @@ def test_combined_unmap_preserves_typed_error_and_phase(socket_root, monkeypatch
     assert tp_ipc_util.stop_worker_listener_threads() is True
 
 
+@pytest.mark.parametrize("header", [b"", b"\x00", bytes(4), None])
+def test_listener_handles_next_request_after_bad_message(socket_root, monkeypatch, header):
+    receive = tp_ipc_util.recv_msg
+
+    def receive_first_bad(sock):
+        message = receive(sock)
+        if message == {"cmd": "get_physical_device_id", "inject_bad_read": True}:
+            if header is None:
+                return []
+            return receive(mock.Mock(recv=io.BytesIO(header).read))
+        return message
+
+    monkeypatch.setattr(tp_ipc_util, "recv_msg", receive_first_bad)
+    tp_ipc_util.start_worker_listener_thread(0)
+    path = tp_ipc_util.get_worker_socket_path(0)
+    error = _ask(path, {"cmd": "get_physical_device_id", "inject_bad_read": True})
+    assert error["status"] == "error" and "transaction_state" not in error
+    assert _ask(path, {"cmd": "get_physical_device_id"}) == {
+        "status": "success", "physical_device_id": "0000:00:00.0"}
+
+
 def test_disconnected_error_reply_does_not_kill_listener(socket_root, monkeypatch):
     from kvcached.errors import MapQuarantinedError
 
@@ -560,6 +582,11 @@ def test_lost_map_reply_preserves_completed_phase(socket_root, monkeypatch, phas
     assert query["status"] == "success"
     assert query["transaction_state"] == expected_state
     prepare.assert_called_once()
+    if expected_state == "aborted":
+        assert tp_ipc_util.stop_worker_listener_threads()
+        tp_ipc_util.start_worker_listener_thread(0)
+        assert _ask(path, {"cmd": "kv_tensors_created"})["status"] == "success"
+
 
 
 @pytest.mark.parametrize("stop_first", [False, True])
@@ -578,19 +605,6 @@ def test_listener_cannot_forget_a_native_reservation(socket_root, monkeypatch, s
     if not stop_first:
         # Rejected replacement leaves the original owner available to reconcile.
         assert _ask(path, dict(message, cmd="get_map_transaction_state"))["transaction_state"] == "reserved"
-
-
-def test_listener_can_restart_after_confirmed_abort(socket_root, monkeypatch):
-    monkeypatch.setattr(tp_ipc_util, "prepare_map_to_kv_tensors", lambda *a, **kw: {"success": True})
-    monkeypatch.setattr(tp_ipc_util, "abort_prepared_map", lambda *a, **kw: True)
-    tp_ipc_util.start_worker_listener_thread(0)
-    path = tp_ipc_util.get_worker_socket_path(0)
-    message = {"transaction_id": "aborted-replacement", "offsets": [0]}
-    assert _ask(path, dict(message, cmd="prepare_map_to_kv_tensors"))["transaction_state"] == "reserved"
-    assert _ask(path, dict(message, cmd="abort_prepared_map"))["transaction_state"] == "aborted"
-    assert tp_ipc_util.stop_worker_listener_threads()
-    tp_ipc_util.start_worker_listener_thread(0)
-    assert _ask(path, {"cmd": "kv_tensors_created"})["status"] == "success"
 
 
 def test_prepare_cleanup_failure_during_stop_blocks_replacement(socket_root, monkeypatch):

@@ -153,7 +153,7 @@ def test_uneven_pp_maps_and_retires_the_same_logical_pages(
                          (1, "commit_unmap_from_kv_tensors")]
 
 
-@pytest.mark.parametrize("failure", ["prepare", "commit", "lost_reply"])
+@pytest.mark.parametrize("failure", ["prepare", "partial", "mapped", "lost_reply"])
 def test_uneven_pp_recovery_preserves_worker_local_offsets(monkeypatch, failure):
     ipc = _import_tp_ipc_util(monkeypatch)
     strides = [32, 64]
@@ -177,10 +177,10 @@ def test_uneven_pp_recovery_preserves_worker_local_offsets(monkeypatch, failure)
         state = states[command]
         if pp_rank == 0:
             if failure == "prepare" and command == "prepare_map_to_kv_tensors":
-                return {"status": "error", "transaction_state": "not_prepared"}
+                return {"status": "error", "transaction_state": "not_prepared", "message": "capacity_exhausted"}
             if command == "commit_prepared_map":
-                if failure == "commit":
-                    return {"status": "error", "transaction_state": "partial"}
+                if failure in ("partial", "mapped"):
+                    return {"status": "error", "transaction_state": failure, "message": "partial commit"}
                 if failure == "lost_reply":
                     raise RuntimeError("lost reply")
         return {"status": "success", "transaction_state": state}
@@ -192,11 +192,15 @@ def test_uneven_pp_recovery_preserves_worker_local_offsets(monkeypatch, failure)
     if failure == "lost_reply":
         asyncio.run(operation)
         assert (0, "get_map_transaction_state") in messages
-    else:
-        with pytest.raises(RuntimeError):
+    elif failure == "prepare":
+        with pytest.raises(RuntimeError, match="capacity_exhausted"):
             asyncio.run(operation)
-        cleanup = "abort_prepared_map" if failure == "prepare" else "orphan_map_transaction"
-        assert (1, cleanup) in messages
+        assert messages == [(0, "prepare_map_to_kv_tensors"), (1, "prepare_map_to_kv_tensors"),
+                            (1, "abort_prepared_map")]
+    else:
+        with pytest.raises(ipc.MapRetainedError, match="partial commit"):
+            asyncio.run(operation)
+        assert {stage for stage, cmd in messages if cmd == "orphan_map_transaction"} == {0, 1}
     assert not any("unmap" in command for _, command in messages)
 
 

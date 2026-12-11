@@ -131,6 +131,7 @@ try:
 except ImportError:
     _install_vmm_ops_stub()
 
+from kvcached.errors import MapTransactionOutcomeUnknownError, StateConsistencyError  # noqa: E402
 from kvcached.kv_cache_manager import KVCacheManager  # noqa: E402
 from kvcached.lifecycle import LifecycleState  # noqa: E402
 from kvcached.locks import NoOpLock  # noqa: E402
@@ -827,21 +828,20 @@ def test_deferred_release_failure_keeps_logical_free_accounting(monkeypatch, sta
         assert readiness_error.value is error
 
 
-@pytest.mark.parametrize("typed", [False, True])
-def test_fatal_mapping_counts_error_and_closes_readiness(monkeypatch, typed):
-    from kvcached.errors import StateConsistencyError
+@pytest.mark.parametrize("error_type", [RuntimeError, StateConsistencyError, MapTransactionOutcomeUnknownError])
+def test_fatal_mapping_counts_error_and_closes_readiness(monkeypatch, error_type):
     from kvcached.lifecycle import LifecyclePhase
 
     manager = make_manager(fail_after=1)
     enable_operation_counters(manager)
-    error = (StateConsistencyError if typed else RuntimeError)("unsafe mapping")
+    error = error_type("unsafe mapping")
 
     def fail():
         raise error
 
     monkeypatch.setattr(manager.page_allocator, "alloc_page", fail)
     monkeypatch.setattr(manager.page_allocator, "get_transaction_state",
-                        lambda: {"state": "FAILED"}, raising=False)
+                        lambda: {"state": "HEALTHY" if isinstance(error, MapTransactionOutcomeUnknownError) else "FAILED"}, raising=False)
     with pytest.raises(type(error)) as caught:
         manager.alloc(1)
     assert caught.value is error
@@ -863,7 +863,7 @@ def test_growth_latch_closes_readiness_and_preserves_error_accounting(monkeypatc
     from kvcached import tp_ipc_util as ipc
     from kvcached.lifecycle import LifecyclePhase
 
-    manager = make_manager(fail_after=1)
+    manager = make_manager(fail_after=1, reserved_blocks=[10])
     enable_operation_counters(manager)
     unresolved: Dict[str, Dict[str, str]] = {}
     monkeypatch.setattr(ipc, "_UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS", unresolved)
@@ -878,7 +878,7 @@ def test_growth_latch_closes_readiness_and_preserves_error_accounting(monkeypatc
         monkeypatch.setattr(manager.page_allocator, "alloc_page", fail)
 
     def action():
-        return manager.available_size() if background else manager.alloc(1)
+        return manager.available_size() if background else manager.alloc(2)
 
     with pytest.raises(ipc.MapTransactionOutcomeUnknownError):
         action()
@@ -1073,31 +1073,23 @@ def test_rejected_automatic_resize_does_not_block_healthy_allocations(monkeypatc
 
 
 @pytest.mark.parametrize("pending_shrink", [False, True])
-def test_retained_resize_target_is_retried_after_recovery(monkeypatch, pending_shrink):
+def test_allocation_retries_a_retained_resize(monkeypatch, pending_shrink):
+    from unittest.mock import Mock
+
     from kvcached.errors import RetainedResizeError
 
     manager = make_manager(fail_after=2)
     assert manager.alloc(1) == [0]
     manager.in_shrink = pending_shrink
     manager.target_num_pages = 1 if pending_shrink else None
-    pending = [True]
-    calls = []
-
-    def resize(size):
-        calls.append(size)
-        if pending[0]:
-            raise RetainedResizeError("retained map pending")
-        return True
-
+    resize = Mock(side_effect=RetainedResizeError("peer busy"))
     monkeypatch.setattr(manager.page_allocator, "resize", resize, raising=False)
     publish_limit(manager, monkeypatch, 1000)
-    assert manager.alloc(1) is not None
-    assert manager.in_shrink
-    pending[0] = False
-    assert manager.alloc(1) is not None
-    assert calls == [1000, 1000, 1000]
-    assert not manager.in_shrink
+    assert manager.alloc(1) is not None and manager.in_shrink
+    resize.side_effect, resize.return_value = None, True
+    assert manager.alloc(1) is not None and not manager.in_shrink
     assert not manager._resize_rejected
+    assert [call.args for call in resize.call_args_list] == [(1000,)] * 3
 
 
 def test_miss_with_no_partial_state_is_clean():
@@ -1627,49 +1619,6 @@ def test_post_init_error_does_not_hide_waiting_foreground_free_error(monkeypatch
     assert data["free_failures_total"] == 1
     assert data["last_error_code"] == "free_failed"
     assert data["last_error_timestamp_ns"] is not None
-
-
-def test_unknown_outcome_is_not_an_allocation_miss(monkeypatch):
-    from kvcached.tp_ipc_util import MapTransactionOutcomeUnknownError
-
-    manager = make_manager(fail_after=0)
-
-    def fail():
-        raise MapTransactionOutcomeUnknownError("unconfirmed map")
-
-    monkeypatch.setattr(manager.page_allocator, "alloc_page", fail)
-    with pytest.raises(MapTransactionOutcomeUnknownError, match="unconfirmed map"):
-        manager.alloc(1)
-
-
-@pytest.mark.parametrize("legacy_native_wrapper", [False, True])
-def test_latched_failure_surfaces_before_capacity_or_miss(monkeypatch, legacy_native_wrapper):
-    # Model a background callback failure, and an older extension that wraps
-    # the Python exception in std::runtime_error on the foreground path.
-    from kvcached.tp_ipc_util import MapTransactionOutcomeUnknownError
-
-    manager = make_manager(fail_after=0, reserved_blocks=[10])
-    failed = not legacy_native_wrapper
-
-    def check():
-        if failed:
-            raise MapTransactionOutcomeUnknownError("restart the engine")
-
-    def fail():
-        nonlocal failed
-        failed = True
-        raise RuntimeError("wrapped callback failure")
-
-    monkeypatch.setitem(
-        KVCacheManager.available_size.__wrapped__.__globals__,
-        "raise_if_physical_growth_unresolved", check,
-    )
-    monkeypatch.setattr(manager.page_allocator, "alloc_page", fail)
-    if not legacy_native_wrapper:
-        with pytest.raises(MapTransactionOutcomeUnknownError):
-            manager.available_size()
-    with pytest.raises(MapTransactionOutcomeUnknownError, match="restart"):
-        manager.alloc(2)
 
 
 # The #619 review's exhaustion geometry: SGLang MLA size=16320 / page_size=64

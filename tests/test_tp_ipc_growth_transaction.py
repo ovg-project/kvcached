@@ -2,14 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import atexit
 import importlib.util
-import pickle
 import sys
 import types
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 
@@ -20,12 +17,6 @@ def ipc(monkeypatch):
 
     vmm: Any = types.ModuleType("kvcached.vmm_ops")
     vmm.kv_tensors_created = lambda *args, **kwargs: True
-    vmm.prepare_map_to_kv_tensors = lambda *args, **kwargs: {"success": True}
-    vmm.commit_prepared_map = lambda *args, **kwargs: {"success": True}
-    vmm.abort_prepared_map = lambda *args, **kwargs: True
-    vmm.has_prepared_map = lambda *args, **kwargs: False
-    vmm.current_device_pci_bus_id = lambda: "0000:00:00.0"
-    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
     monkeypatch.setitem(sys.modules, vmm.__name__, vmm)
     monkeypatch.setattr(kvcached, "vmm_ops", vmm, raising=False)
 
@@ -35,10 +26,7 @@ def ipc(monkeypatch):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    yield module
-    if module._atexit_registered:
-        atexit.unregister(module.stop_worker_listener_threads)
-    module._listeners.clear()
+    return module
 
 
 def _success_response(command: str) -> dict[str, Any]:
@@ -91,25 +79,6 @@ def test_distributed_map_reserves_per_device_and_caches_its_identity(ipc, worker
     assert events == phases
 
 
-def test_prepare_failure_aborts_unmapped_reservations_without_commit(ipc, worker_replies):
-    def reply(rank, command):
-        if command == "prepare_map_to_kv_tensors" and rank == 1:
-            return {
-                "status": "error",
-                "message": "capacity_exhausted",
-                "transaction_state": "not_prepared",
-            }
-
-    events = worker_replies(reply)
-    with pytest.raises(RuntimeError, match="capacity_exhausted"):
-        ipc.broadcast_map_to_kv_tensors(2, [0], group_id=7)
-    assert events == [
-        ("prepare_map_to_kv_tensors", 0),
-        ("prepare_map_to_kv_tensors", 1),
-        ("abort_prepared_map", 0),
-    ]
-
-
 @pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
 def test_fatal_native_state_never_becomes_recoverable_or_committed(ipc, worker_replies, phase):
     def reply(rank, command):
@@ -155,60 +124,6 @@ def test_prepare_failure_retains_adopted_orphan(ipc, worker_replies, state, quot
     assert not any("unmap" in command for command, _ in events)
 
 
-def test_unknown_prepare_blocks_later_local_growth_fail_closed(ipc, worker_replies):
-    def reply(rank, command):
-        if command == "prepare_map_to_kv_tensors":
-            return RuntimeError("response lost")
-        return {"status": "error", "message": "listener unavailable"}
-
-    events = worker_replies(reply)
-    with pytest.raises(
-        ipc.MapTransactionOutcomeUnknownError,
-        match="physical growth is blocked fail-closed",
-    ):
-        ipc.broadcast_map_to_kv_tensors(1, [0])
-    assert len(ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS) == 1
-    with pytest.raises(
-        ipc.MapTransactionOutcomeUnknownError,
-        match="unresolved KV map transaction",
-    ):
-        ipc.broadcast_map_to_kv_tensors(1, [16])
-    assert events.count(("prepare_map_to_kv_tensors", 0)) == 1
-
-
-def test_commit_failure_retains_mapped_pages_without_online_unmap(ipc, worker_replies):
-    def reply(rank, command):
-        if command == "commit_prepared_map" and rank == 1:
-            return {
-                "status": "error",
-                "message": "map failed after partial commit",
-                "transaction_state": "mapped",
-            }
-
-    events = worker_replies(reply)
-    with pytest.raises(ipc.MapRetainedError, match="map failed after partial commit"):
-        ipc.broadcast_map_to_kv_tensors(2, [0])
-    assert ("orphan_map_transaction", 0) in events
-    assert ("orphan_map_transaction", 1) in events
-    assert not any("unmap" in command for command, _ in events)
-
-
-def test_commit_response_loss_reconciles_before_finalize(ipc, worker_replies):
-    def reply(rank, command):
-        if command == "commit_prepared_map" and rank == 1:
-            return {"status": "error", "message": "success response lost"}
-        if command == "get_map_transaction_state":
-            return {"status": "success", "transaction_state": "prepared"}
-
-    events = worker_replies(reply)
-    ipc.broadcast_map_to_kv_tensors(2, [0])
-    assert ("get_map_transaction_state", 1) in events
-    assert events[-2:] == [
-        ("finalize_map_to_kv_tensors", 0),
-        ("finalize_map_to_kv_tensors", 1),
-    ]
-
-
 def test_physical_growth_stats_include_worker_wait_and_both_phases(ipc):
     reservation = {"targets_count": 24, "capacity_checks": 1, "required_bytes": 1024}
     rejected = {"capacity_rejections": 1, "free_bytes": 900, "headroom_bytes": 100,
@@ -237,17 +152,6 @@ def test_physical_growth_stats_include_worker_wait_and_both_phases(ipc):
     assert counters["physical_growth_rejected_shortfall_bytes_max"] == 224
 
 
-def test_orphan_can_be_adopted_across_repeated_same_payload_retries(ipc):
-    registry = ipc._MapTransactionRegistry()
-    registry.record_reserved("failed", 7, [64, 0])
-    registry.mark_mapped("failed", 7, [64, 0])
-    registry.mark_prepared("failed", 7, [64, 0])
-    assert registry.mark_orphan("failed", 7, [64, 0]) == "orphaned"
-    assert registry.adopt_orphan("retry", 7, [0, 64]) == "failed"
-    registry.mark_prepared("retry", 7, [0, 64])
-    assert registry.finalize("retry", 7, [0, 64]) == "committed"
-
-
 def test_reserved_transaction_can_only_abort(ipc):
     registry = ipc._MapTransactionRegistry()
     registry.record_reserved("reserved", 7, [0])
@@ -262,7 +166,7 @@ def test_aborted_adopted_reservation_retains_mapping_for_another_retry(ipc):
     registry.mark_mapped("original", 7, [64, 0])
     registry.mark_partial("original", 7, [64, 0])
     registry.mark_prepared("original", 7, [64, 0])
-    registry.mark_orphan("original", 7, [64, 0])
+    assert registry.mark_orphan("original", 7, [64, 0]) == "orphaned"
     owner = "original"
     for retry in ("retry-1", "retry-2"):
         assert registry.adopt_orphan(retry, 7, [0, 64]) == owner
@@ -347,28 +251,33 @@ def test_unconfirmed_finalize_blocks_growth_instead_of_leaking_live_state(ipc, w
 
 
 @pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
-def test_transient_state_query_failure_retries_only_unknown_rank(ipc, worker_replies, phase):
+@pytest.mark.parametrize("lost_query", [False, True])
+def test_response_loss_queries_only_unknown_rank(ipc, worker_replies, phase, lost_query):
     def reply(rank, command):
         if command == phase and rank == 1:
-            raise ConnectionError("response lost")
+            if lost_query:
+                raise ConnectionError("response lost")
+            return {"status": "error", "message": "success response lost"}
         if command == "get_map_transaction_state":
-            if events.count((command, rank)) == 1:
+            if lost_query and events.count((command, rank)) == 1:
                 raise ConnectionError("query response lost")
             return _success_response(phase)
 
     events = worker_replies(reply)
     ipc.broadcast_map_to_kv_tensors(2, [0])
-    assert events.count(("get_map_transaction_state", 1)) == 2
+    assert events.count(("get_map_transaction_state", 1)) == (2 if lost_query else 1)
     assert ("get_map_transaction_state", 0) not in events
     assert events.count((phase, 1)) == 1
     assert not ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS
-    assert events[-1] == ("finalize_map_to_kv_tensors", 1)
+    assert events[-2:] == [("finalize_map_to_kv_tensors", 0), ("finalize_map_to_kv_tensors", 1)]
 
 
 @pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
 def test_unreconciled_outcome_is_terminal_without_cleanup_or_retry(ipc, worker_replies, phase):
     def reply(rank, command):
-        if (command == phase and rank == 1) or command == "get_map_transaction_state":
+        if command == phase and rank == 1:
+            return RuntimeError("response lost")
+        if command == "get_map_transaction_state":
             raise ConnectionError("listener unavailable")
 
     events = worker_replies(reply)
@@ -379,8 +288,10 @@ def test_unreconciled_outcome_is_terminal_without_cleanup_or_retry(ipc, worker_r
         "unmap" in cmd or cmd in {"abort_prepared_map", "orphan_map_transaction"}
         for cmd, _ in events
     )
+    assert len(ipc._UNRESOLVED_PHYSICAL_GROWTH_TRANSACTIONS) == 1
+    assert [rank for command, rank in events if command == phase] == [0, 1]
     calls = len(events)
-    with pytest.raises(ipc.MapTransactionOutcomeUnknownError):
+    with pytest.raises(ipc.MapTransactionOutcomeUnknownError, match="unresolved KV map transaction"):
         ipc.broadcast_map_to_kv_tensors(2, [16], group_id=8)
     assert len(events) == calls
     assert issubclass(ipc.MapTransactionOutcomeUnknownError, ipc.StateConsistencyError)
@@ -435,52 +346,3 @@ def test_readiness_timeout_cancels_stalled_exchange(ipc, monkeypatch):
     with pytest.raises(asyncio.TimeoutError):
         ipc.broadcast_kv_tensors_created(2, timeout_s=0.01)
     assert cancelled == [True]
-
-
-@pytest.mark.parametrize("bad_payload", [b"", b"\x00", b"\x00" * 4, None])
-def test_listener_survives_malformed_first_message(ipc, monkeypatch, tmp_path, bad_payload):
-    torch = sys.modules["torch"]
-    monkeypatch.setattr(torch, "cuda", types.SimpleNamespace(
-        current_device=lambda: 0, set_device=lambda device: None,
-    ), raising=False)
-
-    def wire(message):
-        payload = pickle.dumps(message)
-        return len(payload).to_bytes(4, "big") + payload
-
-    class Connection:
-        def __init__(self, data):
-            self.data = data
-            self.response = None
-            self.closed = False
-
-        def recv(self, size):
-            chunk, self.data = self.data[:size], self.data[size:]
-            return chunk
-
-        def sendall(self, data):
-            self.response = pickle.loads(data[4:])
-
-        def close(self):
-            self.closed = True
-
-    bad = Connection(wire([]) if bad_payload is None else bad_payload)
-    good = Connection(wire({"cmd": "get_physical_device_id"}))
-    server = Mock(spec=["bind", "listen", "accept"])
-    server.accept.side_effect = [(bad, None), (good, None)]
-    thread_factory = Mock()
-
-    monkeypatch.setattr(ipc, "SOCKET_DIR", str(tmp_path))
-    monkeypatch.setattr(ipc.socket, "AF_UNIX", 1, raising=False)
-    monkeypatch.setattr(ipc.socket, "socket", lambda *args: server)
-    monkeypatch.setattr(ipc.threading, "Thread", thread_factory)
-    ipc.start_worker_listener_thread(0)
-    with pytest.raises(StopIteration):
-        thread_factory.call_args.kwargs["target"]()
-    assert bad.response is not None
-    assert bad.response["status"] == "error"
-    assert "transaction_state" not in bad.response
-    assert good.response == {
-        "status": "success", "physical_device_id": "0000:00:00.0",
-    }
-    assert bad.closed and good.closed

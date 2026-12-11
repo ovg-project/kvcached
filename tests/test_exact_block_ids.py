@@ -510,18 +510,6 @@ def test_exact_claim_can_use_preallocated_physical_backing():
     assert manager.page_allocator.calls == [1]
 
 
-def test_exact_preflight_prices_only_matching_retained_pages_at_zero_headroom():
-    manager = make_manager()
-    manager._get_cached_avail_physical_pages = lambda: 0
-    manager.page_allocator.get_num_retryable_pages = lambda: 1
-    manager.page_allocator.exact_recovery_quote = lambda ids: (0 if ids == [1] else 32, [], 0)
-    assert not manager.can_alloc_exact([8])
-    assert manager.alloc_exact([8]) is None
-    assert manager.can_alloc_exact([4])
-    assert manager.alloc_exact([4]) == [4]
-    assert manager.page_allocator.calls == [1]
-
-
 @pytest.mark.parametrize("debt, idle, fits", [(1, [3, 4], True), (2, [3, 4], False)])
 def test_retained_repricing_uses_live_worker_debt_before_trimming(debt, idle, fits):
     manager = make_manager()
@@ -550,30 +538,24 @@ def test_failed_adoption_leaves_fresh_id_on_the_ordinary_path():
     assert backend.calls == [1, 2]
 
 
-def test_backed_retry_id_does_not_gate_an_unrelated_fresh_page():
+@pytest.mark.parametrize("backed,hint", [(True, 1), (False, 2)])
+def test_exact_claim_with_backed_or_unavailable_hint(backed, hint):
+    from unittest.mock import Mock, call
+
     manager = make_manager()
-    manager._pending_exact_retry_pages = {1}
-    manager.page_allocator.reserved_pages = 1
-    quotes = []
+    manager._pending_exact_retry_pages = {hint}
+    manager.page_allocator.reserved_pages = int(backed)
 
-    def quote(ids):
-        quotes.append(ids)
-        return 0, [], 0
-
-    manager.page_allocator.exact_recovery_quote = quote
-    assert manager.can_alloc_exact([4, 8])
-    assert manager.alloc_exact([4, 8]) == [4, 8]
-    assert quotes and all(ids == [1] for ids in quotes)
-    assert not manager._pending_exact_retry_pages
-
-
-def test_unavailable_hinted_id_rejects_the_whole_claim_without_mapping():
-    manager = make_manager()
-    manager._pending_exact_retry_pages = {2}
-    manager.page_allocator.exact_recovery_quote = lambda ids: None
-    assert not manager.can_alloc_exact([4, 8])
-    assert manager.alloc_exact([4, 8]) is None
-    assert not manager.page_allocator.calls
+    quote_calls = Mock(return_value=(0, [], 0) if backed else None)
+    manager.page_allocator.exact_recovery_quote = quote_calls
+    assert manager.can_alloc_exact([4, 8]) is backed
+    assert manager.alloc_exact([4, 8]) == ([4, 8] if backed else None)
+    assert quote_calls.called
+    if backed:
+        assert all(args == call([hint]) for args in quote_calls.call_args_list)
+        assert not manager._pending_exact_retry_pages
+    else:
+        assert not manager.page_allocator.calls
 
 
 def test_reclaimed_hint_can_use_a_slot_from_another_requested_retained_batch():

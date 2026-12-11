@@ -285,22 +285,8 @@ def test_exact_retry_detects_worker_replacement_during_final_poll(controls, monk
         manager.wait_ready()
 
 
-def test_exact_refresh_keeps_reported_ledger_loss_when_another_worker_times_out(monkeypatch):
-    from kvcached import tp_ipc_util
-    from kvcached.errors import StateConsistencyError
-
-    async def reply(rank, message, stage):
-        if rank == 0:
-            raise TimeoutError("temporary worker timeout")
-        return {"status": "error", "error_type": "state_consistency", "message": "ledger replaced"}
-
-    monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", reply)
-    with pytest.raises(StateConsistencyError, match="ledger replaced"):
-        tp_ipc_util.control_workers(2, 0, 0, refresh_capacity=True)
-
-
-@pytest.mark.parametrize("changed", [True, False])
-def test_exact_refresh_checks_successful_sibling_before_timeout(controls, monkeypatch, changed):
+@pytest.mark.parametrize("sibling", ["unchanged", "replaced", "ledger_error"])
+def test_exact_refresh_checks_successful_sibling_before_timeout(controls, monkeypatch, sibling):
     from kvcached import tp_ipc_util
     from kvcached.errors import StateConsistencyError
     from kvcached.lifecycle import LifecyclePhase, LifecycleState
@@ -315,14 +301,17 @@ def test_exact_refresh_checks_successful_sibling_before_timeout(controls, monkey
     async def reply(rank, message, stage):
         if rank == 0:
             raise TimeoutError("temporary worker timeout")
+        if sibling == "ledger_error":
+            return {"status": "error", "error_type": "state_consistency", "message": "ledger replaced"}
         worker = dict(runtime.sources[rank])
-        if changed:
+        if sibling == "replaced":
             worker["generation"] += 1
         return {"status": "success", "control": worker}
 
     monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", reply)
-    if changed:
-        with pytest.raises(StateConsistencyError, match="participant changed"):
+    if sibling != "unchanged":
+        message = "ledger replaced" if sibling == "ledger_error" else "participant changed"
+        with pytest.raises(StateConsistencyError, match=message):
             runtime.exact_retry_headroom()
         assert manager.lifecycle_phase is LifecyclePhase.FAILED
     else:
@@ -726,14 +715,15 @@ def test_exact_page_floor_with_nondivisible_blocks(controls, reserve_null, defer
 
 
 @pytest.mark.parametrize("entry", ["initial", "apply_pending", "finish_pending"])
-@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("initial_pages,replacement", [(16, None), (16, 8), (8, 12)])
 def test_retained_mapping_keeps_control_pending_until_retry(
-        controls, monkeypatch, entry, replacement):
+        controls, monkeypatch, entry, initial_pages, replacement):
     """Constructed retained-map failure across the runtime-control boundary."""
     from kvcached.errors import RetainedResizeError
 
     manager, native, control = controls
     bundle = manager._memory_limit_page_bundle_bytes()
+    manager.page_allocator.total_pages = initial_pages
     control.set_instance_memory_limit(4 * bundle)
     if entry != "initial":
         manager.page_allocator.inuse_pages = 6
@@ -761,43 +751,20 @@ def test_retained_mapping_keeps_control_pending_until_retry(
     assert len(attempts) == 2 and native.acks == []
     assert native.states["gpu-a"]["convergence"] == "pending"
 
-    monkeypatch.setattr(manager.page_allocator, "resize", resize)
-    if replacement:
-        control.set_instance_memory_limit(8 * bundle)
+    if replacement is not None:
+        control.set_instance_memory_limit(replacement * bundle)
         manager._runtime_control.poll(force=True)
+        if replacement > initial_pages:
+            manager.apply_resize_target()
+            assert not manager.in_shrink and manager.target_num_pages is None
+            assert manager.shrink_excess_pages() == 0 and native.acks == []
+    monkeypatch.setattr(manager.page_allocator, "resize", resize)
     manager.apply_resize_target()
     assert native.acks == [2 if replacement else 1]
-    assert manager.page_allocator.total_pages == (8 if replacement else 4)
+    assert manager.page_allocator.total_pages == (replacement or 4)
     assert not manager._resize_rejected
     manager.apply_resize_target()
     assert len(native.acks) == 1
-
-
-def test_growing_limit_cancels_old_shrink_while_recovery_waits(controls, monkeypatch):
-    from kvcached.errors import RetainedResizeError
-
-    manager, native, control = controls
-    manager.page_allocator.total_pages = 8
-    resize = manager.page_allocator.resize
-
-    def retained(size):
-        raise RetainedResizeError("retained batch still waiting on another worker")
-
-    monkeypatch.setattr(manager.page_allocator, "resize", retained)
-    bundle = manager._memory_limit_page_bundle_bytes()
-    control.set_instance_memory_limit(4 * bundle)
-    manager.apply_resize_target()
-    assert manager.in_shrink and manager.target_num_pages == 4
-    control.set_instance_memory_limit(12 * bundle)
-    manager._runtime_control.poll(force=True)
-    manager.apply_resize_target()
-    assert not manager.in_shrink and manager.target_num_pages is None
-    assert manager.shrink_excess_pages() == 0
-    assert native.acks == []
-    monkeypatch.setattr(manager.page_allocator, "resize", resize)
-    manager.apply_resize_target()
-    assert native.acks == [2]
-    assert manager.page_allocator.total_pages == 12
 
 
 @pytest.mark.parametrize("phase", ["unpublished", "converged", "pending", "failed"])
