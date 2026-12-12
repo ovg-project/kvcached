@@ -559,7 +559,7 @@ def test_alloc_dsv4_swa_cache_resolves_backing_geometry(
     assert buffers[0].view_shape == (5, bytes_per_page)
 
 
-@pytest.mark.parametrize("bytes_per_page", [4 * 1024 * 1024, 3 * 1024 * 1024 // 2])
+@pytest.mark.parametrize("bytes_per_page", [4 * 1024 * 1024, 5 * 1024 * 1024 // 2])
 def test_alloc_dsv4_swa_cache_validates_explicit_geometry_before_backing(
     monkeypatch, bytes_per_page
 ):

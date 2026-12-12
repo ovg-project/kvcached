@@ -60,17 +60,17 @@ def _exercise(manager, views):
         blocks = manager.alloc(5)
         assert blocks is not None and len(set(blocks)) == 5
         checks = []
-        pages = set()
+        pages: set[int] = set()
         for i, block in enumerate(blocks):
             start = block * manager.block_mem_size
             end = start + manager.block_mem_size - 1
-            assert start // manager.page_size == end // manager.page_size
-            pages.add(start // manager.page_size)
+            pages.update(range(start // manager.page_size, end // manager.page_size + 1))
             for j, view in enumerate(views(block)):
                 value = cycle * 20 + i + j + 1
                 view.fill_(value)
                 checks.append((view, value))
         assert len(pages) >= 3
+        assert all(manager.get_page_occupancy(list(pages)).values())
         torch.cuda.synchronize()
         for view, value in checks:
             assert torch.all(view == value).item()
@@ -85,7 +85,7 @@ def _exercise(manager, views):
     (4 * MIB, None, 4),
     (5 * MIB // 2, None, 6),
     (5 * MIB // 2, 6, 6),
-    (5 * MIB // 2, 4, None),
+    (5 * MIB // 2, 4, 4),
     (4 * MIB, 2, None),
 ])
 def test_attention_page_readback(pools, monkeypatch, attention, buffers,

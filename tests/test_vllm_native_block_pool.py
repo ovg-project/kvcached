@@ -117,10 +117,10 @@ def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_fac
     geometry = CacheGeometry(1024, 1_081_344, 2, 4 * 1024**2, has_qsa_ring=True)
     pool, physical = native_pool_factory(size=128, geometry=geometry)
     assert len(pool.kv_block_pool) == 128
-    physical.reported_free = 95
+    physical.reported_free = 127
     assert pool.get_usage() == 0
-    physical.reported_free = 94
-    assert pool.get_usage() == pytest.approx(1 / 95)
+    physical.reported_free = 126
+    assert pool.get_usage() == pytest.approx(1 / 127)
 
     class Manager(kv_cache_manager.KVCacheManager):
         pass
@@ -132,7 +132,7 @@ def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_fac
     monkeypatch.setattr(kv_cache_manager, "get_kv_cache_coordinator", lambda **kw: coordinator)
     config = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[])
     manager = Manager(config, max_model_len=4096, scheduler_block_size=1024, hash_block_size=1024, watermark=0.5)
-    assert manager.watermark_blocks == 47  # floor(0.5 * 95 allocatable blocks)
+    assert manager.watermark_blocks == 63  # floor(0.5 * 127 allocatable blocks)
 
 
 def test_qsa_ring_keeps_one_private_block_until_request_free(native_pool_factory):

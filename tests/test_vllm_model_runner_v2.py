@@ -9,6 +9,7 @@ import importlib.metadata
 import logging
 import sys
 import types
+from math import lcm
 
 import pytest
 
@@ -193,7 +194,7 @@ def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memor
 
 
 @pytest.mark.parametrize(("mla_layers", "index_layers", "expected"),
-                         [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1154560)])
+                         [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1151936)])
 def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected):
     from vllm.v1.core import kv_cache_utils
 
@@ -212,6 +213,8 @@ def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, ind
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     managed = resident_dsa_config(index_layers, mla_layers, mla)
     assert expected % 656 == 0
+    # Each layout can now use the first stride aligned to both tokens and rows.
+    assert packed <= expected < packed + lcm(mla.block_size, mla.state_content_size_bytes)
     adapter.cache_geometry(managed)
     for tensor in managed.kv_cache_tensors:
         assert tensor.block_stride == expected
@@ -271,6 +274,13 @@ def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypa
 def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budget_mib, override, min_usable, room_mib):
     from vllm.v1.core import kv_cache_utils
 
+    from kvcached.cross_page import block_pages
+
+    def request_blocks(geometry, num_blocks, pages):
+        # Use the allocator's actual page IDs and exclude the reserved null block.
+        return sum(block_pages(i, geometry.page_bytes, geometry.physical_page_size).stop <= pages
+                   for i in range(1, num_blocks))
+
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
@@ -318,11 +328,11 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         if counts == (30, 30) and room_mib == 64:
             assert geometry.physical_page_size * geometry.num_pools <= 32 * 1024**2
         unit = geometry.page_bytes
-        page = adapter.PAGE_SIZE
+        page = geometry.physical_page_size
         assert blocks * unit <= device_bytes // geometry.num_pools // page * page
-        end = blocks * unit // page * page
-        usable = sum(block * unit // page == ((block + 1) * unit - 1) // page
-                     for block in range(1, end // unit))
+        pages = blocks * unit // page
+        usable = request_blocks(geometry, blocks, pages)
+        assert geometry.allocatable_blocks(blocks) == usable
         assert usable >= min_usable
         assert config.model_config.max_model_len <= usable * geometry.block_size
         # With an opaque legacy grant the lower bound may be zero. Select
@@ -330,17 +340,15 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         startup_pages = (room_mib or 16) * 1024**2 // (page * geometry.num_pools) - 1
         assert startup_pages >= 1
         if override == 2105:
-            funded = budget_mib * 1024**2 // (page * geometry.num_pools) * page
-            assert sum(block * unit // page == ((block + 1) * unit - 1) // page
-                       for block in range(1, min(end, funded) // unit)) >= min_usable
-            assert sum(block * unit // page == ((block + 1) * unit - 1) // page
-                       for block in range(1, min(end, startup_pages * page) // unit)) >= min_usable
+            funded_pages = budget_mib * 1024**2 // (page * geometry.num_pools)
+            assert request_blocks(geometry, blocks, min(pages, funded_pages)) >= min_usable
+            assert request_blocks(geometry, blocks, min(pages, startup_pages)) >= min_usable
     if override:
         assert blocks == override
     if counts == (30, 30) and budget_mib == 1024:
         assert blocks >= (44000 + 63) // 64
         # Request more than the backing can ever serve and check both native
-        # model-length modes against an independent count of whole block IDs.
+        # model-length modes against the block IDs backed by those pages.
         config.model_config.max_model_len = config.model_config.original_max_model_len = 65536
         with pytest.raises(adapter.KVCachedConfigError, match="after reserving its null block"):
             initialize(engine)
@@ -349,10 +357,8 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         bounds = []
         for stage in stages:
             g = adapter.cache_geometry(stage)
-            span = stage.num_blocks * g.page_bytes // g.physical_page_size * g.physical_page_size
-            whole = sum(i * g.page_bytes // g.physical_page_size
-                        == ((i + 1) * g.page_bytes - 1) // g.physical_page_size
-                        for i in range(1, span // g.page_bytes))
+            pages = stage.num_blocks * g.page_bytes // g.physical_page_size
+            whole = request_blocks(g, stage.num_blocks, pages)
             bounds.append(whole * g.block_size)
         assert config.model_config.max_model_len == min(bounds)
     if counts == (10, 10) and override is None:
@@ -841,7 +847,7 @@ def test_non_qsa_plan_keeps_native_capacity_despite_model_hint(monkeypatch):
     assert hooks.update_kv_cache_capacity(engine, config) is config
 
 
-def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
+def test_qsa_admission_and_auto_fit_include_spanning_blocks(monkeypatch):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
@@ -861,13 +867,12 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     assert patch.patch_engine_init(hooks)
     geometry = adapter.cache_geometry(config)
     assert geometry.page_bytes == 1_081_344
-    assert geometry.allocatable_blocks(128) == 95
+    assert geometry.allocatable_blocks(128) == 127
 
-    # One null and one request-private ring leave 94 token blocks.
-    limit = 94 * 1024
+    # One null and one request-private ring leave 126 token blocks.
+    limit = 126 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
     args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    assert kv_cache_utils.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
     engine.model_config.original_max_model_len = -1
@@ -877,11 +882,11 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     scheduler = generate_scheduler_kv_cache_config(configs)
     hooks.update_kv_cache_capacity(engine, scheduler)
     assert scheduler.num_blocks == 128
-    expected = dataclasses.replace(scheduler, num_blocks=95)
+    expected = dataclasses.replace(scheduler, num_blocks=127)
     assert engine.cache_config.kv_cache_size_tokens == kv_cache_utils.get_kv_cache_capacity(engine, expected)[0]
     engine.model_config.max_model_len = 1024
     hooks.update_kv_cache_capacity(engine, scheduler)
-    assert engine.cache_config.kv_cache_max_concurrency == 47.5
+    assert engine.cache_config.kv_cache_max_concurrency == 63.5
     engine.model_config.max_model_len = limit
     engine.model_config.original_max_model_len = limit
     assert hooks.get_kv_cache_configs(*args)[0].num_blocks == 128

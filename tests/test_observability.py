@@ -633,6 +633,15 @@ def test_manager_snapshot_counts_available_blocks_against_logical_capacity(monke
             indices, self.free_indices = self.free_indices[:count], self.free_indices[count:]
             return indices
 
+        def get_free_blocks(self):
+            return list(self.free_indices)
+
+        def alloc_exact(self, ids):
+            if not set(ids).issubset(self.free_indices):
+                return False
+            self.free_indices = [i for i in self.free_indices if i not in ids]
+            return True
+
         def free_batch(self, indices):
             self.free_indices.extend(indices)
             self.free_indices.sort()
@@ -659,6 +668,19 @@ def test_manager_snapshot_counts_available_blocks_against_logical_capacity(monke
                     page = self.inuse[page_id] = FakeInternalPage(page_id)
                     return page
             raise RuntimeError("physical page pool exhausted")
+
+        def try_alloc_page_at(self, page_id):
+            if page_id not in self.allocatable_page_ids():
+                return None
+            page = self.inuse[page_id] = FakeInternalPage(page_id)
+            return page
+
+        def allocatable_page_ids(self, limit=None, neighbors=()):
+            free = [i for i in range(self.total_pages) if i not in self.inuse]
+            return list(dict.fromkeys([*free[:limit], *(p for p in neighbors if p in free)]))
+
+        def request_preallocation(self):
+            pass
 
         def free_pages(self, page_ids):
             for page_id in page_ids:

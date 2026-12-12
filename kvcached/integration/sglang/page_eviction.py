@@ -17,6 +17,8 @@ from typing import (
     cast,
 )
 
+from kvcached.cross_page import block_pages
+
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 
@@ -324,6 +326,11 @@ def _select_page_aware_plan(
     by_page = manager.page_allocator.group_indices_by_page(
         list(index.block_owners), manager.block_mem_size
     )
+    if manager.page_size % manager.block_mem_size:
+        for block in index.block_owners:
+            pages = block_pages(block, manager.block_mem_size, manager.page_size)
+            if len(pages) == 2:
+                by_page.setdefault(pages.stop - 1, []).append(block)
     occupancy = manager.get_page_occupancy(list(by_page))
     reclaimable_pages = [
         block_ids
@@ -369,8 +376,8 @@ def _select_page_aware_plan(
             block_offset = split_len // logical_page_size
             suffix_blocks = index.node_blocks[node][block_offset:]
             for block_id in suffix_blocks:
-                page_id = block_id * manager.block_mem_size // manager.page_size
-                selected_blocks[page_id] = selected_blocks.get(page_id, 0) + 1
+                for page_id in block_pages(block_id, manager.block_mem_size, manager.page_size):
+                    selected_blocks[page_id] = selected_blocks.get(page_id, 0) + 1
 
         completed_pages = [
             page_id

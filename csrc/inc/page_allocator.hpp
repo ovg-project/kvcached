@@ -21,6 +21,7 @@
 #include "constants.hpp"
 #include "mem_info_tracker.hpp"
 #include "page.hpp"
+#include "page_id_queue.hpp"
 
 namespace kvcached {
 
@@ -102,6 +103,10 @@ public:
 
   // Status queries
   int64_t get_num_free_pages() const;
+  std::vector<page_id_t>
+  allocatable_page_ids(int64_t limit = -1,
+                       const std::vector<page_id_t> &neighbors = {}) const;
+  void trigger_preallocation();
   // Capacity of reserved pages, then the next new_page_limit free pages in
   // alloc_page() order, clipped to max_block_id when nonnegative. This is a
   // snapshot, not a physical-memory grant.
@@ -172,7 +177,6 @@ private:
   int64_t trim_impl(int64_t max_pages, const std::vector<page_id_t> *eligible);
   PageState get_page_state_unlocked() const;
   void update_memory_usage_unlocked();
-  void trigger_preallocation();
   void start_prealloc_thread_internal();
   void stop_prealloc_thread_internal();
   bool should_use_worker_ipc() const;
@@ -202,9 +206,14 @@ private:
   const int64_t max_num_pages_;
 
   // Page lists
-  std::deque<page_id_t> free_page_list_;
-  std::deque<page_id_t> reserved_page_list_;
-  std::deque<page_id_t> reclaimed_page_list_;
+  PageIdQueue free_page_list_;
+  PageIdQueue reserved_page_list_;
+  PageIdQueue reclaimed_page_list_;
+  // Membership in the union of the three lists, including reclaimed IDs.
+  std::vector<bool> allocatable_;
+  // Set only for page IDs handed to callers, cleared when release takes
+  // ownership.
+  std::vector<bool> leased_;
   std::vector<page_id_t> quarantined_page_ids_;
   std::string transaction_error_;
   std::atomic<bool> transaction_failed_{false};

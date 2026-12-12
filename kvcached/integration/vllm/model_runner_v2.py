@@ -18,7 +18,6 @@ from kvcached.kv_geometry import (
     check_page_geometry,
     has_zero_capacity_pages,
     select_page_size,
-    whole_blocks_in_pages,
 )
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
@@ -108,7 +107,7 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
                     continue
                 unit = stride // pools
                 page = get_page_size_for_block(unit, PAGE_SIZE)
-                if not has_zero_capacity_pages(unit, page):
+                if unit <= page:
                     by_ratio.setdefault(Fraction(page, unit), (stride, pools))
         choices[size, count] = by_ratio
     ratios = set.intersection(*(set(options) for options in choices.values()))
@@ -137,11 +136,12 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
                                 for k, size in bundles.items()))
         shortfall = max(max(0, 2 * size - headroom[k], size - allowances[k]) for k, size in bundles.items())
         required = 1 + (max(0, max_model_len) + block_size - 1) // block_size
-        funded_blocks = whole_blocks_in_pages(funded, ratio.denominator, ratio.numerator)
-        whole = whole_blocks_in_pages(pages, ratio.denominator, ratio.numerator)
+        # Adjacent funded pages also back blocks straddling their boundary.
+        funded_blocks = funded * ratio.numerator // ratio.denominator
+        whole = pages * ratio.numerator // ratio.denominator
         return (all(bundles[k] <= allowances[k] for k in choices), auto_fit or whole >= required,
                 -shortfall, whole >= required, funded_blocks >= required,
-                whole_blocks_in_pages(startup, ratio.denominator, ratio.numerator),
+                startup * ratio.numerator // ratio.denominator,
                 funded_blocks,
                 whole, blocks)
 
@@ -247,7 +247,7 @@ def _local_dsa_stride(specs, native_bytes, block_size):
     alignment = lcm(block_size, *rows)
     stride = (native_bytes + alignment - 1) // alignment * alignment
     # At the upper bound all owners divide the backing. Prefer the first
-    # smaller stride whose resulting VMM pages can each hold a whole block.
+    # smaller stride whose per-pool block fits the configured page size.
     upper = (native_bytes + alignment * owners - 1) // (alignment * owners) * alignment * owners
     while stride < upper:
         count = _packed_pool_count(stride // block_size, owners)
@@ -306,7 +306,7 @@ class CacheGeometry:
     def allocatable_blocks(self, backing_blocks: int) -> int:
         """Whole blocks available to requests after reserving the null block."""
         pages = backing_blocks * self.page_bytes // self.physical_page_size
-        whole = whole_blocks_in_pages(pages, self.page_bytes, self.physical_page_size)
+        whole = pages * self.physical_page_size // self.page_bytes
         return max(0, whole - 1)
 
 

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
+from kvcached.cross_page import block_pages
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
@@ -983,9 +984,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     before = backing.unclaimed_pages
                     self._evict_block_ids(victims)
                     return backing.unclaimed_pages - before
-                evicted = len({self._page_eviction.page_id(bid) for bid in victims})
+                touched = {p for bid in victims for p in self._page_eviction.pages_for(bid)}
                 self._evict_block_ids(victims)
-                return evicted
+                return sum(n == 0 for n in self.kv_cache_manager.get_page_occupancy(list(touched)).values())
 
             def get_new_blocks(
                 self, num_blocks: int
@@ -3298,7 +3299,7 @@ def _kvcached_target_pages(scheduler: Any, kv: Any, running: list) -> list:
                 if block_id <= 0:
                     continue  # the null block
                 references[block_id] = references.get(block_id, 0) + 1
-                pages = ([block_id * kv.block_mem_size // kv.page_size] if dense is None
+                pages = (block_pages(block_id, kv.block_mem_size, kv.page_size) if dense is None
                          else dense.layout.keys(block_id, block_id + 1))
                 for page in pages:
                     blocks.setdefault(page, set()).add(block_id)
