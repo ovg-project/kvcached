@@ -633,7 +633,7 @@ def test_interactive_prefix_retention_reports_missing_tokens(monkeypatch, capsys
     from kvcached.cli import kvctl
 
     commands = iter(["prefix-retention model", "exit"])
-    shell_calls = []
+    shell_calls: list[str] = []
     monkeypatch.setattr(kvctl, "READLINE_AVAILABLE", False)
     monkeypatch.setattr("builtins.input", lambda prompt: next(commands))
     monkeypatch.setattr(kvctl.os, "system", shell_calls.append)
