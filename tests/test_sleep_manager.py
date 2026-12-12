@@ -21,9 +21,10 @@ from aiohttp.test_utils import TestServer
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "controller"))
 
+from router import LLMRouter
 from test_utils import load_example_config
 
-from controller.sleep_manager import SleepConfig, SleepManager
+from controller.sleep_manager import _RESYNC_RETRY_SECONDS, SleepConfig, SleepManager
 from controller.traffic_monitor import TrafficMonitor
 from controller.utils import extract_models_mapping
 
@@ -727,3 +728,176 @@ async def test_vllm_sleep_timeout_applies_to_http_request(manager):
             assert ok is False
         finally:
             release.set()
+
+
+class _FakeVllm:
+    """vLLM stand-in: /sleep drains, then sleeps even if the client gave up."""
+
+    def __init__(self, asleep=False, drain=0.0):
+        self.asleep, self.drain, self.wakes = asleep, drain, 0
+        self.mute = False  # True: /is_sleeping answers with an error
+        app = web.Application()
+        app.router.add_post("/sleep", self._sleep)
+        app.router.add_post("/wake_up", self._wake_up)
+        app.router.add_get("/is_sleeping", self._is_sleeping)
+        app.router.add_post("/v1/completions", self._completion)
+        self.server = TestServer(app)
+
+    async def _completion(self, request):
+        return web.json_response({"id": "cmpl-1", "choices": []})
+
+    async def _sleep(self, request):
+        await asyncio.shield(self._drain())
+        return web.json_response({})
+
+    async def _drain(self):
+        await asyncio.sleep(self.drain)
+        self.asleep = True
+
+    async def _wake_up(self, request):
+        self.wakes += 1
+        self.asleep = False
+        return web.json_response({})
+
+    async def _is_sleeping(self, request):
+        if self.mute:
+            return web.Response(status=500)
+        return web.json_response({"is_sleeping": self.asleep})
+
+
+@pytest.fixture
+async def fake_vllm():
+    engine = _FakeVllm()
+    async with engine.server:
+        yield engine
+
+
+def _manager_for(engine, **config):
+    manager = SleepManager(SleepConfig(**config), traffic_monitor=TrafficMonitor())
+    manager.add_vllm_model("m", "127.0.0.1", str(engine.server.port))
+    return manager
+
+
+async def test_timed_out_sleep_is_resynced_from_the_engine(fake_vllm):
+    fake_vllm.drain = 0.3
+    manager = _manager_for(fake_vllm, vllm_sleep_timeout_seconds=0.05)
+
+    assert await manager.put_model_to_sleep("m", manual=True) is False
+    await asyncio.sleep(0.4)  # the engine finishes sleeping after the client gave up
+    assert fake_vllm.asleep and not manager.is_model_sleeping("m")
+
+    await manager.resync_sleep_state("m")
+    assert manager.is_model_sleeping("m")
+    assert await manager.wakeup_model("m") is True
+    assert fake_vllm.wakes == 1 and not fake_vllm.asleep
+
+
+async def test_explicit_wakeup_adopts_a_sleep_the_controller_missed(fake_vllm):
+    """Controller restart: the engine sleeps, sleeping_models is empty."""
+    fake_vllm.asleep = True
+    manager = _manager_for(fake_vllm)
+
+    assert await manager.wakeup_model("m") is True
+    assert fake_vllm.wakes == 1 and not fake_vllm.asleep
+
+
+async def test_request_after_restart_wakes_the_sleeping_engine(fake_vllm):
+    fake_vllm.asleep = True
+    manager = _manager_for(fake_vllm)
+
+    await manager.resync_sleep_state("m")
+    assert manager.is_model_sleeping_or_transitioning("m")
+    assert await manager.handle_model_wakeup_on_request("m") is True
+    assert fake_vllm.wakes == 1
+
+
+async def test_awake_engine_is_not_woken_needlessly(fake_vllm):
+    manager = _manager_for(fake_vllm)
+
+    await manager.resync_sleep_state("m")
+    assert not manager.is_model_sleeping("m")
+    assert await manager.wakeup_model("m") is False
+    assert fake_vllm.wakes == 0
+
+
+async def test_resync_is_a_noop_when_the_engine_is_unreachable():
+    manager = SleepManager(SleepConfig(), traffic_monitor=TrafficMonitor())
+    manager.add_vllm_model("m", "127.0.0.1", "1")
+
+    await manager.resync_sleep_state("m")
+    assert not manager.is_model_sleeping("m")
+
+
+async def test_resync_probes_once_until_a_sleep_call_fails(fake_vllm):
+    manager = _manager_for(fake_vllm)
+    probes = []
+    real = manager.check_model_sleep_status
+
+    async def counting(name, timeout=10):
+        probes.append(name)
+        return await real(name, timeout=timeout)
+
+    manager.check_model_sleep_status = counting
+    await manager.resync_sleep_state_if_needed("m")
+    await manager.resync_sleep_state_if_needed("m")
+    assert probes == ["m"]
+
+    # engine stays reachable; a failed sleep call re-arms the probe
+    manager.config.vllm_sleep_timeout_seconds = 0.01
+    fake_vllm.drain = 0.2
+    await manager.put_model_to_sleep("m")
+    probes.clear()
+    await manager.resync_sleep_state_if_needed("m")
+    assert probes == ["m"]
+
+
+async def test_model_without_vllm_config_is_verified_without_a_probe():
+    manager = SleepManager(SleepConfig(), traffic_monitor=TrafficMonitor())
+    manager.config.sglang_models_config["s"] = {"host": "127.0.0.1", "port": "1"}
+    manager.check_model_sleep_status = AsyncMock(return_value=None)
+
+    await manager.resync_sleep_state_if_needed("s")
+
+    manager.check_model_sleep_status.assert_not_awaited()
+    assert "s" in manager._verified
+    assert "s" not in manager._model_locks
+
+
+async def test_mute_engine_is_probed_once_with_a_short_timeout(fake_vllm):
+    fake_vllm.mute = True
+    manager = _manager_for(fake_vllm)
+    probes = []
+    real = manager.check_model_sleep_status
+
+    async def counting(name, timeout=10):
+        probes.append((name, timeout))
+        return await real(name, timeout=timeout)
+
+    manager.check_model_sleep_status = counting
+    await manager.resync_sleep_state_if_needed("m")
+    await manager.resync_sleep_state_if_needed("m")
+    assert probes == [("m", 2)]
+    assert "m" not in manager._verified
+
+    # once the retry window is over, the next request probes again
+    manager._last_failed_probe["m"] -= _RESYNC_RETRY_SECONDS
+    await manager.resync_sleep_state_if_needed("m")
+    assert probes == [("m", 2), ("m", 2)]
+
+
+async def test_request_wakes_engine_whose_sleep_call_timed_out(fake_vllm):
+    fake_vllm.drain = 0.3
+    manager = _manager_for(fake_vllm, vllm_sleep_timeout_seconds=0.05)
+    router = LLMRouter(
+        {"models": {"m": {"endpoint": {"host": "127.0.0.1", "port": fake_vllm.server.port}}}},
+        sleep_manager=manager,
+        traffic_monitor=TrafficMonitor(),
+    )
+
+    assert await manager.put_model_to_sleep("m") is False
+    await asyncio.sleep(0.4)  # the engine went to sleep after the client gave up
+    assert fake_vllm.asleep and not manager.is_model_sleeping("m")
+
+    result = await asyncio.wait_for(router.route_request("m", {"model": "m"}), 5)
+    assert result == {"id": "cmpl-1", "choices": []}
+    assert fake_vllm.wakes == 1 and not fake_vllm.asleep
