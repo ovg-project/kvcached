@@ -3317,7 +3317,7 @@ class DeepSeekV4RuntimeReservationPatch(VersionAwarePatch, BasePatch):
             return False
         return self.patch_dsv4_pool_init(dsv4_pool_mod)
 
-    @version_range(">=0.5.13,<0.5.21.dev0")
+    @version_range(SGLANG_ALL_RANGE)
     def patch_dsv4_pool_init(self, dsv4_pool_mod: types.ModuleType) -> bool:
         pool_class = getattr(dsv4_pool_mod, "DeepSeekV4TokenToKVPool", None)
         if pool_class is None:
@@ -3631,14 +3631,8 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
     def apply(self, dsv4_pool_mod: types.ModuleType) -> bool:
         if not self.initialize_version_info():
             return False
-        if not self.version_manager.is_method_applicable(
-            self.inject_dsv4_swa_pool, self.library, str(self.detected_version)
-        ):
-            self.logger.info("Leaving DSV4 storage native outside audited SGLang 0.5.20")
-            return False
         return self.inject_dsv4_swa_pool(dsv4_pool_mod)
 
-    @version_range("==0.5.20")
     def inject_dsv4_swa_pool(self, dsv4_pool_mod: types.ModuleType) -> bool:
         marker = "__kvcached_dsv4_swa_pool_aliased__"
         if self._is_already_patched(dsv4_pool_mod, marker):
@@ -3646,8 +3640,10 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
 
         original_single = getattr(dsv4_pool_mod, "DeepSeekV4SingleKVPool", None)
         original_top = getattr(dsv4_pool_mod, "DeepSeekV4TokenToKVPool", None)
-        if original_single is None or original_top is None:
-            self.logger.warning("DeepSeek-V4 CUDA KV pool classes are unavailable")
+        if (original_top is None
+                or not callable(getattr(original_single, "get_bytes_per_token", None))
+                or not callable(getattr(original_single, "_create_buffers", None))):
+            self.logger.warning("DeepSeek-V4 CUDA KV pool hooks are unavailable")
             return False
 
         original_make_pool = getattr(original_top, "_make_kv_pool", None)
@@ -3670,10 +3666,35 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
             )
             return False
 
+        native_page_count = getattr(dsv4_pool_mod, "_num_dsv4_physical_kv_pages", None)
+        v4_layout = getattr(getattr(dsv4_pool_mod, "KVLayout", None), "V4", None)
+        layout_aware = "kv_layout" in make_pool_signature.parameters
+        # Layout-aware pools also changed which logical IDs the padding
+        # covers, so take both dimensions from the native geometry helpers.
+        if layout_aware and (not callable(native_page_count)
+                             or not callable(getattr(v4_layout, "page_bytes", None))):
+            self.logger.info("Leaving DSV4 native: V4 page geometry is unavailable")
+            return False
+
+        def native_num_pages(size: int, page_size: int, global_page_size: int) -> int:
+            if callable(native_page_count):
+                return int(native_page_count(size, page_size, global_page_size))
+            return (size + page_size + 1) // page_size
+
+        def bytes_for_page(page_size: int, bytes_per_token: int) -> int:
+            if layout_aware:
+                return int(v4_layout.page_bytes(page_size))
+            return math.ceil(page_size * bytes_per_token / 576) * 576
+
+        def pool_num_pages(pool: Any) -> int:
+            return native_num_pages(
+                pool.size, pool.page_size, getattr(pool, "global_page_size", pool.page_size)
+            )
+
         def allocate_byte_buffers(self: Any, page_bytes: int) -> Any:
             import kvcached.integration.sglang.interfaces as kvi
 
-            num_pages = (self.size + self.page_size + 1) // self.page_size
+            num_pages = pool_num_pages(self)
             tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
             from sglang.srt.distributed import get_pipeline_model_parallel_world_size
 
@@ -3740,10 +3761,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
             def _create_buffers(self) -> None:
                 bytes_per_token = int(self.get_bytes_per_token())
                 self.kv_cache_total_dim = bytes_per_token
-                unpadded_page_bytes = self.page_size * bytes_per_token
-                self.bytes_per_page_padded = (
-                    math.ceil(unpadded_page_bytes / 576) * 576
-                )
+                self.bytes_per_page_padded = bytes_for_page(self.page_size, bytes_per_token)
                 self.kv_buffer = allocate_byte_buffers(self, self.bytes_per_page_padded)
 
         class ElasticDeepSeekV4C128KVPool(ElasticDeepSeekV4SWAKVPool):
@@ -3757,6 +3775,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
         original_make_indexer = getattr(original_top, "_make_indexer_pool", None)
         elastic_indexer_class: Any = None
         if original_indexer is not None and callable(original_make_indexer):
+            indexer_ctor_signature = inspect.signature(original_indexer)
             class ElasticDeepSeekV4IndexerPool(original_indexer):  # type: ignore[misc, valid-type]
                 _pool_name = "dsv4_c4_indexer_kv"
 
@@ -3769,7 +3788,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                     import kvcached.integration.sglang.interfaces as kvi
 
                     page_bytes = self.page_size * int(self.get_bytes_per_token())
-                    num_pages = (self.size + self.page_size + 1) // self.page_size
+                    num_pages = pool_num_pages(self)
                     # CUDA keeps payload and scales together. AITER's split
                     # FP4 buffers have an independent layout and remain native.
                     if (self.uses_aiter_fp4_layout or self.index_head_dim != 128
@@ -3790,6 +3809,14 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                     return original_make_pool_fn(self, *args, **kwargs)
                 bound = make_pool_signature.bind(self, *args, **kwargs)
                 bound.apply_defaults()
+                original_v4_layout = (
+                    not layout_aware or bound.arguments["kv_layout"] is v4_layout
+                )
+                needs_paged_swa = getattr(self, "needs_paged_swa_allocator", True)
+                if (not original_v4_layout or not needs_paged_swa
+                        or any(ratio not in (0, 4, 128)
+                               for ratio in getattr(self, "compression_ratios", ()))):
+                    return original_make_pool_fn(*bound.args, **bound.kwargs)
                 pool_class = bound.arguments["cls"]
                 is_swa_pool = (
                     int(bound.arguments["page_size"])
@@ -3849,10 +3876,10 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
 
                         # Small pools keep native storage: their entire payload
                         # would fit in the permanently mapped padding page.
-                        native_page_size = int(bound.arguments["page_size"])
-                        page_bytes = math.ceil(native_page_size * 584 / 576) * 576
-                        num_pages = (int(bound.arguments["size"])
-                                     + native_page_size + 1) // native_page_size
+                        page_bytes = bytes_for_page(native_page_size, 584)
+                        num_pages = native_num_pages(
+                            int(bound.arguments["size"]), native_page_size, global_page_size
+                        )
                         if num_pages * page_bytes >= kvi.get_page_size_for_block(
                                 page_bytes, kvi.PAGE_SIZE):
                             bound.arguments["cls"] = (
@@ -3878,10 +3905,18 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                         and c4 is not None and hasattr(c4, "_kvcached_dsv4_backing")
                         and int(bound.arguments["size"]) > 0
                         and int(bound.arguments["layer_num"]) > 0
-                        and int(bound.arguments["page_size"]) == c4.page_size):
+                        and int(bound.arguments["page_size"]) == c4.page_size
+                        and not bound.arguments.get("force_fp4", False)
+                        and not bound.arguments.get("index_k_page8", False)):
                     arguments = dict(bound.arguments)
-                    del arguments["self"]
-                    return elastic_indexer_class(**arguments)
+                    for name in ("self", "force_fp4", "index_k_page8"):
+                        arguments.pop(name, None)
+                    try:
+                        indexer_ctor_signature.bind(**arguments)
+                    except TypeError:
+                        pass
+                    else:
+                        return elastic_indexer_class(**arguments)
                 return original_make_indexer_fn(*bound.args, **bound.kwargs)
 
             ElasticDeepSeekV4TokenToKVPool._make_indexer_pool = make_indexer

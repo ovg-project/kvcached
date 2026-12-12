@@ -567,13 +567,28 @@ def patch_rank_coordination(scheduler_module) -> bool:
         return True
     if not _enabled("ENABLE_KVCACHED"):
         return False
-    from sglang.srt.constrained.grammar_manager import GrammarManager
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+    try:
+        from sglang.srt.constrained.grammar_manager import GrammarManager
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+    except ImportError:
+        return False
 
     from .pipeline import patch_pipeline_progress, select_rank_coordination
 
-    Scheduler = scheduler_module.Scheduler
+    Scheduler = getattr(scheduler_module, "Scheduler", None)
+    hooks = (
+        (Scheduler, ("get_next_batch_to_run", "get_new_batch_prefill",
+                     "get_num_allocatable_reqs", "run_batch")),
+        (PrefillAdder, ("add_one_req", "_select_prefill_admission",
+                       "_commit_prefill_admission", "add_chunked_req")),
+        (SchedulePolicy, ("calc_priority",)),
+        (GrammarManager, ("get_ready_grammar_requests",)),
+        (ScheduleBatch, ("check_decode_mem",)),
+    )
+    if not all(callable(getattr(owner, name, None))
+               for owner, names in hooks for name in names):
+        return False
     original_init = Scheduler.__init__
 
     @functools.wraps(original_init)

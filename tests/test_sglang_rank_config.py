@@ -159,7 +159,8 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
 
 @pytest.mark.parametrize("version,enabled", [
     ("0.0.0.dev0", False), ("0.5.17", False), ("0.5.20rc1", False),
-    ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", False),
+    ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", True),
+    ("1.0.0", True), ("1.0.1", False),
 ])
 def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, version, enabled):
     from kvcached.integration.sglang import autopatch
@@ -174,6 +175,7 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
     monkeypatch.setattr(importlib.metadata, "version", metadata)
     monkeypatch.setenv("ENABLE_KVCACHED", "1")
     monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
+    monkeypatch.setattr(autopatch, "SGLANG_ALL_RANGE", ">=0.5.13,<=1.0.0")
     monkeypatch.setattr(autopatch.PatchManager, "apply_all_patches", lambda self: {})
     register, install = Mock(), Mock()
     monkeypatch.setattr(autopatch, "when_imported", register)
