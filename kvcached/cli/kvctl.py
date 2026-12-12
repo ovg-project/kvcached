@@ -5,6 +5,7 @@ import argparse
 import atexit
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -68,20 +69,21 @@ def _clr(text: str, color: Optional[str] = None, *, bold: bool = False) -> str:
 
 
 COMMANDS = [
-    'list', 'limit', 'limit-percent', 'min', 'priority', 'headroom', 'watch',
-    'kvtop', 'delete', 'help', 'exit', 'quit'
+    'list', 'limit', 'limit-percent', 'prefix-retention', 'min', 'priority',
+    'headroom', 'watch', 'kvtop', 'delete', 'help', 'exit', 'quit'
 ]
 
 # Commands whose first argument is an IPC name.
-IPC_COMMANDS = ('limit', 'limit-percent', 'min', 'priority', 'headroom',
-                'list', 'watch', 'delete')
+IPC_COMMANDS = ('limit', 'limit-percent', 'prefix-retention', 'min', 'priority',
+                'headroom', 'list', 'watch', 'delete')
 
 # Nicely formatted help text for the interactive shell.
 HELP_TEXT = """\
 Available commands:
-  list [--all] [ipc ...]       List active IPC segments; --all includes unused
+  list [--details] [--all] [ipc ...]  List IPC segments or show per-GPU details
   limit <ipc> <size>           Set absolute limit (e.g. 512M, 2G)
   limit-percent <ipc> <pct>    Set limit as percentage of total GPU RAM
+  prefix-retention <ipc> <tokens>  Set idle prefix retention (-1 for unlimited)
   min <ipc> <size>             Set the reclaim floor (e.g. 512M, 2G)
   priority <ipc> <int>         Set the priority (larger is more important)
   headroom <ipc> <size>        Set the headroom kept from lower priorities
@@ -228,9 +230,36 @@ class _IpcStats(TypedDict):
     gpus: list
 
 
-def cmd_list(ipcs: Optional[List[str]] = None, json_out: bool = False, include_inactive: bool = False):
+def _gpu_display_id(ledger_path: str) -> str:
+    device = os.path.basename(ledger_path).removeprefix('kvcached-physical-growth-')
+    device = device.removesuffix('.lock.budget-v2')
+    # The native ledger uses underscores for the punctuation in a PCI address.
+    return re.sub(r'^([\da-fA-F]{4,8})_([\da-fA-F]{2})_([\da-fA-F]{2})_([0-7])$',
+                  r'\1:\2:\3.\4', device)
+
+
+def _print_list_details(entries: List[_IpcStats]) -> None:
+    row = '{:<24} {:<16} {:>12} {:>16} {:>12}  {}'
+    print(_clr(row.format('IPC', 'GPU', 'Requested', 'Effective Target', 'Used', 'Convergence'),
+               'cyan', bold=True))
+    for entry in entries:
+        if not entry['gpus']:
+            print(row.format(entry['ipc'], '-', '-', '-', '-', 'unavailable'))
+        for gpu in entry['gpus']:
+            convergence = gpu['convergence']
+            if gpu.get('failure_reason'):
+                convergence += f" ({gpu['failure_reason']})"
+            requested = _format_size(gpu['limit_bytes']) if gpu['published'] else '-'
+            print(row.format(entry['ipc'], _gpu_display_id(gpu['gpu']), requested,
+                             _format_size(gpu['effective_limit_bytes']),
+                             _format_size(gpu['charged_bytes']), convergence))
+
+
+def cmd_list(ipcs: Optional[List[str]] = None, json_out: bool = False,
+             include_inactive: bool = False, *, details: bool = False):
     names = ipcs or _detect_kvcache_ipc_names(include_inactive=include_inactive)
     res: List[_IpcStats] = []
+    incomplete_membership: List[str] = []
     seen = set()
     for name in names:
         active = control_segment.active(get_ipc_path(name))
@@ -245,6 +274,8 @@ def cmd_list(ipcs: Optional[List[str]] = None, json_out: bool = False, include_i
         if owner in seen:
             continue
         seen.add(owner)
+        if details and state['gpus'] and not state['complete_membership']:
+            incomplete_membership.append(owner)
         res.append({
             'ipc': owner,
             'limit_bytes': sum(gpu['effective_limit_bytes'] for gpu in state['gpus']),
@@ -255,6 +286,10 @@ def cmd_list(ipcs: Optional[List[str]] = None, json_out: bool = False, include_i
 
     if json_out:
         print(json.dumps(res, indent=2))
+    elif details and res:
+        _print_list_details(res)
+        for instance in incomplete_membership:
+            print(f"{instance}: instance convergence unavailable (incomplete GPU membership)")
     else:
         if not res:
             print("No active KVCached segments found.")
@@ -292,6 +327,16 @@ def cmd_limit_percent(ipc: str, percent: float):
     if total_mem <= 0:
         raise RuntimeError("CUDA unavailable; cannot compute size from percentage")
     return update_kv_cache_limit(ipc, int(total_mem * percent / 100.0))
+
+
+def cmd_prefix_retention(ipc: str, tokens: int) -> bool:
+    """Publish an idle prefix retention cap and report whether all GPUs accepted it."""
+    from kvcached.control import set_prefix_cache_retention_limit
+
+    instance = get_segment_control(ipc, observe=False)['instance']
+    result = set_prefix_cache_retention_limit(tokens, instance_name=instance)
+    print(json.dumps(result, sort_keys=True))
+    return result['accepted']
 
 
 def cmd_min(ipc: str, size_str: str):
@@ -379,12 +424,17 @@ def interactive_shell():
             cmd = tokens[0]
             if cmd == 'list':
                 include_inactive = '--all' in tokens[1:]
-                names = [name for name in tokens[1:] if name != '--all']
-                cmd_list(names or None, include_inactive=include_inactive)
+                details = '--details' in tokens[1:]
+                names = [name for name in tokens[1:] if name not in ('--all', '--details')]
+                cmd_list(names or None, include_inactive=include_inactive, details=details)
             elif cmd == 'limit' and len(tokens) == 3:
                 cmd_limit(tokens[1], tokens[2])
             elif cmd == 'limit-percent' and len(tokens) == 3:
                 cmd_limit_percent(tokens[1], float(tokens[2]))
+            elif cmd == 'prefix-retention':
+                if len(tokens) != 3:
+                    raise ValueError("Expected prefix-retention <ipc> <tokens>")
+                cmd_prefix_retention(tokens[1], int(tokens[2]))
             elif cmd == 'min' and len(tokens) == 3:
                 cmd_min(tokens[1], tokens[2])
             elif cmd == 'priority' and len(tokens) == 3:
@@ -458,7 +508,10 @@ def main():
     # list
     p_list = sub.add_parser('list', help='List IPC segments and usage')
     p_list.add_argument('ipc', nargs='*', help='Specific IPC names (optional)')
-    p_list.add_argument('--json', action='store_true', help='Output JSON')
+    list_output = p_list.add_mutually_exclusive_group()
+    list_output.add_argument('--json', action='store_true', help='Output JSON')
+    list_output.add_argument('--details', action='store_true',
+                             help='Show one row per instance and GPU')
     p_list.add_argument('--all', action='store_true', help='Include unused control segments')
 
     # limit
@@ -470,6 +523,10 @@ def main():
     p_lp = sub.add_parser('limit-percent', help='Set limit as %% of total GPU')
     p_lp.add_argument('ipc')
     p_lp.add_argument('percent', type=float)
+
+    p_retention = sub.add_parser('prefix-retention', help='Set the idle prefix retention limit')
+    p_retention.add_argument('ipc')
+    p_retention.add_argument('tokens', type=int, help='Token cap, or -1 for unlimited retention')
 
     # min, priority, headroom
     p_min = sub.add_parser('min', help='Set the reclaim floor')
@@ -507,11 +564,19 @@ def main():
     args = parser.parse_args()
 
     if args.command == 'list':
-        cmd_list(args.ipc if args.ipc else None, json_out=args.json, include_inactive=args.all)
+        cmd_list(args.ipc or None, json_out=args.json,
+                 include_inactive=args.all, details=args.details)
     elif args.command == 'limit':
         cmd_limit(args.ipc, args.size)
     elif args.command == 'limit-percent':
         cmd_limit_percent(args.ipc, args.percent)
+    elif args.command == 'prefix-retention':
+        try:
+            accepted = cmd_prefix_retention(args.ipc, args.tokens)
+        except ValueError as error:
+            p_retention.error(str(error))
+        if not accepted:
+            sys.exit(1)
     elif args.command == 'min':
         cmd_min(args.ipc, args.size)
     elif args.command == 'priority':
