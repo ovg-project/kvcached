@@ -13,9 +13,10 @@ independently contiguous K/V rows: the copy kernel
 (``kernels/ops/kvcache/cache_move.py``) uses one scalar per buffer as both
 the token-address pitch and the bytes to copy, and PD transfer walks pages
 at ``ptr + page * item_len``. The default elastic layout interleaves all
-layers and K/V within each token row, so those paths are gated on actual
-view contiguity. SGLang 0.5.13 renamed the MLA sparse-attention attributes
-from ``use_nsa``/``nsa_kv_cache_store_fp8`` to
+layers and K/V within each token row, so PD transfer is refused there and
+the copy kernel gets one whole-row buffer instead of per-layer tables.
+SGLang 0.5.13 renamed the MLA sparse-attention attributes from
+``use_nsa``/``nsa_kv_cache_store_fp8`` to
 ``use_dsa``/``dsa_kv_cache_store_fp8``, and inherited write paths read the
 new spelling on every call.
 """
@@ -502,8 +503,7 @@ def test_pre_seam_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
-    expected_setup = ["manager"] if interleaved else ["warmup", "synchronize", "manager"]
-    assert copy_setup == expected_setup
+    assert copy_setup == ["warmup", "synchronize", "manager"]
 
     buffers = [*pool.k_buffer, *pool.v_buffer]
     for layer, buf in enumerate(buffers):
@@ -516,10 +516,10 @@ def test_pre_seam_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved
 
     for buf, expected in zip(buffers, [*expected_k, *expected_v]):
         torch.testing.assert_close(buf, expected)
-    assert pool.native_warmup_calls == pool.native_kernel_moves == int(not interleaved)
+    assert pool.native_warmup_calls == pool.native_kernel_moves == 1
     if interleaved:
-        assert not hasattr(pool, "data_ptrs")
-        assert not hasattr(pool, "data_strides")
+        assert len(pool.data_ptrs) == 1
+        assert not hasattr(pool, "k_data_ptrs")
 
     with pytest.raises(ValueError, match="move_kv_cache src_loc"):
         pool.move_kv_cache(tgt[:1], torch.tensor([-1]))
@@ -577,22 +577,25 @@ def test_native_stride_formula_corrupts_interleaved_copy():
         assert torch.equal(view, expected)
 
 
-def test_seam_interleaved_pool_publishes_no_pointer_tables(
+def test_seam_interleaved_pool_publishes_one_row_table(
         interleaved_elastic_env):
     module = _inject_mha(SeamMHATokenToKVPool)
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
     elastic_k, elastic_v = interleaved_elastic_env["mha_buffers"]
+    big = interleaved_elastic_env["mha_backing"]
     assert pool.k_buffer is elastic_k
     assert pool.v_buffer is elastic_v
-    # The tables encode pitch == payload, which interleaved views break,
-    # so the pool must not publish them; consumers fail loudly instead.
-    for attr in ("data_ptrs", "data_strides", "k_data_ptrs", "v_data_ptrs"):
+    # One buffer whose pitch and payload are the whole
+    # (layers, 2, heads, dim) token row.
+    assert pool.data_ptrs.tolist() == [big.data_ptr()]
+    assert pool.data_strides.tolist() == [big[0].numel() * big.element_size()]
+    # HiCache reads these as per-layer regions; keep them unset.
+    for attr in ("k_data_ptrs", "v_data_ptrs"):
         assert not hasattr(pool, attr)
-    # No copy config and no kernel warmup over the bad tables.
-    assert pool._kv_copy_config is None
-    assert pool.native_warmup_calls == 0
+    assert pool._kv_copy_config["num_locs_upper"] == 64
+    assert pool.native_warmup_calls == 1
     # The layout-independent part of the tail still ran.
     assert pool._kv_buffer_descs == [
         tuple(t.shape) for t in (*elastic_k, *elastic_v)
@@ -621,8 +624,32 @@ def test_seam_interleaved_move_kv_cache_matches_reference(
     # Untouched token rows stayed intact (no neighbouring-byte writes).
     untouched = [t for t in range(big.shape[0]) if t not in (1, 6)]
     assert torch.equal(big[untouched], before[untouched])
-    # The kernel path over the pointer tables must not have run.
-    assert pool.native_kernel_moves == 0
+    # One kernel launch moved every layer.
+    assert pool.native_kernel_moves == 1
+
+
+def test_seam_unrecognized_views_refuse_kv_copy(monkeypatch):
+    calls = _make_elastic_env(monkeypatch, interleaved=True)
+    stub: Any = sys.modules["kvcached.integration.sglang.interfaces"]
+
+    def alloc_padded_rows(**kwargs):
+        # A spare (heads, dim) slot per layer breaks the dense row.
+        shape = tuple(kwargs["kvcache_shape"])
+        layers = kwargs["num_layers"]
+        big = torch.zeros((shape[0], layers, 3) + shape[1:], dtype=kwargs["dtype"])
+        calls["mha_backing"] = big
+        return ([big[:, i, 0] for i in range(layers)],
+                [big[:, i, 1] for i in range(layers)])
+
+    monkeypatch.setattr(stub, "alloc_kv_cache", alloc_padded_rows)
+    module = _inject_mha(SeamMHATokenToKVPool)
+
+    # Without speculative decoding the pool still builds, with no tables.
+    pool = _make_mha_pool(module)
+    assert not hasattr(pool, "data_ptrs")
+
+    with pytest.raises(NotImplementedError, match="cannot copy KV"):
+        _make_mha_pool(module, enable_kv_cache_copy=True)
 
 
 def test_seam_contiguous_move_keeps_native_kernel_path(elastic_env):
@@ -630,7 +657,7 @@ def test_seam_contiguous_move_keeps_native_kernel_path(elastic_env):
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
-    assert pool._kv_copy_config is not None
+    assert pool._kv_copy_config["num_locs_upper"] == 256
     assert pool.native_warmup_calls == 1
     for buf in (*pool.k_buffer, *pool.v_buffer):
         buf.copy_(torch.arange(buf.numel(),
