@@ -2264,6 +2264,9 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     enable_memory_saver: bool,
                     start_layer: Union[int, None] = None,
                     end_layer: Union[int, None] = None,
+                    use_dsa: bool = False,
+                    override_kv_cache_dim: Optional[int] = None,
+                    dcp_replicated: bool = False,
                     *args,
                     **kwargs,
                 ) -> None:
@@ -2288,9 +2291,8 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # MLA-specific attributes (mirroring MLATokenToKVPool).
                     self.kv_lora_rank = kv_lora_rank
                     self.qk_rope_head_dim = qk_rope_head_dim
-                    use_dsa = kwargs.get("use_dsa", False)
-                    override_kv_cache_dim = kwargs.get("override_kv_cache_dim", None)
                     self.use_dsa = use_dsa
+                    self.dcp_replicated = dcp_replicated
                     self.dsa_kv_cache_store_fp8 = (
                         use_dsa
                         and dtype == torch.float8_e4m3fn

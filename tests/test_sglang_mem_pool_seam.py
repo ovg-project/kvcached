@@ -778,6 +778,19 @@ def test_mla_pool_sets_renamed_dsa_attributes(elastic_env):
     assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 6)
 
 
+@pytest.mark.parametrize("replicated", [False, True])
+def test_mla_preserves_native_layout_options(elastic_env, replicated):
+    module = _inject_mla()
+    pool = module.ElasticMLATokenToKVPool(
+        8, 4, torch.float8_e4m3fn, 4, 2, 2, "cpu", False,
+        None, None, True, 8, dcp_replicated=replicated,
+    )
+    assert pool.use_dsa and pool.dsa_kv_cache_store_fp8
+    assert pool.kv_cache_dim == 8
+    assert pool.dcp_replicated is replicated
+    assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 8)
+
+
 def test_mla_interleaved_buf_infos_refused(interleaved_elastic_env):
     module = _inject_mla()
 
