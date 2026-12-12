@@ -374,8 +374,13 @@ class LLMRouter:
                 }
             }, "application/json"
 
-    async def health_check(self, model_name: str) -> Dict[str, bool]:
-        """Check health of all endpoints for a model"""
+    async def health_check(
+            self, model_name: str) -> Dict[str, Any]:
+        """Check health of all endpoints for a model.
+
+        A sleeping model is reported as "sleeping" without probing its
+        engine: a health request can fail a sleeping engine.
+        """
         if model_name == "all":
             health_status = {}
             for model_name in self.models:
@@ -392,6 +397,10 @@ class LLMRouter:
             raise Exception("Session not initialized")
 
         endpoint = model_config.endpoint
+        if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):
+            health_status[endpoint.base_url] = "sleeping"
+            return health_status
+
         try:
             url = f"{endpoint.base_url}{endpoint.health_check_path}"
             timeout = aiohttp.ClientTimeout(total=5)

@@ -160,7 +160,7 @@ python test_traffic_monitor.py
 | `/v1/chat/completions` | Chat completion API |
 | `/health` | Router health check |
 | `/models` | List all configured models |
-| `/health/{model_name}` | Specific model health check (URL encode model names) |
+| `/health/{model_name}` | Specific model health check (URL encode model names); a sleeping model reports `"sleeping"` and is not probed |
 | `/get_server_info` | Server information |
 
 ### Traffic Monitoring
