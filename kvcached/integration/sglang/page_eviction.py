@@ -111,7 +111,8 @@ def evict_prefix_cache(cache: Any, params: "EvictParams") -> Any:
     """
     if (
         params.num_tokens <= 0
-        or (params.swa_num_tokens and len(getattr(cache, "tree_components", ()) or ()) < 2)
+        or ((getattr(params, "swa_num_tokens", 0) or getattr(params, "window_num_tokens", {}))
+            and len(getattr(cache, "tree_components", ()) or ()) < 2)
         or params.mamba_num
         or not supports_page_aware_eviction(cache)
     ):
@@ -120,6 +121,9 @@ def evict_prefix_cache(cache: Any, params: "EvictParams") -> Any:
 
 
 def _add_eviction_result(result: Any, additional: Any) -> None:
+    if hasattr(result, "window_num_tokens_evicted"):
+        result.add(additional)
+        return
     for field in ("num_tokens_evicted", "swa_num_tokens_evicted", "mamba_num_evicted"):
         setattr(result, field, getattr(result, field, 0) + getattr(additional, field, 0))
 
@@ -449,6 +453,9 @@ def _evict_radix_cache_page_aware(
     """Evict a FULL demand in legal logical-page units, counting all frees."""
     eviction_budget = _align_radix_eviction_budget(radix_cache, params.num_tokens)
 
+    windows = getattr(params, "window_num_tokens", None)
+    empty_windows: Dict[str, Any] = {"swa_num_tokens": 0} if windows is None else {"window_num_tokens": {}}
+
     def evict_selected(selected: Set[Any], token_count: int) -> Any:
         tree = _tree(radix_cache)
         original_strategy = tree.eviction_strategy
@@ -461,13 +468,13 @@ def _evict_radix_cache_page_aware(
         component_type = _component_type(radix_cache)
         full = radix_cache.components[component_type] if component_type is not None else None
         # FullComponent may already have cached the original bound priority.
-        has_callback = hasattr(full, "session_ref_eviction_strategy")
+        has_callback = full is not None and hasattr(full, "session_ref_eviction_strategy")
         callback = getattr(full, "session_ref_eviction_strategy", None)
         if has_callback:
             setattr(full, "session_ref_eviction_strategy", tree.eviction_strategy.get_priority)
         try:
             result = radix_cache.evict(
-                replace(params, num_tokens=token_count, swa_num_tokens=0, mamba_num=0)
+                replace(params, num_tokens=token_count, mamba_num=0, **empty_windows)
             )
         finally:
             tree.eviction_strategy = original_strategy
@@ -490,16 +497,20 @@ def _evict_radix_cache_page_aware(
         remaining = eviction_budget - (
             result.num_tokens_evicted if result is not None else selection.token_count
         )
-        remaining_swa = max(
-            0, params.swa_num_tokens - (
-                result.swa_num_tokens_evicted if result is not None else 0
-            )
-        )
-        if remaining > 0 or remaining_swa > 0:
-            # Let SGLang choose the remaining victims. Native eviction removes
-            # complete radix nodes, so the actual count may exceed `remaining`.
+        if windows is None:
+            swa = max(0, params.swa_num_tokens - (result.swa_num_tokens_evicted if result else 0))
+            remaining_windows: Dict[str, Any] = {"swa_num_tokens": swa}
+            has_window_demand = bool(swa)
+        else:
+            # FULL victims can also free rows in several named windows.
+            freed = result.window_num_tokens_evicted if result is not None else {}
+            deficits = {name: n - freed.get(name, 0) for name, n in windows.items()
+                        if n > freed.get(name, 0)}
+            remaining_windows = {"window_num_tokens": deficits}
+            has_window_demand = bool(deficits)
+        if remaining > 0 or has_window_demand:
             native_result = radix_cache.evict(
-                replace(params, num_tokens=max(0, remaining), swa_num_tokens=remaining_swa)
+                replace(params, num_tokens=max(0, remaining), **remaining_windows)
             )
             if native_result is not None:
                 if result is None:
