@@ -49,6 +49,23 @@ std::runtime_error system_error(const char *operation) {
   return std::runtime_error(std::string(operation) + ": " +
                             std::strerror(errno));
 }
+// Control clients find ledgers by globbing a shared directory such as
+// /dev/shm. Before locking one, require a regular file owned by this user or
+// root, or by a group this user belongs to (ledgers are created 0660).
+bool trusted_ledger(int fd) {
+  struct stat info{};
+  if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode))
+    return false;
+  if (info.st_uid == geteuid() || info.st_uid == 0 || info.st_gid == getegid())
+    return true;
+  const int count = getgroups(0, nullptr);
+  if (count <= 0)
+    return false;
+  std::vector<gid_t> groups(count);
+  const int found = getgroups(count, groups.data());
+  return found > 0 && std::find(groups.begin(), groups.begin() + found,
+                                info.st_gid) != groups.begin() + found;
+}
 int lease(int fd, short type, bool wait, off_t start = 0) {
 #ifdef F_OFD_SETLK
   struct flock lock{};
@@ -304,6 +321,9 @@ GpuBudget::GpuBudget(const std::string &path, bool observe)
   if (fd_ < 0)
     throw system_error("open live KV control");
   try {
+    if (!trusted_ledger(fd_))
+      throw std::runtime_error("untrusted live KV control " + path +
+                               ": not a regular file of this user or group");
     // Serialize with epoch initialization, then require an existing user.
     if (lease(fd_, F_WRLCK, !observe, 2) < 0)
       throw system_error("lock KV control attachment");
