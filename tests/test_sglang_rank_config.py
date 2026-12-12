@@ -38,7 +38,9 @@ def runtime(monkeypatch):
     )
     module = NS(**{f"get_{name}": lambda value=value: value for name, value in values.items()})
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", module)
-    monkeypatch.setitem(sys.modules, "sglang.srt.utils.common", NS(is_cuda=lambda: True))
+    cuda_utils = NS(is_cuda=lambda: True)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils", cuda_utils)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.common", cuda_utils)
     return values
 
 
