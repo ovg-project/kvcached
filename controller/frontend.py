@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 
 import yaml
 from aiohttp import web
-from kv_control import KVControlClient
+from kv_control import KVControlClient, parse_kv_action
 from router import LLMRouter, RouteError
 from sleep_manager import SleepConfig, SleepManager
 from traffic_monitor import TrafficMonitor
@@ -241,10 +241,12 @@ class MultiLLMFrontend:
         self.app.router.add_post('/action/wakeup/{model_name}',
                                  self.handle_model_wakeup)
 
-        # kvcached ledger status endpoints
+        # kvcached ledger status and control endpoints
         self.app.router.add_get('/kv/status', self.handle_kv_status)
         self.app.router.add_get('/kv/status/{model_name}',
                                 self.handle_model_kv_status)
+        self.app.router.add_post('/kv/action/{model_name}',
+                                 self.handle_kv_action)
 
     async def handle_completion(self, request: web.Request) -> web.StreamResponse:
         """Handle completion requests"""
@@ -801,6 +803,57 @@ class MultiLLMFrontend:
                 f"Model '{model_name}' has no kvcached ledger configuration")
         status = await asyncio.to_thread(self.kv_client.status, ipc_name)
         return web.json_response({"model_name": model_name, **status})
+
+    async def handle_kv_action(self, request: web.Request) -> web.Response:
+        """Update runtime kvcached controls for a configured model."""
+        model_name = request.match_info['model_name']
+        ipc_name = self.kv_instances.get(model_name)
+        if ipc_name is None:
+            return _json_error(
+                404, "NotFoundError",
+                f"Model '{model_name}' has no kvcached ledger configuration")
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _json_error(400, "BadRequestError",
+                               "Request body must be valid JSON")
+        if not isinstance(body, dict):
+            return _json_error(400, "BadRequestError",
+                               "Request body must be a JSON object")
+
+        try:
+            fields = parse_kv_action(body)
+            if (("limit_bytes" in fields) != ("min_bytes" in fields)):
+                ledger = await asyncio.to_thread(self.kv_client.status, ipc_name)
+                if not ledger.get("available"):
+                    return _json_error(
+                        503, "ServiceUnavailableError",
+                        f"kvcached control API unavailable: {ledger.get('reason')}")
+                if ledger.get("registered"):
+                    effective_max = fields.get("limit_bytes",
+                                               ledger.get("limit_bytes"))
+                    effective_min = fields.get("min_bytes",
+                                               ledger.get("min_bytes"))
+                    if (effective_max is not None and effective_min is not None
+                            and effective_min > effective_max):
+                        raise ValueError(
+                            f"min ({effective_min} bytes) cannot exceed max "
+                            f"({effective_max} bytes)")
+            result = await asyncio.to_thread(
+                lambda: self.kv_client.apply(ipc_name, **fields))
+        except (ValueError, TypeError, OverflowError) as error:
+            return _json_error(400, "BadRequestError", str(error))
+
+        if not result.get("available") or result.get("status") == "unavailable":
+            reason = result.get("reason") or "instance is unavailable in kvcached ledger"
+            return _json_error(
+                503, "ServiceUnavailableError",
+                f"kvcached control API unavailable: {reason}")
+
+        status_code = 200 if result.get("accepted") else 409
+        return web.json_response({"model_name": model_name, **result},
+                                 status=status_code)
 
     async def start(self):
         """Start the router server"""

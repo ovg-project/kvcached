@@ -5,12 +5,112 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any
 
 from kvcached.utils import _sanitize_segment, get_kvcached_logger
 
 logger = get_kvcached_logger()
+
+_SIZE_UNITS = {
+    "": 1,
+    "B": 1,
+    "K": 1024,
+    "KB": 1024,
+    "KIB": 1024,
+    "M": 1024**2,
+    "MB": 1024**2,
+    "MIB": 1024**2,
+    "G": 1024**3,
+    "GB": 1024**3,
+    "GIB": 1024**3,
+    "T": 1024**4,
+    "TB": 1024**4,
+    "TIB": 1024**4,
+}
+_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([A-Z]*)$")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
+KV_ACTION_KEYS = (
+    "max",
+    "min",
+    "priority",
+    "headroom",
+    "allow_running_reclaim",
+    "prefix_cache_retention",
+)
+
+
+def parse_size_bytes(value: Any, *, field: str = "size") -> int:
+    """Parse a non-negative byte count from an int or string like ``"8G"``."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field} must be a byte count, not a boolean")
+    if isinstance(value, int):
+        if not 0 <= value <= _UINT64_MAX:
+            raise ValueError(f"{field} must be a uint64 byte count")
+        return value
+    if not isinstance(value, str):
+        raise TypeError(f"{field} must be an integer or a size string like '8G'")
+    match = _SIZE_RE.match(value.strip().upper())
+    if match is None or match.group(2) not in _SIZE_UNITS:
+        raise ValueError(f"{field} is not a valid size: {value!r}")
+    size = int(Decimal(match.group(1)) * _SIZE_UNITS[match.group(2)])
+    if not 0 <= size <= _UINT64_MAX:
+        raise ValueError(f"{field} must be a uint64 byte count")
+    return size
+
+
+def _parse_int64(value: Any, *, field: str, minimum: int = _INT64_MIN) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer")
+    if not minimum <= value <= _INT64_MAX:
+        raise ValueError(f"{field} must be between {minimum} and {_INT64_MAX}")
+    return value
+
+
+def parse_kv_action(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a ``POST /kv/action/{model_name}`` body."""
+    unknown = sorted(set(payload) - set(KV_ACTION_KEYS))
+    if unknown:
+        raise ValueError(
+            f"unknown control keys: {', '.join(unknown)}; "
+            f"allowed keys are {', '.join(KV_ACTION_KEYS)}")
+
+    parsed: dict[str, Any] = {}
+    for src, dst in (("max", "limit_bytes"), ("min", "min_bytes"),
+                     ("headroom", "headroom_bytes")):
+        if payload.get(src) is not None:
+            parsed[dst] = parse_size_bytes(payload[src], field=src)
+
+    if payload.get("priority") is not None:
+        parsed["priority"] = _parse_int64(payload["priority"], field="priority")
+
+    if payload.get("allow_running_reclaim") is not None:
+        val = payload["allow_running_reclaim"]
+        if not isinstance(val, bool):
+            raise ValueError("allow_running_reclaim must be a boolean")
+        parsed["allow_running_reclaim"] = val
+
+    if payload.get("prefix_cache_retention") is not None:
+        parsed["prefix_cache_retention"] = _parse_int64(
+            payload["prefix_cache_retention"],
+            field="prefix_cache_retention",
+            minimum=-1)
+
+    if not parsed:
+        raise ValueError(
+            f"nothing to update; pass at least one of {', '.join(KV_ACTION_KEYS)}")
+
+    if ("limit_bytes" in parsed and "min_bytes" in parsed
+            and parsed["min_bytes"] > parsed["limit_bytes"]):
+        raise ValueError(
+            f"min ({parsed['min_bytes']} bytes) cannot exceed max "
+            f"({parsed['limit_bytes']} bytes)")
+
+    return parsed
 
 
 def _sanitize_ipc_name(raw_name: str, *, field: str) -> str:
@@ -155,3 +255,59 @@ class KVControlClient:
             "can_shrink": all(bool(state.get("can_shrink")) for state in states),
             "details": states,
         }
+
+    def apply(self, ipc_name: str, **fields: Any) -> dict[str, Any]:
+        """Publish runtime controls and/or prefix retention for an instance."""
+        module = self._control_module()
+        if module is None:
+            return self._unavailable(ipc_name)
+
+        retention_tokens = fields.pop("prefix_cache_retention", None)
+        control_fields = {k: v for k, v in fields.items() if v is not None}
+        if not control_fields and retention_tokens is None:
+            raise ValueError("apply() requires at least one control field")
+
+        result: dict[str, Any] = {"instance": ipc_name, "available": True}
+        outcomes: list[bool] = []
+        statuses: list[str] = []
+
+        if control_fields:
+            try:
+                ctrl_res = module.set_instance_controls(
+                    instance_name=ipc_name, **control_fields)
+            except (ValueError, TypeError):
+                raise
+            except Exception as error:  # noqa: BLE001
+                return self._unavailable(ipc_name,
+                                         f"{type(error).__name__}: {error}")
+            result["controls"] = ctrl_res
+            outcomes.append(bool(ctrl_res.get("accepted")))
+            statuses.append(str(ctrl_res.get("status", "rejected")))
+
+        if retention_tokens is not None:
+            try:
+                ret_res = module.set_prefix_cache_retention_limit(
+                    retention_tokens, instance_name=ipc_name)
+            except Exception as error:
+                if not result.get("controls"):
+                    if isinstance(error, (ValueError, TypeError)):
+                        raise
+                    return self._unavailable(ipc_name,
+                                             f"{type(error).__name__}: {error}")
+                ret_res = {
+                    "status": "error",
+                    "accepted": False,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            result["prefix_cache_retention"] = ret_res
+            outcomes.append(bool(ret_res.get("accepted")))
+            statuses.append(str(ret_res.get("status", "rejected")))
+
+        accepted = all(outcomes)
+        result["accepted"] = accepted
+        result["status"] = (
+            "accepted" if accepted else
+            "partial" if any(outcomes) else
+            statuses[0]
+        )
+        return result
