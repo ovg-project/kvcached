@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from kv_control import check_unique_ipc_names, resolve_ipc_name
+
 from kvcached.utils import get_kvcached_logger
 
 logger = get_kvcached_logger()
@@ -69,6 +71,24 @@ def extract_models_mapping(
         }
 
     return models_mapping
+
+
+def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Map model name to its kvcached ledger IPC name for configured instances.
+
+    Includes instances that define ``kvcached_control`` or set
+    ``KVCACHED_IPC_NAME`` in ``kvcached_env``, and rejects collisions.
+    """
+    instances: Dict[str, str] = {}
+    for inst in raw_cfg.get("instances", []):
+        has_ipc_env = any(
+            str(entry).partition("=")[0].strip() == "KVCACHED_IPC_NAME"
+            and str(entry).partition("=")[2].strip()
+            for entry in (inst.get("kvcached_env") or []))
+        if inst.get("kvcached_control") is not None or has_ipc_env:
+            instances[inst["model"]] = resolve_ipc_name(inst)
+    check_unique_ipc_names(instances)
+    return instances
 
 
 # Ensure this process has a sufficiently high file-descriptor limit.
@@ -149,6 +169,9 @@ def collect_env_mods(inst: Dict[str, Any]) -> Dict[str, str]:
             raise ValueError(f"Invalid env entry (expected KEY=VALUE): {kv}")
         key, value = kv.split("=", 1)
         env[key] = value
+
+    if inst.get("kvcached_control") is not None and "KVCACHED_IPC_NAME" not in env:
+        env["KVCACHED_IPC_NAME"] = resolve_ipc_name(inst)
 
     return env
 

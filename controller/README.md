@@ -178,3 +178,9 @@ python test_traffic_monitor.py
 | `/action/sleep/{model_name}` | Manually put a model to sleep |
 | `/action/wakeup/{model_name}` | Manually wake up a sleeping model |
 | `/sleep/candidates` | Models that are candidates for sleep mode |
+
+### kvcached Ledger Status
+| Endpoint | Description |
+| --- | --- |
+| `/kv/status` | Read-only kvcached ledger status for all configured instances |
+| `/kv/status/{model_name}` | Read-only kvcached ledger status for one model (URL encode model names) |

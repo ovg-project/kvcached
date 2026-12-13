@@ -39,6 +39,8 @@ instances: # instances configuration
       - "--port=12346"
       - "--gpu-memory-utilization 0.5"
       - "--enable-sleep-mode"
+    kvcached_control: # optional: register an explicit ledger IPC name for /kv/status
+      ipc_name: instance1
   - name: instance2
     model: Qwen/Qwen3-0.6B
     engine: sglang
@@ -54,3 +56,5 @@ instances: # instances configuration
       - "--host=localhost"
       - "--port=30000"
       - "--enable-memory-saver"
+    kvcached_control:
+      ipc_name: instance2

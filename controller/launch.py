@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import yaml
-from utils import collect_env_mods, ensure_tmux_session, launch_in_tmux
+from utils import collect_env_mods, ensure_tmux_session, extract_kv_instances, launch_in_tmux
 
 from kvcached.utils import get_kvcached_logger
 
@@ -104,6 +104,7 @@ def _parse_cfg(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             "kvcached_env": inst.get("kvcached_env", []),
             "using_venv": bool(inst.get("using_venv", False)),
             "venv_path": inst.get("venv_path"),
+            "kvcached_control": inst.get("kvcached_control"),
         }
 
         # Validate env lists
@@ -121,6 +122,8 @@ def _parse_cfg(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
                 inst_cfg["venv_path"]).expanduser().resolve()
 
         parsed.append(inst_cfg)
+
+    extract_kv_instances(cfg)
     return parsed
 
 
