@@ -122,6 +122,42 @@ kvcached applies the assigned budget but does not choose it. Quota policy,
 fairness, admission, and cross-instance arbitration remain the responsibility
 of the external control layer.
 
+## Protecting running requests from cross-instance reclaim
+
+Set the policy on the instance whose memory can be reclaimed:
+
+```python
+from kvcached.control import get_instance_memory_limit, set_instance_controls
+
+instance = "my-model"
+result = set_instance_controls(
+    instance_name=instance, allow_running_reclaim=False,
+)
+if not result["accepted"]:
+    raise RuntimeError(f"policy publication incomplete: {result['status']}")
+
+snapshot = get_instance_memory_limit(instance)
+if not snapshot["complete_membership"] or any(
+    gpu["allow_running_reclaim"] for gpu in snapshot["gpus"]
+):
+    raise RuntimeError("reconcile the running-reclaim policy on each GPU")
+```
+
+The instance can still give empty pages and evictable prefix cache to higher
+priorities. The setting applies to future ledger plans. Engine-local preemption
+continues to run under memory pressure. Publish and verify the setting on all
+participating GPUs for instance-wide protection. Set it to `True` to restore
+the default and reapply it after an instance restarts if it still needs
+protection. A policy publication advances `revision` and leaves any pending
+resize's `limit_revision` intact.
+
+This control changes the shared ledger protocol. Upgrade or roll back the
+kvcached processes that share each GPU together. After all old processes detach
+from the ledger, the first compatible engine initializes a new epoch at the
+same path. Reapply controller settings to the new generation.
+
+## Watching memory usage
+
 Use the `kvtop` command for real-time visualization of memory usage:
 
 <!-- KVCache memory monitor (muted colours) -->

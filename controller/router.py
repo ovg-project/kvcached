@@ -238,18 +238,16 @@ class LLMRouter:
         served, so the frontend can answer with the engine's own status code
         instead of collapsing every failure into a generic 500.
         """
+        # Check the name before tracking it: auto-sleep picks idle names from
+        # the traffic stats, and clients could add any number of them.
+        endpoint = self.get_endpoint_for_model(model_name)
+        if not endpoint:
+            raise ModelNotFoundError(
+                f"Model {model_name!r} is not configured")
+
         # Record request start for traffic monitoring
         request_stats = self.traffic_monitor.record_request_start(
             model_name, endpoint_path)
-
-        endpoint = self.get_endpoint_for_model(model_name)
-        if not endpoint:
-            self.traffic_monitor.record_request_end(
-                request_stats,
-                success=False,
-                error_message=f"Model {model_name} not found")
-            raise ModelNotFoundError(
-                f"Model {model_name!r} is not configured")
 
         # Check if model is sleeping and try to wake it up
         if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):

@@ -7,6 +7,8 @@ import os
 import time
 from typing import List, Optional, Union
 
+from _curses import window
+
 from kvcached import control_segment
 from kvcached.cli.utils import (
     SHM_DIR,
@@ -46,7 +48,7 @@ def _detect_kvcache_ipc_names(include_inactive: bool = False) -> List[str]:
     return sorted(candidates)
 
 
-def _draw_kvtop(stdscr: "curses._CursesWindow", ipc_names: Optional[List[str]],
+def _draw_kvtop(stdscr: window, ipc_names: Optional[List[str]],
                 refresh_rate: float):
     """Curses UI loop that mimics a minimal `htop` for KV cache memory."""
     curses.curs_set(0)  # Hide cursor
@@ -180,7 +182,7 @@ def _draw_kvtop(stdscr: "curses._CursesWindow", ipc_names: Optional[List[str]],
         # ------------------------------------------------------------------
         # GPU section (if available) – placed after all IPCs
         # ------------------------------------------------------------------
-        if total_gpu is not None and current_row < height - 4:
+        if total_gpu is not None and gpu_percent is not None and current_row < height - 4:
             gpu_bar_width = max(10, width - 2)
             gpu_used_width = int(gpu_bar_width * gpu_percent / 100)
             gpu_header_attr = header_attr

@@ -56,6 +56,8 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         "SGLangLegacyVirtualKVCapacityPatch"
     )
     virtual_index = patch_names.index("SGLangVirtualKVCapacityPatch")
+    assert patch_versions["QSAIndexPatch"] == "==0.5.20"
+    assert patch_names.index("ElasticHybridLinearKVPoolPatch") < patch_names.index("QSAIndexPatch") < virtual_index
     assert patch_names.index("ElasticAllocatorPatch") < patch_names.index(
         "ElasticSWAAllocatorPatch"
     )
@@ -91,6 +93,7 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         == ">=0.5.13,<0.5.16"
     )
     assert patch_versions["SGLangVirtualKVCapacityPatch"] == ">=0.5.16"
+    assert patch_names.index("ResidentDSAPoolPatch") > virtual_index
 
     # PureSWA's completion hook uses the policy installed on its base class.
     assert patch_versions["PureSWARadixCacheLimitPatch"] == ">=0.5.15"
