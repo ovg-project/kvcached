@@ -483,7 +483,7 @@ def elastic_state_pool_factory(monkeypatch):
         lambda device: True,
     )
 
-    def factory(*, contiguous, version="0.5.20", native_pool=None):
+    def factory(*, contiguous, version="0.5.20", native_pool=None, **kwargs):
         kvi: Any = types.ModuleType("kvcached.integration.sglang.interfaces")
         kvi.init_kvcached = lambda **kwargs: None
 
@@ -526,9 +526,46 @@ def elastic_state_pool_factory(monkeypatch):
             patch.version_manager, "detect_version", lambda library: version
         )
         assert patch.apply(module) is True
-        return module.ElasticMambaPool(**_mamba_pool_kwargs(device="cpu"))
+        return module.ElasticMambaPool(**_mamba_pool_kwargs(device="cpu", **kwargs))
 
     return factory
+
+
+@pytest.mark.parametrize("allocate_ssm", [None, False, True])
+def test_speculative_state_respects_requested_buffers(elastic_state_pool_factory,
+                                                      allocate_ssm):
+    class NativePool(_Native0520MambaPool):
+        class SpeculativeState(_Native0520MambaPool.State):
+            def __init__(self, *, conv, temporal, intermediate_ssm,
+                         intermediate_conv_window):
+                super().__init__(conv=conv, temporal=temporal)
+                self.intermediate_ssm = intermediate_ssm
+                self.intermediate_conv_window = intermediate_conv_window
+
+    params = _make_cache_params()
+    params.shape.temporal = (2, 3, 4)
+    params.dtype.temporal = torch.float32
+    params.dtype.conv = torch.float16
+    options = {} if allocate_ssm is None else {"allocate_intermediate_ssm": allocate_ssm}
+    pool = elastic_state_pool_factory(
+        contiguous=True, native_pool=NativePool, cache_params=params,
+        spec_state_size=2, speculative_num_draft_tokens=4,
+        replayssm_request_ring=True, **options)
+    assert pool.replayssm_request_ring is False
+    assert pool.replayssm_spec_write_pos is None
+    state = pool.mamba_cache
+    assert state.temporal.shape == (2, 9, 2, 3, 4)
+    assert state.conv[0].shape == (2, 9, 4, 3)
+    window, = state.intermediate_conv_window
+    assert window.shape == (2, 3, 4, 4, 3)
+    assert window.dtype == params.dtype.conv
+    assert window.device == state.temporal.device
+    if allocate_ssm is False:
+        assert state.intermediate_ssm is None
+    else:
+        assert state.intermediate_ssm.shape == (2, 3, 4, 2, 3, 4)
+        assert state.intermediate_ssm.dtype == params.dtype.temporal
+        assert state.intermediate_ssm.device == state.temporal.device
 
 
 def test_clear_slots_per_layer_clears_target_and_preserves_rest(
