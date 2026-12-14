@@ -298,9 +298,8 @@ def test_external_caller_and_nonleader_update_all_tp_ranks(
         shared_states.shutdown()
 
 
-@pytest.mark.parametrize("modern_receiver", [False, True])
 def test_scheduler_consumes_update_after_receiving_requests(
-        monkeypatch, shared_control, modern_receiver):
+        monkeypatch, shared_control):
     events = []
 
     class Scheduler:
@@ -315,12 +314,10 @@ def test_scheduler_consumes_update_after_receiving_requests(
         return ["request"]
 
     module = types.ModuleType("sglang.srt.managers.scheduler")
-    receiver: Any = Scheduler
-    if modern_receiver:
-        receiver_module = types.ModuleType("retention_test_receiver")
-        monkeypatch.setitem(sys.modules, receiver_module.__name__, receiver_module)
-        receiver = type("SchedulerRequestReceiver", (), {"__module__": receiver_module.__name__})
-        setattr(module, "SchedulerRequestReceiver", receiver)
+    receiver_module = types.ModuleType("retention_test_receiver")
+    monkeypatch.setitem(sys.modules, receiver_module.__name__, receiver_module)
+    receiver = type("SchedulerRequestReceiver", (), {"__module__": receiver_module.__name__})
+    setattr(module, "SchedulerRequestReceiver", receiver)
     setattr(receiver, "recv_requests", receive)
     setattr(module, "Scheduler", Scheduler)
     def no_reclaimers(scheduler):
@@ -346,11 +343,10 @@ def test_scheduler_consumes_update_after_receiving_requests(
     assert cache.limits == [0]
 
 
-@pytest.mark.parametrize("modern_receiver", [False, True])
 def test_scheduler_reuses_request_broadcast_before_dispatch(
-        monkeypatch, shared_control, modern_receiver):
+        monkeypatch, shared_control):
     module = types.ModuleType("retention_test_scheduler")
-    receiver_module = types.ModuleType("retention_test_receiver") if modern_receiver else module
+    receiver_module = types.ModuleType("retention_test_receiver")
     monkeypatch.setitem(sys.modules, receiver_module.__name__, receiver_module)
     payloads = []
     cache = Enforcer()
@@ -375,10 +371,8 @@ def test_scheduler_reuses_request_broadcast_before_dispatch(
         assert cache.limits == [0]
         return requests
 
-    receiver: Any = Scheduler
-    if modern_receiver:
-        receiver = type("SchedulerRequestReceiver", (), {"__module__": receiver_module.__name__})
-        setattr(module, "SchedulerRequestReceiver", receiver)
+    receiver = type("SchedulerRequestReceiver", (), {"__module__": receiver_module.__name__})
+    setattr(module, "SchedulerRequestReceiver", receiver)
     setattr(receiver, "recv_requests", receive)
     setattr(module, "Scheduler", Scheduler)
     monkeypatch.setattr(sgl_patches, "enable_kvcached", lambda: True)
@@ -389,7 +383,7 @@ def test_scheduler_reuses_request_broadcast_before_dispatch(
     assert patch.patch_idle_hook(module)
     assert patch.patch_idle_hook(module)
     control.set_prefix_cache_retention_limit(0)
-    scheduler = receiver.__new__(receiver)
+    scheduler = receiver()
 
     assert scheduler.recv_requests() == ["request"]
     assert len(payloads) == 1

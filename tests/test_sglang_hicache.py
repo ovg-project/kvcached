@@ -310,6 +310,11 @@ def test_per_layer_mamba_host_pool_is_sized_from_the_stacked_layers(monkeypatch,
     assert host.temporal_ptrs == [t.data_ptr() for t in device.mamba_cache.temporal_per_layer]
     assert len(host._kvcached_mamba_rows) == 3 * LAYERS
 
+    for ple_device in (_contiguous_mamba_pool(), _per_layer_mamba_pool()):
+        ple_device._slot_siblings = (object(),)
+        with pytest.raises(hicache.KVCachedConfigError, match="HiCache cannot restore PLE"):
+            module.MambaPoolHost(ple_device)
+
 
 def _patched_host_module(monkeypatch):
     calls = []
@@ -349,6 +354,8 @@ def test_only_interleaved_pools_take_the_strided_backup(monkeypatch, kernels):
 
 def test_host_pools_that_would_assume_dense_rows_are_rejected(monkeypatch, kernels):
     module, _ = _patched_host_module(monkeypatch)
+    with pytest.raises(KVCachedConfigError, match="QSA compressed index"):
+        module.MHATokenToKVPoolHost(types.SimpleNamespace(_kvcached_qsa_full_pool=True))
     with pytest.raises(KVCachedConfigError, match="page_first_direct"):
         module.MHATokenToKVPoolHost(InterleavedKVPool(), layout="page_first_direct")
 
@@ -356,6 +363,37 @@ def test_host_pools_that_would_assume_dense_rows_are_rejected(monkeypatch, kerne
                       {"backup_from_device_all_layer": lambda self, *args: None})
     with pytest.raises(KVCachedConfigError, match="OwnBackup"):
         own_backup(InterleavedKVPool())
+
+
+@pytest.mark.parametrize("patch_cls, version", [
+    (hicache.HiCacheLegacyMLARefusalPatch, "0.5.13"),
+    (hicache.HiCacheLegacyMLARefusalPatch, "0.5.15"),
+    (hicache.HiCacheMLARefusalPatch, "0.5.17"),
+])
+def test_interleaved_mla_is_refused_without_the_strided_backup(monkeypatch, patch_cls,
+                                                                version):
+    created = []
+
+    class MLATokenToKVPoolHost:
+        def __init__(self, device_pool, host_to_device_ratio):
+            created.append(device_pool)
+
+    module: Any = types.ModuleType(patch_cls.target_module)
+    module.MLATokenToKVPoolHost = MLATokenToKVPoolHost
+    patch = patch_cls()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda library: version)
+    monkeypatch.setattr(hicache, "enable_kvcached", lambda: True)
+    assert patch.apply(module)
+
+    base = torch.randn(TOKENS, LAYERS, 1, DIM)
+    interleaved = types.SimpleNamespace(kv_buffer=[base[:, layer] for layer in range(LAYERS)],
+                                        kvcached_allocator=object())
+    with pytest.raises(KVCachedConfigError, match=r"interleaved MLA.*SGLang >= 0\.5\.18.*KVCACHED_CONTIGUOUS_LAYOUT=false"):
+        MLATokenToKVPoolHost(interleaved, 2.0)
+    dense = types.SimpleNamespace(kv_buffer=[base[:, layer].clone() for layer in range(LAYERS)],
+                                  kvcached_allocator=object())
+    MLATokenToKVPoolHost(dense, host_to_device_ratio=2.0)
+    assert created == [dense]
 
 
 @pytest.mark.parametrize("buffer_name", ["k_buffer", "kv_buffer"])

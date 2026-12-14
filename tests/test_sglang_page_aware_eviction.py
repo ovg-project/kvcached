@@ -5,7 +5,7 @@ import heapq
 import sys
 import types
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -120,7 +120,6 @@ class FakeEvictParams:
     FakeEvictParams(num_tokens=8, swa_num_tokens=4),
     FakeEvictParams(num_tokens=8, mamba_num=2),
     FakeEvictParams(num_tokens=8, swa_num_tokens=4, mamba_num=2),
-    8,
 ])
 def test_evict_prefix_cache_preserves_native_component_request(
     monkeypatch, params, page_aware,
@@ -144,6 +143,139 @@ def test_evict_prefix_cache_preserves_native_component_request(
     assert evict_prefix_cache(cache, params) is result
     assert len(calls) == 1
     assert calls[0] is params
+
+
+def test_evict_prefix_cache_routes_supported_full_swa_to_planner(monkeypatch):
+    from kvcached.integration.sglang import page_eviction
+
+    cache = types.SimpleNamespace(tree_components=("full", "swa"))
+    params = FakeEvictParams(num_tokens=8, swa_num_tokens=4)
+    sentinel = object()
+    calls = []
+    monkeypatch.setattr(page_eviction, "supports_page_aware_eviction", lambda _: True)
+
+    def planned(cache_arg, params_arg):
+        calls.append((cache_arg, params_arg))
+        return sentinel
+
+    monkeypatch.setattr(page_eviction, "_evict_radix_cache_page_aware", planned)
+    assert evict_prefix_cache(cache, params) is sentinel
+    assert calls == [(cache, params)]
+
+
+@dataclass
+class NamedEvictParams:
+    num_tokens: int = 0
+    mamba_num: int = 0
+    window_num_tokens: dict[str, int] = field(default_factory=dict)
+
+
+def test_named_window_shrink_queries_and_evicts_the_allocators_pool(monkeypatch):
+    from kvcached.integration.sglang.patches import _PrefixCacheShrinkReclaimer
+
+    tokens = {"draft": 20, "target": 8}
+    manager = types.SimpleNamespace(page_size=4, block_mem_size=1,
+                                    shrink_excess_pages=lambda: (tokens["target"] - 4) // 4)
+    allocator = types.SimpleNamespace(swa_attn_allocator=types.SimpleNamespace(kvcached_allocator=manager),
+                                      target_window_pool=lambda: "target")
+    base = types.ModuleType("sglang.srt.mem_cache.base_prefix_cache")
+    setattr(base, "EvictParams", NamedEvictParams)
+    setattr(base, "window_sub_pool_of", lambda alloc: alloc.target_window_pool())
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    queries, evictions = [], []
+
+    def query(name):
+        queries.append(name)
+        return tokens[name]
+
+    def evict(params):
+        evictions.append(params)
+        for name, count in params.window_num_tokens.items():
+            tokens[name] -= count
+
+    class Scheduler:
+        token_to_kv_pool_allocator = allocator
+        tree_cache = types.SimpleNamespace(page_size=1, token_to_kv_pool_allocator=allocator,
+                                           window_evictable_size=query, evict=evict)
+
+    scheduler = Scheduler()
+    _PrefixCacheShrinkReclaimer(scheduler, manager).reclaim()
+    assert queries and set(queries) == {"target"}
+    assert evictions == [NamedEvictParams(window_num_tokens={"target": 4})]
+    assert tokens == {"draft": 20, "target": 4}
+
+
+@pytest.mark.parametrize("two_windows", [False, True])
+def test_evict_prefix_cache_routes_named_windows(monkeypatch, two_windows):
+    from kvcached.integration.sglang import page_eviction
+
+    class UnifiedRadixCache:
+        pass
+
+    class FullComponent:
+        pass
+
+    class SWAComponent:
+        pass
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.radix_cache",
+                        types.SimpleNamespace(RadixCache=type("RadixCache", (), {})))
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.unified_radix_cache", types.SimpleNamespace(
+        UnifiedRadixCache=UnifiedRadixCache, FullComponent=FullComponent, SWAComponent=SWAComponent,
+        BASE_COMPONENT_TYPE="full", ComponentType=types.SimpleNamespace(SWA="target"),
+    ))
+
+    @dataclass
+    class Result:
+        num_tokens_evicted: int
+        window_num_tokens_evicted: dict[str, int]
+
+        def add(self, other):
+            self.num_tokens_evicted += other.num_tokens_evicted
+            for name, amount in other.window_num_tokens_evicted.items():
+                self.window_num_tokens_evicted[name] = self.window_num_tokens_evicted.get(name, 0) + amount
+
+    calls: list[NamedEvictParams] = []
+    def evict(params):
+        if two_windows:
+            assert params == NamedEvictParams(6, window_num_tokens={"target": 8, "draft": 3})
+        calls.append(params)
+        if len(calls) == 1:
+            return Result(4, {"target": 2})
+        return Result(2, {"target": 6})
+
+    cache: Any = UnifiedRadixCache()
+    cache.evict = evict
+    cache.eviction_strategy = FakeStrategy()
+    cache.cache_controller = None
+    cache.evictable_device_leaves = set()
+    cache.components = {"full": FullComponent(), "target": SWAComponent()}
+    cache.tree_components = ("full", "target", "draft") if two_windows else ("full", "target")
+    monkeypatch.setattr(page_eviction, "_evictable_size", lambda _: 32)
+    monkeypatch.setattr(page_eviction, "_align_radix_eviction_budget", lambda cache, n: n)
+    monkeypatch.setattr(page_eviction, "_select_page_aware_plan",
+                        lambda *args: types.SimpleNamespace(suffix_plans=[(object(), 0)], token_count=4))
+    monkeypatch.setattr(page_eviction, "_split_eviction_suffixes", lambda *args: set())
+    demand = {"target": 8, "draft": 3} if two_windows else {"target": 8}
+    params: Any = NamedEvictParams(6, window_num_tokens=demand)
+    result = evict_prefix_cache(cache, params)
+    if two_windows:
+        assert len(calls) == 1 and calls[0] is params
+        return
+    assert calls == [NamedEvictParams(4), NamedEvictParams(2, window_num_tokens={"target": 6})]
+    assert result.num_tokens_evicted == 6
+    assert result.window_num_tokens_evicted == {"target": 8}
+
+
+def test_evict_prefix_cache_keeps_unsupported_full_swa_native(monkeypatch):
+    from kvcached.integration.sglang import page_eviction
+
+    params = FakeEvictParams(num_tokens=8, swa_num_tokens=4)
+    calls = []
+    cache = types.SimpleNamespace(evict=lambda request: calls.append(request))
+    monkeypatch.setattr(page_eviction, "supports_page_aware_eviction", lambda _: False)
+    evict_prefix_cache(cache, params)
+    assert calls == [params]
 
 
 def test_evict_prefix_cache_keeps_unsupported_full_request_native():
@@ -261,7 +393,12 @@ def _native_match(cache, radix_key_cls, match_params_cls, tokens):
     result = cache.match_prefix(
         match_params_cls(key=radix_key_cls(token_ids=array("q", tokens)))
     )
-    return result.device_indices.tolist(), result.last_device_node
+    if hasattr(result, "device_prefix_len"):
+        req = types.SimpleNamespace(last_node=result.last_device_node, prefix_len=result.device_prefix_len)
+        indices = cache.prefix_device_indices(req)
+    else:
+        indices = result.device_indices
+    return indices.tolist(), result.last_device_node
 
 
 def test_selector_empties_one_page_instead_of_scattering_victims():
@@ -1453,35 +1590,9 @@ def test_radix_patch_uses_page_aware_order_for_cache_cap(monkeypatch):
     assert hicache.evicted[:4] == [4, 8, 5, 9]
 
 
-def test_radix_patch_uses_native_eviction_for_legacy_sglang(monkeypatch):
-    radix_module: Any = types.ModuleType("sglang.srt.mem_cache.radix_cache")
-    monkeypatch.setattr(
-        retention, "_policy", retention._PrefixCacheRetentionPolicy(4))
-
-    class FakeLegacyRadixCache:
-
-        def __init__(self):
-            self.evictable_size_ = 8
-            self.eviction_args = []
-
-        def cache_finished_req(self, *args, **kwargs):
-            pass
-
-        def evict(self, num_tokens):
-            self.eviction_args.append(num_tokens)
-
-    radix_module.RadixCache = FakeLegacyRadixCache
-    assert RadixCacheLimitPatch().patch_radix_cache_limit(radix_module)
-
-    cache = FakeLegacyRadixCache()
-    cache.cache_finished_req(None)
-
-    assert cache.eviction_args == [4]
-    assert not hasattr(cache, "_kvcached_radix_block_index")
-
-
 def test_radix_patch_enforces_limit_after_each_finished_request(monkeypatch):
     radix_module: Any = types.ModuleType("sglang.srt.mem_cache.radix_cache")
+    radix_module.EvictParams = FakeEvictParams
     monkeypatch.setattr(
         retention, "_policy", retention._PrefixCacheRetentionPolicy(4))
 
@@ -1494,7 +1605,11 @@ def test_radix_patch_enforces_limit_after_each_finished_request(monkeypatch):
         def cache_finished_req(self, *args, **kwargs):
             self.evictable_size_ += 1
 
-        def evict(self, num_tokens):
+        def reset(self):
+            self.evictable_size_ = 0
+
+        def evict(self, params):
+            num_tokens = params.num_tokens
             self.eviction_args.append(num_tokens)
             self.evictable_size_ -= num_tokens
 

@@ -56,6 +56,8 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
                                              SleepConfig.wakeup_on_request),
         min_sleep_duration=sleep_cfg_dict.get("min_sleep_duration",
                                               SleepConfig.min_sleep_duration),
+        manual_sleep_hold_seconds=sleep_cfg_dict.get(
+            "manual_sleep_hold_seconds", SleepConfig.manual_sleep_hold_seconds),
         vllm_sleep_mode=sleep_cfg_dict.get("vllm_sleep_mode", SleepConfig.vllm_sleep_mode),
         vllm_sleep_timeout_seconds=sleep_cfg_dict.get(
             "vllm_sleep_timeout_seconds", SleepConfig.vllm_sleep_timeout_seconds),
