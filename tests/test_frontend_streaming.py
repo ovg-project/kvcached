@@ -510,19 +510,19 @@ def test_multiple_data_lines_are_joined_before_parsing():
 #
 # aiohttp's total timeout also covers reading the body, so the router's
 # 5-minute total cut off any stream that was still generating at 5 minutes.
-# A stream now times out only when connecting to the engine takes too long or
-# the engine stops sending.
+# Bound the time to response headers, then the gaps between chunks.
 
 import router as router_module  # noqa: E402
 
 
 @asynccontextmanager
-async def _engine_stream(gaps, host="127.0.0.1"):
+async def _engine_stream(gaps, host="127.0.0.1", status=200):
     """A real engine that sends one event after each gap, in seconds."""
 
     async def generate(request):
+        await request.read()
         response = web.StreamResponse(
-            headers={"Content-Type": "text/event-stream"})
+            status=status, headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         for i, gap in enumerate(gaps):
             await asyncio.sleep(gap)
@@ -567,6 +567,61 @@ async def test_a_quiet_stream_still_times_out(monkeypatch):
             async for _ in stream.content.iter_chunked(1024):
                 pass
         await stream.aclose(success=False)
+
+
+async def test_stream_error_body_keeps_the_request_deadline(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    # Errors are buffered before the frontend can reply to the caller.
+    async with _engine_stream([0.03] * 30, status=503) as router:
+        with pytest.raises(router_module.GatewayTimeoutError):
+            await router.route_request("m", {"model": "m", "stream": True})
+
+
+async def test_cancellation_as_stream_headers_arrive(monkeypatch):
+    monitor = TrafficMonitor()
+    started = asyncio.Event()
+    headers = asyncio.get_running_loop().create_future()
+
+    async def post(self, *args, **kwargs):
+        started.set()
+        return await headers
+
+    monkeypatch.setattr(_FakeSession, "post", post)
+    async with _live_router_frontend(monitor, None) as (router, _, _):
+        task = asyncio.create_task(
+            router.route_request("m", {"model": "m", "stream": True}))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        headers.set_result(_FakeUpstreamResponse([]))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        stats = monitor.get_model_stats("m")
+        assert stats is not None and stats.failed_requests == 1
+        assert stats.inflight_requests == 0
+
+
+async def test_stalled_stream_upload_times_out_before_headers(monkeypatch):
+    monkeypatch.setattr(router_module, "REQUEST_TIMEOUT_SECONDS", 0.3)
+    uploading = asyncio.Event()
+
+    async def stall_upload(session, context, params):
+        # The connection is established, but aiohttp hasn't started its
+        # socket read timer yet. Hold the body until the router cancels it.
+        uploading.set()
+        await asyncio.sleep(1.0)
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_chunk_sent.append(stall_upload)
+    monkeypatch.setattr(
+        aiohttp, "ClientSession",
+        functools.partial(aiohttp.ClientSession, trace_configs=[trace]))
+    async with _engine_stream([0]) as router:
+        with pytest.raises(router_module.GatewayTimeoutError):
+            await router.route_request("m", {"model": "m", "stream": True})
+        assert uploading.is_set()
+        stats = router.traffic_monitor.get_model_stats("m")
+        assert stats is not None and stats.failed_requests == 1
+        assert stats.inflight_requests == 0
 
 
 class _SlowResolver(AbstractResolver):
