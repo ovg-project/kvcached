@@ -64,7 +64,7 @@ def _worker_config(*, utilization=0.9, explicit_budget=None):
 
 
 def _patch_worker(
-    patches, monkeypatch, worker_cls, *, enabled=True, **native_helpers
+    patches, monkeypatch, worker_cls, *, enabled=True, version=None, **native_helpers
 ) -> Any:
     monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
     module = types.ModuleType("mock_gpu_worker")
@@ -72,6 +72,7 @@ def _patch_worker(
     for name, helper in native_helpers.items():
         setattr(module, name, helper)
     patch = patches.GPUWorkerPatch()
+    patch.detected_version = version
     assert patch.patch_worker_init_device(module)
     assert patch.patch_worker_determine_available_memory(module)
     return getattr(module, "Worker")
@@ -119,8 +120,15 @@ def test_virtual_capacity_uses_total_memory_and_utilization(patches):
     assert patches._get_virtual_kv_capacity_bytes(snapshot, config) == 901
 
 
-def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches):
-    original_request_memory = mock.Mock(side_effect=AssertionError("must not run"))
+@pytest.mark.parametrize("extra", [(), (250,), (900,)])
+def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches, extra):
+    def request_memory(snapshot, config, external_weight_memory=0):
+        budget = snapshot.total_memory * config.gpu_memory_utilization - external_weight_memory
+        if budget <= 0:
+            raise ValueError("externally held weights exceed budget")
+        if snapshot.free_memory < budget:
+            raise ValueError("insufficient free memory")
+        return int(budget)
 
     class Worker:
         def determine_available_memory(self):
@@ -128,7 +136,7 @@ def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches):
 
     module = types.ModuleType("mock_gpu_worker")
     setattr(module, "Worker", Worker)
-    setattr(module, "request_memory", original_request_memory)
+    setattr(module, "request_memory", request_memory)
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
 
     patch = patches.GPUWorkerPatch()
@@ -138,12 +146,19 @@ def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches):
 
     snapshot = types.SimpleNamespace(total_memory=1000, free_memory=100)
     config = _worker_config(utilization=0.9)
-    assert getattr(module, "request_memory")(snapshot, config) == 900
-    assert "whole-device startup memory guard" in warning.call_args.args[0]
-    original_request_memory.assert_not_called()
+    patched = getattr(module, "request_memory")
+    if extra == (900,):
+        with pytest.raises(ValueError, match="externally held weights"):
+            patched(snapshot, config, *extra)
+        warning.assert_not_called()
+    else:
+        assert patched(snapshot, config, *extra) == (650 if extra else 900)
+        assert "whole-device startup memory guard" in warning.call_args.args[0]
+    assert snapshot.free_memory == 100
 
 
-def test_request_memory_keeps_original_behavior_when_disabled(monkeypatch, patches):
+@pytest.mark.parametrize("kwargs", [{}, {"external_weight_memory": 250}])
+def test_request_memory_keeps_original_behavior_when_disabled(monkeypatch, patches, kwargs):
     original_request_memory = mock.Mock(return_value=123)
 
     class Worker:
@@ -160,8 +175,8 @@ def test_request_memory_keeps_original_behavior_when_disabled(monkeypatch, patch
 
     snapshot = types.SimpleNamespace(total_memory=1000, free_memory=100)
     config = _worker_config(utilization=0.9)
-    assert getattr(module, "request_memory")(snapshot, config) == 123
-    original_request_memory.assert_called_once_with(snapshot, config)
+    assert getattr(module, "request_memory")(snapshot, config, **kwargs) == 123
+    original_request_memory.assert_called_once_with(snapshot, config, **kwargs)
 
 
 def test_init_device_does_not_hide_unrelated_value_error(monkeypatch, patches):
@@ -302,7 +317,8 @@ def test_determine_available_memory_injects_automatic_virtual_budget(
 
 @pytest.mark.parametrize(("version", "randomize", "fail"), [
     ("0.30.0", True, False), ("0.31.0", False, False), ("0.31.0", True, False),
-    ("0.31.0", True, True),
+    ("0.31.0", True, True), ("0.32.0rc0", True, False),
+    ("0.32.0", True, False), ("0.32.0", False, True),
 ])
 def test_worker_preserves_native_profile_context(monkeypatch, patches, version, randomize, fail):
     events: list[object] = []
@@ -323,6 +339,7 @@ def test_worker_preserves_native_profile_context(monkeypatch, patches, version, 
 
     class Worker:
         init_device = determine_available_memory = mock.Mock(side_effect=AssertionError)
+        vllm_config = object()
         init_snapshot = object()
         requested_memory = 800
         cache_config = _worker_config()
@@ -331,9 +348,9 @@ def test_worker_preserves_native_profile_context(monkeypatch, patches, version, 
         def _scoped_allocator_max_split(self, *, max_split_size_mb):
             return scope(max_split_size_mb)
 
-    if version == "0.31.0":
+    if version != "0.30.0":
         setattr(Worker, "randomize_dummy_inputs", property(lambda self: randomize))
-    worker = _patch_worker(patches, monkeypatch, Worker)()
+    worker = _patch_worker(patches, monkeypatch, Worker, version=version, set_current_vllm_config=scope)()
     if fail:
         with pytest.raises(RuntimeError, match="profile failed"):
             worker.determine_available_memory()
@@ -343,7 +360,13 @@ def test_worker_preserves_native_profile_context(monkeypatch, patches, version, 
     if version == "0.30.0":
         expected.append(("forward", {}))
     else:
-        expected.extend([("enter", 20), ("forward", {"randomize_inputs": randomize}), ("exit", 20)])
+        expected.append(("enter", 20))
+        if version.startswith("0.32."):
+            expected.append(("enter", worker.vllm_config))
+        expected.append(("forward", {"randomize_inputs": randomize}))
+        if version.startswith("0.32."):
+            expected.append(("exit", worker.vllm_config))
+        expected.append(("exit", 20))
     assert events == (expected if fail else [*expected, "profile_exit"])
 
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.31, and 0.30/0.31 event support.
+"""Native hash semantics in vLLM 0.26 through 0.32, and 0.30–0.32 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -52,10 +52,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.31")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.32")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.31")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.32")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -73,8 +73,8 @@ def native_pool_factory(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False, geometry=None):
-        if events and not installed_version.startswith(("0.30.", "0.31.")):
-            pytest.skip("Elastic KV event checks target vLLM 0.30/0.31")
+        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30–0.32")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         setattr(interface, "_create_cache_manager", lambda *args: physical)
@@ -107,13 +107,15 @@ def request():
 
 
 def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_factory, monkeypatch):
-    if not distribution_version("vllm").startswith(("0.29.", "0.30.")):
-        pytest.skip("requires QSA Model Runner V2")
     from vllm.v1.core import kv_cache_manager
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from kvcached.integration.version_utils import VersionRange
     from kvcached.integration.vllm.model_runner_v2 import CacheGeometry
-    from kvcached.integration.vllm.patches import KVCacheManagerAllocateSlotsPatch
+    from kvcached.integration.vllm.patches import VLLM_MRV2_RANGE, KVCacheManagerAllocateSlotsPatch
+
+    if not VersionRange(VLLM_MRV2_RANGE).contains(distribution_version("vllm")):
+        pytest.skip("requires the QSA Model Runner V2 adapter")
 
     geometry = CacheGeometry(1024, 1_081_344, 2, 4 * 1024**2, has_qsa_ring=True)
     pool, physical = native_pool_factory(size=128, geometry=geometry)
