@@ -577,6 +577,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
     from .pipeline import patch_pipeline_progress, select_rank_coordination
 
     Scheduler = getattr(scheduler_module, "Scheduler", None)
+    if Scheduler is None:
+        return False
     hooks = (
         (Scheduler, ("get_next_batch_to_run", "get_new_batch_prefill",
                      "get_num_allocatable_reqs", "run_batch")),

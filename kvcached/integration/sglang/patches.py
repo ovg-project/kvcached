@@ -3669,10 +3669,11 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
         native_page_count = getattr(dsv4_pool_mod, "_num_dsv4_physical_kv_pages", None)
         v4_layout = getattr(getattr(dsv4_pool_mod, "KVLayout", None), "V4", None)
         layout_aware = "kv_layout" in make_pool_signature.parameters
+        native_page_bytes = getattr(v4_layout, "page_bytes", None) if layout_aware else None
         # Layout-aware pools also changed which logical IDs the padding
         # covers, so take both dimensions from the native geometry helpers.
         if layout_aware and (not callable(native_page_count)
-                             or not callable(getattr(v4_layout, "page_bytes", None))):
+                             or not callable(native_page_bytes)):
             self.logger.info("Leaving DSV4 native: V4 page geometry is unavailable")
             return False
 
@@ -3682,8 +3683,8 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
             return (size + page_size + 1) // page_size
 
         def bytes_for_page(page_size: int, bytes_per_token: int) -> int:
-            if layout_aware:
-                return int(v4_layout.page_bytes(page_size))
+            if native_page_bytes is not None:
+                return int(native_page_bytes(page_size))
             return math.ceil(page_size * bytes_per_token / 576) * 576
 
         def pool_num_pages(pool: Any) -> int:

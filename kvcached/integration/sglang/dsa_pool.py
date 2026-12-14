@@ -30,11 +30,10 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
         build = getattr(configurator, "_build_dsa_kv_pool", None)
         native_buffers = getattr(native_pool, "_create_buffers", None)
         native_index = getattr(native_pool, "_create_index_key_cache", None)
-        if not all(callable(method) for method in (
-            build, native_buffers, native_index,
-            *(getattr(module, f"get_{name}", None)
-              for name in ("parallel", "schedule", "exec", "memory", "disagg")),
-        )):
+        if (configurator is None or native_pool is None
+                or not callable(build) or not callable(native_buffers) or not callable(native_index)
+                or not all(callable(getattr(module, f"get_{name}", None))
+                           for name in ("parallel", "schedule", "exec", "memory", "disagg"))):
             self.logger.info("Leaving resident DSA native: SGLang pool hooks are unavailable")
             return False
         if self._is_already_patched(build, "resident_dsa_mla"):

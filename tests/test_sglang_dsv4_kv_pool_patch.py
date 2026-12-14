@@ -361,17 +361,16 @@ def test_dsv4_layout_geometry_matches_logical_padding(monkeypatch, mode):
     module.KVLayout = types.SimpleNamespace(V4=layout)
     if mode != "missing_geometry":
         module._num_dsv4_physical_kv_pages = logical_pages
-    native_single = module.DeepSeekV4SingleKVPool
+    LayoutPool = module.DeepSeekV4SingleKVPool
+    native_init = LayoutPool.__init__
 
-    class LayoutPool(native_single):
-        def __init__(self, *args, global_page_size, kv_layout, **kwargs):
-            self.global_page_size = global_page_size
-            self.kv_layout = kv_layout
-            super().__init__(*args, **kwargs)
+    def init_layout(self, *args, global_page_size, kv_layout, **kwargs):
+        self.global_page_size = global_page_size
+        self.kv_layout = kv_layout
+        native_init(self, *args, **kwargs)
 
-        def get_bytes_per_token(self):
-            return 584
-
+    LayoutPool.__init__ = init_layout
+    LayoutPool.get_bytes_per_token = lambda self: 584
     native_top = module.DeepSeekV4TokenToKVPool
 
     def make_pool(self, *, size, page_size, dtype, layer_num, device,
@@ -382,7 +381,6 @@ def test_dsv4_layout_geometry_matches_logical_padding(monkeypatch, mode):
                    global_page_size=global_page_size, kv_layout=kv_layout)
 
     native_top._make_kv_pool = make_pool
-    module.DeepSeekV4SingleKVPool = LayoutPool
     allocations = []
     manager = mock.Mock()
     monkeypatch.setattr(interfaces, "PAGE_SIZE", 64 * 1024)
