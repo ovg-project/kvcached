@@ -21,6 +21,7 @@ class NativeBlockPoolMixin:
     kv_event_queue: list[Any]
     _block_id_to_key: dict[int, Any]
     _evictable_blocks: OrderedDict[int, Any]
+    _early_evictions: OrderedDict[int, None]
     _cached_blocks: dict[Any, dict[int, Any]]
     _evict_blocks_from_pool: Callable[[int], int]
     _remove_evictable: Callable[[int], Any]
@@ -116,6 +117,14 @@ class NativeBlockPoolMixin:
             block.ref_cnt += 1
             if self.enable_prefix_cache:
                 self._remove_evictable(block.block_id)
+
+    def deprioritize_blocks(self, blocks: Iterable[Any]) -> None:
+        """Give free, superseded checkpoints FIFO priority over ordinary cached blocks."""
+        for block in blocks:
+            bid = block.block_id
+            if block.ref_cnt == 0 and self._evictable_blocks.get(bid) is block:
+                self._early_evictions[bid] = None
+                self._early_evictions.move_to_end(bid)
 
     def _owned_blocks(self, blocks: Iterable[Any], evict_first: bool) -> Iterable[Any]:
         foreign: dict[Any, list[Any]] = {}
