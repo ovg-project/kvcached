@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-device startup smoke for the SGLang release with native QSA pools."""
 
-import importlib.metadata
+import importlib.util
 import inspect
 import os
 import subprocess
@@ -15,21 +15,26 @@ from unittest.mock import patch
 import pytest
 
 
-def test_release_autopatch_creates_qsa_pipeline_index():
+@pytest.mark.parametrize(("version", "storage"), [
+    ("1.0.0", "bf16"),
+    ("0.5.24.dev1+gcd1dc28", "fp4"),
+    ("0.5.24.dev1+gcd1dc28", "fp4-empty"),
+])
+def test_release_autopatch_creates_qsa_pipeline_index(version, storage):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA and the built kvcached extension")
-    try:
-        version = importlib.metadata.version("sglang")
-    except importlib.metadata.PackageNotFoundError:
-        pytest.skip("requires SGLang 1.0.0")
-    if version != "1.0.0":
-        pytest.skip("release startup regression runs on SGLang 1.0.0")
+    if importlib.util.find_spec("sglang") is None:
+        pytest.skip("requires SGLang")
+    import sglang
+
+    if sglang.__version__ != version:
+        pytest.skip(f"requires SGLang {version}")
     env = dict(os.environ, ENABLE_KVCACHED="1", KVCACHED_AUTOPATCH="1", KVCACHED_PAGE_SIZE_MB="2")
-    subprocess.run([sys.executable, str(Path(__file__).resolve())], env=env, check=True, timeout=120)
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), storage], env=env, check=True, timeout=120)
 
 
-def _start():
+def _start(storage):
     import torch
 
     from kvcached.integration.sglang import (  # noqa: F401
@@ -67,14 +72,52 @@ def _start():
         for name, value in config.items():
             ctx.enter_context(patch.object(runtime_context, name, return_value=value))
         try:
+            quantization = {}
+            dtype = torch.bfloat16
+            if storage in ("fp4", "fp4-empty"):
+                from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+                    FP4E4M3Block16KVCacheMethod,
+                )
+
+                dtype = torch.float4_e2m1fn_x2
+                quantization["quant_method"] = FP4E4M3Block16KVCacheMethod()
+            capacity = 262144 if storage == "fp4" else 4096
             pool = QSATokenToKVPool(
-                size=4096, page_size=64, dtype=torch.bfloat16, head_num=1, head_dim=256,
-                full_attention_layer_ids=[3, 7], device="cuda:0", mamba_pool=NS(mem_usage=0.0),
+                size=capacity, page_size=64, dtype=dtype, head_num=1, head_dim=256,
+                full_attention_layer_ids=[] if storage == "fp4-empty" else [3, 7],
+                device="cuda:0", mamba_pool=NS(mem_usage=0.0),
                 qsa_index_kv_heads=1, qsa_index_head_dim=128, qsa_compress_ratio=4,
-                qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16,
+                qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16, **quantization,
             )
-            pages = allocator.PagedTokenToKVPoolAllocator(4096, 64, torch.bfloat16, "cuda:0", pool, False)
+            pages = allocator.PagedTokenToKVPoolAllocator(capacity, 64, dtype, "cuda:0", pool, False)
+            if storage == "fp4-empty":
+                full = pool.full_kv_pool
+                from sglang.srt.layers.attention import triton_backend
+
+                backend = NS(runner_ids=NS(window_sub_pools=()), sliding_window_size=None)
+                runner = NS(model_config=NS(v_head_dim=256, swa_v_head_dim=256), token_to_kv_pool=pool)
+                with patch.object(triton_backend, "mambaish_config", return_value=model):
+                    assert triton_backend.TritonAttnBackend._value_widths(backend, runner) == (256, ())
+                assert full.kvcached_allocator is None
+                assert full.k_buffer == full.v_buffer == full.k_scale_buffer == full.v_scale_buffer == []
+                scheduler = NS(pp_group=pipe, model_config=NS(hf_config=model), token_to_kv_pool_allocator=pages)
+                with patch.object(pipeline, "sum_pipeline_counts", return_value=1) as vote:
+                    with pytest.raises(RuntimeError, match="index storage must be available on every TP/PP rank"):
+                        pipeline.select_rank_coordination(scheduler)
+                vote.assert_called_once_with(scheduler, 0, phase="qsa-index")
+                return
             assert pages._pipeline_index is pool._kvcached_qsa_index
+            if storage == "fp4":
+                full = pool.full_kv_pool
+                with patch.object(full, "get_value_buffer", side_effect=AssertionError("geometry read KV data")):
+                    assert pool.get_v_head_dim() == 256
+                assert full.cell_size == 128 and full.kvcached_allocator.block_mem_size == 64 * 128
+                for codes in full.k_buffer + full.v_buffer:
+                    assert codes.dtype == torch.uint8 and codes.shape == (capacity + 64, 1, 128)
+                backing = pages._pipeline_index.storage
+                assert full.k_scale_buffer is backing.k_scales and full.v_scale_buffer is backing.v_scales
+                assert all(scale.shape == (capacity + 64, 1, 16) for scale in backing.k_scales + backing.v_scales)
+
             def start_worker(scheduler, model_config, resources):
                 scheduler.pp_group = resources.pp_group
                 scheduler.model_config = model_config
@@ -87,7 +130,7 @@ def _start():
             # Stub the bare upstream bootstrap, which loads model weights. All
             # installed KVCached constructor wrappers still run on a real Scheduler.
             stream = torch.cuda.current_stream()
-            resources = NS(pp_group=pipe, stream=stream, pages=pages,
+            resources = NS(pp_group=pipe, stream=torch.cuda.Stream(), pages=pages,
                            tp_worker=NS(model_runner=NS(forward_stream=stream)))
             native_init = inspect.unwrap(Scheduler.__init__)
             assert native_init.__module__ == "sglang.srt.managers.scheduler"
@@ -95,13 +138,57 @@ def _start():
                 worker.setattr(native_init, "__code__", start_worker.__code__)
                 worker.setattr(pipeline, "sum_pipeline_counts", lambda _, local, **kw: 2 * local)
                 scheduler = Scheduler(NS(hf_config=model), resources)
+            assert scheduler.schedule_stream.cuda_stream != stream.cuda_stream
             assert pages._pipeline_index.forward_stream is stream
             assert not hasattr(scheduler, "ps")
             assert scheduler._kvcached_coordinate_ranks
             interfaces.set_pipeline_release_barrier(torch.cuda.current_stream().synchronize)
+            if storage == "fp4":
+                _check_mapped_fp4_page(pages, pool.full_kv_pool, capacity * 3 // (4 * 64))
         finally:
             interfaces.shutdown_kvcached()
 
 
+def _check_mapped_fp4_page(pages, full, page):
+    import torch
+
+    index = pages._pipeline_index
+    tiles = index._pages([page])
+    missing = index.leases.missing_physical_pages(tiles)
+    row = page * 64
+    arena = index.storage
+    for scale in (full.k_scale_buffer[0], full.v_scale_buffer[0]):
+        offset = scale[row].data_ptr() - arena.raw_pages.data_ptr()
+        assert offset // arena.physical in missing
+    assert pages.kvcached_allocator.alloc_exact([page]) == [page]
+    try:
+        assert not index.leases.missing_physical_pages(tiles)
+        # This placement uses four index tiles and one tile per scale plane.
+        # Each newly mapped physical page still has only one full KV owner.
+        owners, _ = arena.shrink_geometry(index.leases)
+        assert missing and all(owners[physical] == 1 for physical in missing)
+        loc = torch.tensor([row], device="cuda", dtype=torch.int64)
+        k = torch.full((1, 1, 256), 6.0, device="cuda", dtype=torch.float16)
+        v = -k
+        kb, vb = full.k_buffer[0], full.v_buffer[0]
+        ks, vs = full.k_scale_buffer[0], full.v_scale_buffer[0]
+        if torch.cuda.get_device_capability() >= (8, 9):
+            full.quant_method.quantize_and_store(kb, vb, ks, vs, loc, k, v)
+        else:
+            # Turing cannot compile the writer's fp8e4nv conversion. Exercise
+            # the same mapped rows with packed +/-6 and the E4M3 encoding of 1.
+            kb[row].fill_(0x77)
+            vb[row].fill_(0xFF)
+            ks[row].fill_(0x38)
+            vs[row].fill_(0x38)
+        for codes, scales, original in ((kb, ks, k), (vb, vs, v)):
+            restored = full.quant_method.dequantize_kv_tensor(codes[row:row + 1], scales[row:row + 1], 0, k.dtype)
+            torch.testing.assert_close(restored, original)
+    finally:
+        torch.cuda.synchronize()
+        pages.kvcached_allocator.free([page])
+    assert index.leases.missing_physical_pages(tiles)
+
+
 if __name__ == "__main__":
-    _start()
+    _start(sys.argv[1] if len(sys.argv) > 1 else "bf16")
