@@ -77,11 +77,9 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
     "(ENABLE_KVCACHED=false) for disaggregation.")
 _INTERLEAVED_KV_COPY_MAX_LOCS = 64
 
-# Version ranges for SGLang support
-# All supported versions. Autopatch leaves any other SGLang unpatched, so
-# raise the upper bound when a new release is supported. "<X.dev0" also keeps
-# out pre-release builds of X.
-SGLANG_ALL_RANGE = ">=0.5.13,<1.0.1.dev0"
+# SGLang jumped from 0.5.23 to 1.0.0. Keep the release windows separate so
+# intermediate source builds never pick up the shared patches by accident.
+SGLANG_ALL_RANGE = "stable,>=0.5.13,<0.5.24 || stable,>=1.0.0,<1.0.1"
 
 logger = get_kvcached_logger()
 
