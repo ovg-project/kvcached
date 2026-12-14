@@ -53,8 +53,8 @@ class RankCoordinator:
         ps = getattr(scheduler, "ps", None)
         self.tp_size = int(getattr(self.group, "world_size", getattr(ps, "tp_size", 1)))
         self.tp_rank = int(getattr(self.group, "rank_in_group", 0))
-        self.pp_size = int(getattr(ps, "pp_size", 1))
         pp_group = getattr(scheduler, "pp_group", None)
+        self.pp_size = int(getattr(ps, "pp_size", getattr(pp_group, "world_size", 1)))
         self.pp_rank = int(getattr(pp_group, "rank_in_group", 0))
         self.pp_cpu_group = getattr(pp_group, "cpu_group", None)
         if self.pp_size > 1 and (

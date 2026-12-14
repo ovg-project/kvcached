@@ -73,6 +73,13 @@ def test_supported_configuration(runtime):
     assert config.rank_coordination_fallback_reason() is None
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_published_dp_attention_flag(runtime, enabled):
+    del runtime["parallel"].enable_dp_attention
+    runtime["parallel"].attn_dp_enabled = enabled
+    assert config.rank_coordination_fallback_reason() == ("DP attention is enabled" if enabled else None)
+
+
 @pytest.mark.parametrize("delay,limit", [(None, None), (0, None), (1, None), (8, 1)])
 def test_disabled_slot_delay_preserves_supported_configuration(runtime, delay, limit):
     runtime["schedule"].min_free_slots_delay = delay
@@ -177,7 +184,6 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
     monkeypatch.setattr(importlib.metadata, "version", metadata)
     monkeypatch.setenv("ENABLE_KVCACHED", "1")
     monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
-    monkeypatch.setattr(autopatch, "SGLANG_ALL_RANGE", ">=0.5.13,<=1.0.0")
     monkeypatch.setattr(autopatch.PatchManager, "apply_all_patches", lambda self: {})
     register, install = Mock(), Mock()
     monkeypatch.setattr(autopatch, "when_imported", register)
