@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+QSA_PREVIEW_VERSION = "0.5.24.dev1+gcd1dc28"
+
 
 def supports_qsa() -> bool:
     """Qwen4 QSA has a narrower release set than the engine integration."""
@@ -15,7 +17,7 @@ def supports_qsa() -> bool:
     if not detected:
         return False
     version = Version(detected)
-    return version in (Version("0.5.20"), Version("0.5.24.dev1+gcd1dc28")) or version.public == "1.0.0"
+    return version in (Version("0.5.20"), Version(QSA_PREVIEW_VERSION)) or version.public == "1.0.0"
 
 
 def rank_coordination_fallback_reason() -> str | None:
