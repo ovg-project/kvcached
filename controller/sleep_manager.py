@@ -32,6 +32,11 @@ class SleepConfig:
     manual_sleep_hold_seconds: Optional[int] = None
     vllm_sleep_mode: str = "abort"
     vllm_sleep_timeout_seconds: float = 30
+    # Return the PyTorch allocator cache of awake vLLM models once they have
+    # been idle this long (issue #713). Off by default: if a neighbor takes
+    # the memory, the model's next burst can fail to allocate.
+    idle_empty_cache_enabled: bool = False
+    idle_empty_cache_seconds: float = 30
     vllm_models_config: Dict[str, Dict[
         str,
         str]] = None  # model_name -> {"host": "localhost", "port": "8000"}
@@ -46,6 +51,9 @@ class SleepConfig:
         if (not math.isfinite(self.vllm_sleep_timeout_seconds)
                 or self.vllm_sleep_timeout_seconds <= 0):
             raise ValueError("vllm_sleep_timeout_seconds must be finite and positive")
+        if (not math.isfinite(self.idle_empty_cache_seconds)
+                or self.idle_empty_cache_seconds <= 0):
+            raise ValueError("idle_empty_cache_seconds must be finite and positive")
         if self.vllm_models_config is None:
             self.vllm_models_config = {}
         if self.sglang_models_config is None:
@@ -70,6 +78,9 @@ class SleepManager:
         self._sleep_transitions: Set[str] = set()
         self._running = False
         self._monitor_task: Optional[asyncio.Task] = None
+        self._empty_cache_task: Optional[asyncio.Task] = None
+        # model_name -> last_activity_time of the idle period already handled
+        self._cache_emptied_for: Dict[str, float] = {}
         # Initialize default vLLM models config if not provided
         if self.config.vllm_models_config is None:
             self.config.vllm_models_config = {}
@@ -83,19 +94,23 @@ class SleepManager:
         if self.config.auto_sleep_enabled:
             self._monitor_task = asyncio.create_task(
                 self._monitor_idle_models())
+        if self.config.idle_empty_cache_enabled:
+            self._empty_cache_task = asyncio.create_task(
+                self._monitor_idle_cache())
         logger.info(
-            f"Sleep manager started (auto_sleep: {self.config.auto_sleep_enabled})"
-        )
+            f"Sleep manager started (auto_sleep: {self.config.auto_sleep_enabled}, "
+            f"idle_empty_cache: {self.config.idle_empty_cache_enabled})")
 
     async def stop(self):
         """Stop the sleep manager"""
         self._running = False
-        if self._monitor_task:
-            self._monitor_task.cancel()
-            try:
-                await self._monitor_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._monitor_task, self._empty_cache_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         logger.info("Sleep manager stopped")
 
     async def put_model_to_sleep(self,
@@ -364,6 +379,73 @@ class SleepManager:
                 logger.error(f"Error in sleep monitor: {e}")
                 await asyncio.sleep(30)  # Wait before retrying
 
+    def get_empty_cache_candidates(self) -> List[str]:
+        """Awake vLLM models idle long enough whose cache this idle period
+        has not emptied yet."""
+        if self.traffic_monitor is None:
+            return []
+        candidates = []
+        for model_name in self.config.vllm_models_config:
+            if self.is_model_sleeping_or_transitioning(model_name):
+                continue
+            stats = self.traffic_monitor.get_model_stats(model_name)
+            # No routed traffic yet means no burst cache to return.
+            if stats is None or stats.last_activity_time == 0:
+                continue
+            if not stats.is_idle(self.config.idle_empty_cache_seconds):
+                continue
+            if self._cache_emptied_for.get(
+                    model_name) == stats.last_activity_time:
+                continue
+            candidates.append(model_name)
+        return candidates
+
+    async def empty_idle_model_cache(self, model_name: str) -> bool:
+        """Ask an idle vLLM model to return its PyTorch allocator cache.
+
+        Runs once per idle period: new traffic moves last_activity_time and
+        makes the model a candidate again. A failed call is not retried until
+        then, so a model without the kvcached worker patch logs one error per
+        idle period instead of one per check.
+        """
+        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+            if self.is_model_sleeping(model_name):
+                return False
+            stats = (self.traffic_monitor.get_model_stats(model_name)
+                     if self.traffic_monitor is not None else None)
+            if stats is None or not stats.is_idle(
+                    self.config.idle_empty_cache_seconds):
+                return False
+            self._cache_emptied_for[model_name] = stats.last_activity_time
+
+            model_config = self.config.vllm_models_config[model_name]
+            results = await self._call_vllm_empty_cache_api(
+                model_config.get("host", "localhost"),
+                model_config.get("port", "8000"))
+            if results is None:
+                return False
+            freed = sum(
+                r.get("reserved_before_bytes", 0) -
+                r.get("reserved_after_bytes", 0) for r in results
+                if isinstance(r, dict))
+            logger.info(f"Emptied the PyTorch cache of idle model "
+                        f"{model_name}: returned {freed / 2**30:.2f} GiB "
+                        f"across {len(results)} worker(s)")
+            return True
+
+    async def _monitor_idle_cache(self):
+        """Background task that empties the cache of idle vLLM models."""
+        interval = min(self.config.idle_empty_cache_seconds, 5.0)
+        while self._running:
+            try:
+                await asyncio.sleep(interval)
+                for model_name in self.get_empty_cache_candidates():
+                    await self.empty_idle_model_cache(model_name)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in idle cache monitor: {e}")
+
     def manual_sleep_remaining(self, model_name: str) -> float:
         """Seconds request traffic must still leave this model asleep.
 
@@ -445,6 +527,32 @@ class SleepManager:
         except Exception as e:
             logger.error(f"Error calling vLLM sleep API at {url}: {e}")
             return False
+
+    async def _call_vllm_empty_cache_api(self, host: str,
+                                         port: str) -> Optional[List]:
+        """Run Worker.kvcached_empty_cache on every worker of a vLLM model.
+
+        The method is added by kvcached's vLLM autopatch. /collective_rpc,
+        like /sleep, needs VLLM_SERVER_DEV_MODE=1. Returns one result per
+        worker, or None on failure.
+        """
+        url = f"http://{host}:{port}/collective_rpc"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                        url,
+                        json={"method": "kvcached_empty_cache"},
+                        timeout=aiohttp.ClientTimeout(total=30)) as response:
+                    if response.status != 200:
+                        logger.error(
+                            f"vLLM collective_rpc returned status {response.status}: {await response.text()}"
+                        )
+                        return None
+                    body = await response.json()
+                    return body.get("results", [])
+        except Exception as e:
+            logger.error(f"Error calling vLLM collective_rpc at {url}: {e}")
+            return None
 
     async def _call_vllm_wakeup_api(self, host: str, port: str) -> bool:
         """Call vLLM's wake_up API endpoint"""
