@@ -470,16 +470,16 @@ def _evict_radix_cache_page_aware(
         # FullComponent may already have cached the original bound priority.
         has_callback = full is not None and hasattr(full, "session_ref_eviction_strategy")
         callback = getattr(full, "session_ref_eviction_strategy", None)
-        if full is not None and has_callback:
-            full.session_ref_eviction_strategy = tree.eviction_strategy.get_priority
+        if has_callback:
+            setattr(full, "session_ref_eviction_strategy", tree.eviction_strategy.get_priority)
         try:
             result = radix_cache.evict(
                 replace(params, num_tokens=token_count, mamba_num=0, **empty_windows)
             )
         finally:
             tree.eviction_strategy = original_strategy
-            if full is not None and has_callback:
-                full.session_ref_eviction_strategy = callback
+            if has_callback:
+                setattr(full, "session_ref_eviction_strategy", callback)
         if result is not None and result.num_tokens_evicted != token_count:
             raise RuntimeError("SGLang radix eviction did not honor the exact selected-node budget")
         return result
