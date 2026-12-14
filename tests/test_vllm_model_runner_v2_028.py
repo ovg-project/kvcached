@@ -202,7 +202,8 @@ def test_version_guard_leaves_other_runners_untouched(monkeypatch, version):
     ("0.30.0", ["model_runner_v2", "kv_layout_v2"]),
     ("0.31.0", ["model_runner_v2", "kv_layout_v2"]),
     ("0.32.0", ["model_runner_v2", "kv_layout_v2"]),
-    ("0.33.0", []),
+    ("0.33.0", ["model_runner_v2", "kv_layout_v2"]),
+    ("0.34.0", []),
 ])
 def test_autopatch_routes_v2_versions_without_overlap(monkeypatch, version, expected):
     import wrapt.importer
@@ -233,7 +234,7 @@ def test_autopatch_routes_v2_versions_without_overlap(monkeypatch, version, expe
     ]
     assert selected == expected
     assert any(patch.patch_name == "gpu_worker" and VersionRange(range_spec).contains(version)
-               for patch, range_spec in registered) == (version != "0.33.0")
+               for patch, range_spec in registered) == (version != "0.34.0")
 
 
 def test_worker_registration_uses_actual_tp_pp_and_device(monkeypatch):
