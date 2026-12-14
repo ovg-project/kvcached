@@ -349,7 +349,10 @@ def test_dsv4_storage_uses_native_factory_capability(monkeypatch, version):
     assert module.DeepSeekV4TokenToKVPool is not original
 
 
-@pytest.mark.parametrize("mode", ["v4", "v41", "request_window", "missing_geometry", "c2"])
+@pytest.mark.parametrize("mode", [
+    "v4", "v41", "request_window", "missing_geometry", "c2",
+    "window_target", "window_draft", "direct_swa_draft",
+])
 def test_dsv4_layout_geometry_matches_logical_padding(monkeypatch, mode):
     interfaces, patches, _ = _load_modules(monkeypatch)
     module = _make_dsv4_module()
@@ -403,6 +406,30 @@ def test_dsv4_layout_geometry_matches_logical_padding(monkeypatch, mode):
     top_cls = module.DeepSeekV4TokenToKVPool
     top_cls.needs_paged_swa_allocator = mode != "request_window"
     top_cls.compression_ratios = (0, 2, 4) if mode == "c2" else (0, 4, 128)
+    if mode in ("window_target", "window_draft", "direct_swa_draft"):
+        pool = top_cls.__new__(top_cls)
+        pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
+        pool._kvcached_dsv4_native_reason = None
+        target = types.SimpleNamespace(swa_kv_pool=None, request_window=object())
+        shared = types.SimpleNamespace(get_kvcache=lambda: target, page_size=256, size_full=8192)
+        if mode == "window_target":
+            pool.swa_kv_pool = None  # Set before the native window's state factory runs.
+        elif mode == "direct_swa_draft":
+            target.request_window = None
+            target.swa_kv_pool = types.SimpleNamespace(size=512, page_size=64)
+        ctx = (False, None) if mode == "window_target" else (True, shared)
+        token = patches._dsv4_pool_context.set(ctx)
+        try:
+            result = pool._make_kv_pool(
+                size=512, page_size=64 if mode == "direct_swa_draft" else 256,
+                global_page_size=256, dtype=object(), layer_num=1, device="cuda:0",
+                enable_memory_saver=False, kv_layout=layout,
+            )
+        finally:
+            patches._dsv4_pool_context.reset(token)
+        assert type(result) is LayoutPool
+        assert not allocations
+        return
     pool = top_cls()
     pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
     compressed = pool._make_kv_pool(

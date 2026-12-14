@@ -3694,11 +3694,11 @@ def _validate_dsv4_shared_draft_swa(allocator: Any, size: int, page_size: int) -
     # matching SGLang's draft mapping registration during pool construction.
     allocator = getattr(allocator, "logical_attn_allocator", allocator)
     get_kvcache = getattr(allocator, "get_kvcache", None)
-    target_swa = (
-        getattr(get_kvcache(), "swa_kv_pool", None)
-        if callable(get_kvcache) else None
-    )
+    target = get_kvcache() if callable(get_kvcache) else None
+    target_swa = getattr(target, "swa_kv_pool", None)
     if target_swa is None:
+        if getattr(target, "request_window", None) is not None:
+            return  # The native draft shares the target's logical mapping, not its window storage.
         raise KVCachedConfigError("Shared DeepSeek-V4 draft allocator has no target SWA pool")
     if (page_size != target_swa.page_size or size < target_swa.size):
         raise KVCachedConfigError(
@@ -3901,6 +3901,7 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                 )
                 needs_paged_swa = getattr(self, "needs_paged_swa_allocator", True)
                 if (not original_v4_layout or not needs_paged_swa
+                        or (layout_aware and hasattr(self, "swa_kv_pool") and self.swa_kv_pool is None)
                         or any(ratio not in (0, 4, 128)
                                for ratio in getattr(self, "compression_ratios", ()))):
                     return original_make_pool_fn(*bound.args, **bound.kwargs)
@@ -3939,6 +3940,9 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
                 ratio = global_page_size // max(1, native_page_size)
                 is_compressed_pool = (
                     ratio in (4, 128) and native_page_size * ratio == global_page_size
+                    # Native construction creates SWA first. SM120 can use
+                    # 64 physical rows per 256 logical tokens for SWA itself.
+                    and (not layout_aware or getattr(self, "swa_kv_pool", None) is not None)
                     and pool_class is original_single
                     and self.qk_nope_head_dim == 448
                     and self.qk_rope_head_dim == 64
