@@ -2137,18 +2137,32 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "ElasticMHATokenToKVPool cannot copy KV for "
                             "speculative decoding: the K/V views are neither "
                             "per-layer dense nor one dense row per token.")
-                    super()._init_kv_copy_and_warmup()
-                    if (self._kv_copy_config is not None
-                            and not self._kv_buffers_independently_contiguous()):
-                        # The kernel holds one 64-bit pointer per tile byte
-                        # per location. The native 512-byte x 128-location
-                        # tile for this wide row spills registers; 64
-                        # locations does not.
-                        self._kv_copy_config["num_locs_upper"] = min(
-                            self._kv_copy_config["num_locs_upper"],
-                            _INTERLEAVED_KV_COPY_MAX_LOCS)
-                    if legacy_copy:
-                        # The manager can remap slot zero as soon as it starts.
+                    if self._kv_buffers_independently_contiguous():
+                        super()._init_kv_copy_and_warmup()
+                    else:
+                        # The native warmup would launch the 512-byte x
+                        # 128-location tile, which spills registers for this
+                        # wide row (one 64-bit pointer per tile byte per
+                        # location); 0.5.22+ also asserts per-layer dense
+                        # views. Use the native tiling with the location tile
+                        # capped, and warm it up through the runtime move.
+                        stride_bytes = int(self.data_strides[0].item())
+                        tile = (512 if stride_bytes >= 8192 else
+                                256 if stride_bytes >= 4096 else 128)
+                        self._kv_copy_config = {
+                            "bytes_per_tile": tile,
+                            "byte_tiles": -(-stride_bytes // tile),
+                            "num_warps": 8 if tile == 512 else 4,
+                            "num_locs_upper": _INTERLEAVED_KV_COPY_MAX_LOCS,
+                        }
+                        dummy_loc = torch.zeros(
+                            _INTERLEAVED_KV_COPY_MAX_LOCS,
+                            dtype=torch.int64, device=self.device)
+                        self.move_kv_cache(dummy_loc, dummy_loc)
+                    if self.layer_num > 0:
+                        # The warmup copies slot zero, which the manager's
+                        # background initializer can remap as soon as it
+                        # starts.
                         torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
 
                 if has_buffer_seam:

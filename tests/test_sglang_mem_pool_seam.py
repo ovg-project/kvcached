@@ -23,7 +23,7 @@ new spelling on every call.
 
 import sys
 import types
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import pytest
 import torch
@@ -74,9 +74,16 @@ def _reference_move(k_buffers, v_buffers, tgt_loc, src_loc):
     return k_out, v_out
 
 
+# Pool events in order: ("launch", num_locs_upper) per copy-kernel launch,
+# "synchronize" per stream sync, "manager" when the kvcached manager is
+# created.
+_EVENTS: List[Any] = []
+
+
 def _make_elastic_env(monkeypatch, interleaved):
     """Stub the kvcached interfaces module and allow cpu-device pools."""
     calls: Dict[str, Any] = {}
+    _EVENTS.clear()
     stub: Any = types.ModuleType("kvcached.integration.sglang.interfaces")
 
     def init_kvcached(**kwargs):
@@ -118,6 +125,7 @@ def _make_elastic_env(monkeypatch, interleaved):
 
     def get_kv_cache_manager(*args, **kwargs):
         calls["get_kv_cache_manager"] = (args, kwargs)
+        _EVENTS.append("manager")
         return object()
 
     stub.init_kvcached = init_kvcached
@@ -136,6 +144,9 @@ def _make_elastic_env(monkeypatch, interleaved):
     monkeypatch.setattr(
         patches, "_is_supported_gpu_device", lambda device: True
     )
+    stream = types.SimpleNamespace(
+        synchronize=lambda: _EVENTS.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     return calls
 
 
@@ -265,6 +276,7 @@ class SeamMHATokenToKVPool:
             "num_locs_upper": 128 if bytes_per_tile >= 512 else 256,
         }
         self.native_warmup_calls += 1
+        _EVENTS.append(("launch", self._kv_copy_config["num_locs_upper"]))
         dummy = torch.zeros(1, dtype=torch.int64)
         _emulate_copy_all_layer_kv_cache(
             [*self.k_buffer, *self.v_buffer], self.data_ptrs,
@@ -289,6 +301,12 @@ class SeamMHATokenToKVPool:
             "KV copy not initialized. Set enable_kv_cache_copy=True "
             "in __init__")
         self.native_kernel_moves += 1
+        # Same chunking as native: one launch per num_locs_upper locations,
+        # each specialized on the next power of two.
+        cap = self._kv_copy_config["num_locs_upper"]
+        for start in range(0, tgt_loc.numel(), cap):
+            n = min(cap, tgt_loc.numel() - start)
+            _EVENTS.append(("launch", 1 << (n - 1).bit_length()))
         _emulate_copy_all_layer_kv_cache(
             [*self.k_buffer, *self.v_buffer], self.data_ptrs,
             self.data_strides, tgt_loc, src_loc)
@@ -478,32 +496,23 @@ def test_pre_seam_layout_rejects_non_nhd_layouts(elastic_env):
 
 @pytest.mark.parametrize("pool_cls", [
     PreSeamMHATokenToKVPool, PreSeamMoveHookMHATokenToKVPool,
+    SeamMHATokenToKVPool,
 ])
 @pytest.mark.parametrize("interleaved", [False, True], ids=["per-layer", "interleaved"])
-def test_pre_seam_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved):
+def test_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved):
     _make_elastic_env(monkeypatch, interleaved)
-    copy_setup = []
-    native_warmup = pool_cls._init_kv_copy_and_warmup
-    interfaces: Any = sys.modules["kvcached.integration.sglang.interfaces"]
-    get_manager = interfaces.get_kv_cache_manager
-
-    def warmup(pool):
-        copy_setup.append("warmup")
-        native_warmup(pool)
-
-    def create_manager(*args, **kwargs):
-        copy_setup.append("manager")
-        return get_manager(*args, **kwargs)
-
-    stream = types.SimpleNamespace(synchronize=lambda: copy_setup.append("synchronize"))
-    monkeypatch.setattr(pool_cls, "_init_kv_copy_and_warmup", warmup)
-    monkeypatch.setattr(interfaces, "get_kv_cache_manager", create_manager)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     module = _inject_mha(pool_cls)
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
-    assert copy_setup == ["warmup", "synchronize", "manager"]
+    # The warmup copies slot 0, which the manager can remap as soon as it
+    # starts, so the stream must drain first. The interleaved warmup
+    # launches the capped tile that runtime moves use; this row would get
+    # the native 256-location tile.
+    upper = 64 if interleaved else 256
+    assert _EVENTS == [("launch", upper), "synchronize", "manager"]
+    assert pool._kv_copy_config["num_locs_upper"] == upper
+    _EVENTS.clear()
 
     buffers = [*pool.k_buffer, *pool.v_buffer]
     for layer, buf in enumerate(buffers):
@@ -516,13 +525,14 @@ def test_pre_seam_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved
 
     for buf, expected in zip(buffers, [*expected_k, *expected_v]):
         torch.testing.assert_close(buf, expected)
-    assert pool.native_warmup_calls == pool.native_kernel_moves == 1
+    assert _EVENTS == [("launch", 2)]
     if interleaved:
         assert len(pool.data_ptrs) == 1
         assert not hasattr(pool, "k_data_ptrs")
 
-    with pytest.raises(ValueError, match="move_kv_cache src_loc"):
-        pool.move_kv_cache(tgt[:1], torch.tensor([-1]))
+    if pool_cls is not SeamMHATokenToKVPool:
+        with pytest.raises(ValueError, match="move_kv_cache src_loc"):
+            pool.move_kv_cache(tgt[:1], torch.tensor([-1]))
 
 
 def test_native_stride_formula_corrupts_interleaved_copy():
@@ -595,7 +605,9 @@ def test_seam_interleaved_pool_publishes_one_row_table(
     for attr in ("k_data_ptrs", "v_data_ptrs"):
         assert not hasattr(pool, attr)
     assert pool._kv_copy_config["num_locs_upper"] == 64
-    assert pool.native_warmup_calls == 1
+    # The native warmup would launch the 256-location tile for this row.
+    assert pool.native_warmup_calls == 0
+    assert _EVENTS[0] == ("launch", 64)
     # The layout-independent part of the tail still ran.
     assert pool._kv_buffer_descs == [
         tuple(t.shape) for t in (*elastic_k, *elastic_v)
@@ -615,6 +627,7 @@ def test_seam_interleaved_move_kv_cache_matches_reference(
     tgt = torch.tensor([6, 1], dtype=torch.int64)
     expected_k, expected_v = _reference_move(pool.k_buffer, pool.v_buffer,
                                              tgt, src)
+    _EVENTS.clear()
 
     pool.move_kv_cache(tgt, src)
 
@@ -625,7 +638,7 @@ def test_seam_interleaved_move_kv_cache_matches_reference(
     untouched = [t for t in range(big.shape[0]) if t not in (1, 6)]
     assert torch.equal(big[untouched], before[untouched])
     # One kernel launch moved every layer.
-    assert pool.native_kernel_moves == 1
+    assert _EVENTS == [("launch", 2)]
 
 
 def test_seam_unrecognized_views_refuse_kv_copy(monkeypatch):
