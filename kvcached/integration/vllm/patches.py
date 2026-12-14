@@ -411,9 +411,9 @@ def _reshape_mamba_contiguous(
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-VLLM_ALL_RANGE = ">=0.20.0,<0.34.0.dev0"
+VLLM_ALL_RANGE = ">=0.20.0,<0.35.0.dev0"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
-VLLM_MRV2_RANGE = ">=0.29.0,<0.34.0.dev0"  # MRV2/native-cache adapter compatibility window
+VLLM_MRV2_RANGE = ">=0.29.0,<0.35.0.dev0"  # MRV2/native-cache adapter compatibility window
 
 
 def _uses_packed_attention_kv() -> bool:
@@ -655,7 +655,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         native_kv_events = bool(
             self.detected_version
-            and VersionRange(">=0.30.0,<0.34.0.dev0").contains(self.detected_version)
+            and VersionRange(">=0.30.0,<0.35.0.dev0").contains(self.detected_version)
         )
 
         class ElasticBlockPool(BlockPool):  # type: ignore
@@ -689,7 +689,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 if enable_kv_cache_events and not native_kv_events:
                     raise KVCachedConfigError(
-                        "Elastic KV cache events require vLLM 0.30.x through 0.33.x")
+                        "Elastic KV cache events require vLLM 0.30.x through 0.34.x")
 
                 self.num_gpu_blocks = num_gpu_blocks
                 self._qsa_allocatable_blocks = (
@@ -1073,6 +1073,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self,
                 ordered_blocks: Iterable[KVCacheBlock],
                 prepend: bool = False,
+                *, evict_first: bool = False,
             ) -> None:
                 # vLLM >= 0.23 passes ``prepend`` to put freed blocks at the
                 # front of its free queue for reuse priority. kvcached has no
@@ -1090,6 +1091,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     return
 
                 uncached_to_free: list[int] = []
+                priority_ids: list[int] = []
                 for block in ordered_blocks:
                     if block is None or getattr(block, "is_null", False):
                         continue
@@ -1098,12 +1100,16 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         if block.block_id in self._block_id_to_key:
                             # Cached block: retain for cross-request reuse
                             self._evictable_blocks[block.block_id] = block
+                            if evict_first:
+                                priority_ids.append(block.block_id)
                             if self._page_eviction is not None:
                                 self._page_eviction.add(block.block_id)
                         else:
                             # Uncached block (e.g. partial): free immediately
                             block.reset_hash()
                             uncached_to_free.append(block.block_id)
+                for block_id in reversed(priority_ids):
+                    self._evictable_blocks.move_to_end(block_id, last=False)
                 if uncached_to_free:
                     self._free_block_ids(uncached_to_free)
 
@@ -1195,7 +1201,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.34.0.dev0").contains(self.detected_version):
+        if self.detected_version and VersionRange(">=0.26.0,<0.35.0.dev0").contains(self.detected_version):
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
@@ -1264,6 +1270,17 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 return release(self, *args, **kwargs)
 
             setattr(EngineCore, "release_kv_cache_memory", release_kv_cache_memory)
+
+        engine_proc = getattr(engine_mod, "EngineCoreProc", None)
+        prepare = getattr(engine_proc, "checkpoint_prepare", None)
+        if prepare is not None:
+            @wraps(prepare)
+            def checkpoint_prepare(self, *args, **kwargs):
+                if enable_kvcached():
+                    return "Checkpoint preparation is not supported with elastic KV backing"
+                return prepare(self, *args, **kwargs)
+
+            setattr(engine_proc, "checkpoint_prepare", checkpoint_prepare)
 
         if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
             scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
@@ -1351,7 +1368,8 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                             f"kvcached has no runner adapter for vLLM {detected_version}; "
                             "use a supported engine version or disable kvcached"
                         )
-                    if not vllm_config.use_v2_model_runner:
+                    if (VersionRange("<0.34.0.dev0").contains(detected_version)
+                            and not vllm_config.use_v2_model_runner):
                         raise KVCachedConfigError(
                             f"kvcached on vLLM {detected_version} requires Model Runner V2, "
                             "but this configuration falls back to the V1 runner; "
@@ -3046,6 +3064,7 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
         use_dp_profile_inputs = hasattr(Worker, "randomize_dummy_inputs")
         profile_with_config = VersionRange(">=0.32.0.dev0").contains(self.detected_version or "0")
         encoder_graphs_supported = VersionRange(">=0.33.0.dev0").contains(self.detected_version or "0")
+        runner_selects_graphs = VersionRange(">=0.34.0.dev0").contains(self.detected_version or "0")
 
         @torch.inference_mode()
         def _patched_determine_available_memory(
@@ -3106,7 +3125,12 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                 )
             # Complete the normal profile before creating temporary graph
             # caches. Keep graph initialization but exclude it from that peak.
-            if _should_profile_cudagraph_memory(self, encoder_graphs_supported):
+            if runner_selects_graphs:
+                profile_graphs = (gpuworker_mod.current_platform.is_cuda_alike()
+                                  and gpuworker_mod.envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS)
+            else:
+                profile_graphs = _should_profile_cudagraph_memory(self, encoder_graphs_supported)
+            if profile_graphs:
                 cudagraph_memory_estimate = int(
                     self.model_runner.profile_cudagraph_memory()
                 )
@@ -3620,7 +3644,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
         logger = self.logger
 
         repair_native_retry = self.detected_version is not None and VersionRange(
-            ">=0.28.0,<0.34.0.dev0").contains(self.detected_version)
+            ">=0.28.0,<0.35.0.dev0").contains(self.detected_version)
 
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():

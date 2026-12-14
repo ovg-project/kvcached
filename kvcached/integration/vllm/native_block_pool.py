@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
+from weakref import ref
 
 
 class NativeBlockPoolMixin:
@@ -31,7 +32,13 @@ class NativeBlockPoolMixin:
         self._native_block_pool = BlockPool
         self.blocks = self.kv_block_pool
         self.enable_caching = self.enable_prefix_cache
-        self.cached_block_hash_to_block = BlockHashToBlockMap()
+        if hasattr(BlockHashToBlockMap, "clear"):  # vLLM 0.34 stores block IDs
+            self._weak_self = ref(self)
+            for block in self.blocks:
+                block.pool = self._weak_self
+            self.cached_block_hash_to_block = BlockHashToBlockMap(self.blocks)
+        else:
+            self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block: dict[int, set[Any]] = {}
         self.metrics_collector = None
         # vLLM 0.30 native methods read these; kvcached never pins blocks.
@@ -110,10 +117,28 @@ class NativeBlockPoolMixin:
             if self.enable_prefix_cache:
                 self._remove_evictable(block.block_id)
 
-    def free_blocks(self, ordered_blocks: Iterable[Any], prepend: bool = False) -> None:
+    def _owned_blocks(self, blocks: Iterable[Any], evict_first: bool) -> Iterable[Any]:
+        foreign: dict[Any, list[Any]] = {}
+        for block in blocks:
+            if block.is_null:
+                continue
+            if block.pool is None or block.pool is self._weak_self:
+                yield block
+            else:
+                owner = block.pool()
+                if owner is not None:
+                    foreign.setdefault(owner, []).append(block)
+        for owner, deferred in foreign.items():
+            owner.free_blocks(deferred, evict_first=evict_first)
+
+    def free_blocks(self, ordered_blocks: Iterable[Any], prepend: bool = False, *,
+                    evict_first: bool = False) -> None:
+        if hasattr(self, "_weak_self"):
+            evict_first = evict_first or prepend  # second positional argument in vLLM 0.34
+            ordered_blocks = self._owned_blocks(ordered_blocks, evict_first)
         if self.enable_prefix_cache:
             # Retains the existing LRU/page-aware policy, including cache caps.
-            return super().free_blocks(ordered_blocks, prepend=prepend)  # type: ignore[misc]
+            return super().free_blocks(ordered_blocks, prepend=prepend, evict_first=evict_first)  # type: ignore[misc]
 
         # A retained copy endpoint must stay mapped until its last reference,
         # even when prefix caching is disabled. The older path frees immediately.
@@ -136,7 +161,10 @@ class NativeBlockPoolMixin:
             if any(block.ref_cnt > 0 for block in self.blocks if not block.is_null):
                 return False
             self._evict_blocks_from_pool(len(self._evictable_blocks))
-            self.cached_block_hash_to_block = type(self.cached_block_hash_to_block)()
+            if hasattr(self.cached_block_hash_to_block, "clear"):
+                self.cached_block_hash_to_block.clear()
+            else:
+                self.cached_block_hash_to_block = type(self.cached_block_hash_to_block)()
             self.cached_block_hashes_by_block.clear()
             self._block_id_to_key.clear()
             self._cached_blocks.clear()
