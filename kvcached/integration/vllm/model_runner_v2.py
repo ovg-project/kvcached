@@ -33,11 +33,21 @@ _pipeline_dsa_strides: ContextVar[dict[tuple[int, int], tuple[int, int]] | None]
 _pipeline_engine: ContextVar[Any] = ContextVar("kvcached_pipeline_engine")
 
 
+def _get_worker_total_memory_bytes(worker: Any) -> int:
+    """Read device geometry without using mutable whole-device free memory."""
+    import torch
+
+    try:
+        properties = torch.cuda.get_device_properties(worker.device)
+        return int(properties.total_memory)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return int(torch.cuda.mem_get_info()[1])
+
+
 def _worker_dsa_memory(worker):
     import time
 
     from kvcached import vmm_ops
-    from kvcached.integration.vllm.patches import _get_worker_total_memory_bytes
 
     deadline = time.monotonic() + 10.0
     delay = 0.002

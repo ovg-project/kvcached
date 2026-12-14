@@ -47,6 +47,7 @@ struct InstanceControl {
   uint64_t min_bytes = 0;
   int64_t priority = 0;
   uint64_t headroom_bytes = 0;
+  bool allow_running_reclaim = true;
   // The part of the instance's posted demand its headroom does not cover,
   // and the free bytes higher priorities keep from it on this GPU.
   uint64_t shortfall_bytes = 0;
@@ -68,8 +69,6 @@ struct InstanceControl {
   // What the instance can still be granted on this GPU: free memory above
   // its watermark, within its max.
   uint64_t available_bytes = 0;
-  int64_t signed_available_bytes =
-      0; // Includes debt below the grant watermark or instance limit.
 };
 
 // What an instance should release now, by tier: pre-mapped pages, prefix
@@ -113,6 +112,7 @@ struct ControlUpdate {
   std::optional<int64_t> priority;
   std::optional<uint64_t> headroom_bytes;
   std::optional<int64_t> retention_tokens = {};
+  std::optional<bool> allow_running_reclaim = {};
 };
 
 struct BudgetSnapshot {
@@ -120,8 +120,6 @@ struct BudgetSnapshot {
   uint64_t charged_bytes = 0;
   uint64_t instance_charged_bytes = 0;
   uint64_t instance_limit_bytes = UINT64_MAX;
-  uint64_t instance_minimum_bytes = 0;
-  uint64_t pool_minimum_bytes = 0;
   // Free bytes that higher-priority instances keep from this one: the sum of
   // max(headroom, demand) over them. Grants and forecasts stop above it.
   uint64_t watermark_bytes = 0;
@@ -241,8 +239,7 @@ public:
   // Execution reports use limit_revision, not the all-controls revision.
   bool acknowledge_control(size_t slot, uint64_t revision);
   bool fail_control(const std::string &instance, size_t slot, uint64_t owner,
-                    uint64_t generation, uint64_t revision,
-                    bool retained_quota = false);
+                    uint64_t generation, uint64_t revision);
   // The instance's demand on this GPU: the new memory its last scheduling
   // step needed beyond the pool's free blocks, as a forecast of the next
   // step. A level that each step overwrites; 0 clears it, and it goes away

@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 // SPDX-License-Identifier: Apache-2.0
 #include "gpu_budget.hpp"
-#include "math_utils.hpp"
-#include "transaction_error.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +22,7 @@
 
 namespace kvcached {
 namespace {
-constexpr uint64_t kMagic = 0x4b56425544473131ULL;
+constexpr uint64_t kMagic = 0x4b56425544473132ULL;
 constexpr size_t kInstances = 128;
 constexpr size_t kPools = 1024;
 constexpr size_t kName = 192;
@@ -51,33 +49,6 @@ std::runtime_error system_error(const char *operation) {
   return std::runtime_error(std::string(operation) + ": " +
                             std::strerror(errno));
 }
-[[noreturn]] void ledger_path_error(const char *operation) {
-  if (errno == ENOENT || errno == ENOTDIR)
-    throw StateConsistencyError("KV control instance is not running");
-  if (errno == ELOOP || errno == EISDIR)
-    throw StateConsistencyError("KV budget segment was replaced");
-  throw system_error(operation);
-}
-
-void verify_ledger_path(int fd, const std::string &path) {
-  struct stat held{}, current{};
-  if (fstat(fd, &held) < 0)
-    throw system_error("stat open KV budget");
-  if (lstat(path.c_str(), &current) < 0)
-    ledger_path_error("stat KV budget path");
-  if (held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
-      !S_ISREG(current.st_mode))
-    throw StateConsistencyError("KV budget segment was replaced");
-}
-
-void verify_calibration_lease(int budget_fd, int calibration_fd) {
-  struct stat held{}, selected{};
-  if (fstat(budget_fd, &held) < 0 || fstat(calibration_fd, &selected) < 0)
-    throw system_error("stat KV budget calibration lease");
-  if (held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
-    throw StateConsistencyError("KV budget calibration segment was replaced");
-}
-
 int lease(int fd, short type, bool wait, off_t start = 0) {
 #ifdef F_OFD_SETLK
   struct flock lock{};
@@ -107,7 +78,7 @@ struct CalibrationLease {
   explicit CalibrationLease(const std::string &path)
       : fd(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)) {
     if (fd < 0)
-      ledger_path_error("open calibration lease");
+      throw system_error("open calibration lease");
   }
   ~CalibrationLease() { close(fd); }
 };
@@ -211,6 +182,7 @@ struct GpuBudget::Shared {
     Observed<uint64_t> min;
     Observed<int64_t> priority;
     Observed<uint64_t> headroom;
+    Observed<uint64_t> allow_running_reclaim;
     Observed<uint64_t> demand;
     Observed<uint64_t> empty;
     Observed<uint64_t> cache;
@@ -294,11 +266,13 @@ struct GpuBudget::Locked {
     value.sync_acquire_ns_ += monotonic_ns() - started;
     if (result < 0)
       throw system_error("lock KV budget");
-    try {
-      verify_ledger_path(value.fd_, value.path_);
-    } catch (...) {
+    struct stat held{}, current{};
+    if (fstat(value.fd_, &held) < 0 ||
+        lstat(value.path_.c_str(), &current) < 0 ||
+        held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
+        !S_ISREG(current.st_mode)) {
       flock(value.fd_, LOCK_UN);
-      throw;
+      throw std::runtime_error("KV budget segment was replaced");
     }
     if (value.shared_ && value.shared_->magic == kMagic) {
       // A subsequent writer also recovers an odd sequence left by a dead
@@ -328,13 +302,13 @@ GpuBudget::GpuBudget(const std::string &path, bool observe)
     : path_(path), pid_(getpid()) {
   fd_ = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
   if (fd_ < 0)
-    ledger_path_error("open live KV control");
+    throw system_error("open live KV control");
   try {
     // Serialize with epoch initialization, then require an existing user.
     if (lease(fd_, F_WRLCK, !observe, 2) < 0)
       throw system_error("lock KV control attachment");
     if (lease(fd_, F_WRLCK, false) == 0)
-      throw StateConsistencyError("KV control instance is not running");
+      throw std::runtime_error("KV control instance is not running");
     if (errno != EAGAIN && errno != EACCES)
       throw system_error("inspect live KV control");
     if (lease(fd_, F_RDLCK, true) < 0)
@@ -557,6 +531,7 @@ size_t GpuBudget::register_pool(const std::string &instance, int64_t group,
         entry.min = startup.min_bytes;
         entry.priority = startup.priority;
         entry.headroom = startup.headroom_bytes;
+        entry.allow_running_reclaim = 1;
         entry.generation = add(shared_->next_generation, 1);
         shared_->next_generation = entry.generation;
         publish(entry.valid, 1);
@@ -605,7 +580,6 @@ BudgetSnapshot GpuBudget::snapshot_locked(size_t slot) const {
   const auto instance = shared_->pools[slot].instance;
   result.budget_bytes = shared_->budget;
   result.instance_limit_bytes = shared_->instances[instance].limit;
-  result.pool_minimum_bytes = shared_->pools[slot].minimum;
   result.watermark_bytes = watermark_locked(instance, shared_);
   result.sync_acquisitions = sync_acquisitions_;
   result.sync_contentions = sync_contentions_;
@@ -614,12 +588,9 @@ BudgetSnapshot GpuBudget::snapshot_locked(size_t slot) const {
   result.sync_dead_owner_recoveries = sync_dead_owner_recoveries_;
   for (const auto &entry : shared_->pools) {
     result.charged_bytes = add(result.charged_bytes, entry.charged);
-    if (entry.instance == instance && entry.owner != 0) {
+    if (entry.instance == instance && entry.owner != 0)
       result.instance_charged_bytes =
           add(result.instance_charged_bytes, entry.charged);
-      result.instance_minimum_bytes =
-          add(result.instance_minimum_bytes, entry.minimum);
-    }
   }
   return result;
 }
@@ -854,6 +825,8 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
       const Tier tier = step == 0 ? kEmpty : step == 1 ? kCache : kRunning;
       std::vector<size_t> victims;
       for (size_t i = 0; i < kInstances; ++i) {
+        if (tier == kRunning && !data->instances[i].allow_running_reclaim)
+          continue;
         if (detailed[i]) {
           if (left[tier][i] && priority(i) < priority(requester) &&
               std::any_of(live_pools[i].begin(), live_pools[i].end(),
@@ -1184,6 +1157,7 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
   state.min_bytes = entry.min;
   state.priority = entry.priority;
   state.headroom_bytes = entry.headroom;
+  state.allow_running_reclaim = entry.allow_running_reclaim != 0;
   state.watermark_bytes = watermark_locked(instance, data);
   const auto plan = reclaim_locked(instance, data);
   state.reclaim_bytes = plan.total();
@@ -1235,11 +1209,7 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
     }
     if (pool.failed && pool.failed_revision == entry.limit_revision) {
       ++state.failed;
-      if (pool.failed == 1 || state.failure_reason.empty()) {
-        state.failure_reason = pool.failed == 2
-                                   ? "retained_mapping_exceeds_limit"
-                                   : "quarantined_pages_prevent_resize";
-      }
+      state.failure_reason = "quarantined_pages_prevent_resize";
     }
     cannot_shrink |= !pool.can_shrink;
     unsupported |= !pool.can_shrink && pool.target < pool.capacity;
@@ -1266,9 +1236,6 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
       usable > total ? usable - total : 0,
       entry.limit > state.charged_bytes ? entry.limit - state.charged_bytes
                                         : 0);
-  state.signed_available_bytes =
-      std::min(signed_headroom(usable, total),
-               signed_headroom(entry.limit, state.charged_bytes));
   state.registered_participants = live;
   state.convergence = state.status;
   return state;
@@ -1299,6 +1266,9 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
           (update.min_bytes && *update.min_bytes != entry.min) ||
           (update.priority && *update.priority != entry.priority) ||
           (update.headroom_bytes && *update.headroom_bytes != entry.headroom) ||
+          (update.allow_running_reclaim.has_value() &&
+           *update.allow_running_reclaim !=
+               (entry.allow_running_reclaim != 0)) ||
           (update.retention_tokens &&
            (entry.retention_revision != *revision ||
             *update.retention_tokens != entry.retention_tokens)))
@@ -1346,6 +1316,8 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
     entry.priority = *update.priority;
   if (update.headroom_bytes)
     publish(entry.headroom, *update.headroom_bytes);
+  if (update.allow_running_reclaim.has_value())
+    publish(entry.allow_running_reclaim, *update.allow_running_reclaim);
   entry.revision =
       revision.value_or(entry.has_revision ? entry.revision + 1 : 1);
   entry.has_revision = 1;
@@ -1463,7 +1435,7 @@ bool GpuBudget::acknowledge_control(size_t slot, uint64_t revision) {
 
 bool GpuBudget::fail_control(const std::string &instance, size_t slot,
                              uint64_t owner, uint64_t generation,
-                             uint64_t revision, bool retained_quota) {
+                             uint64_t revision) {
   Locked lock(*this);
   if (slot >= kPools || !owner)
     return false;
@@ -1476,8 +1448,7 @@ bool GpuBudget::fail_control(const std::string &instance, size_t slot,
       entry.limit_revision != revision)
     return false;
   pool.failed_revision = revision;
-  // Keep the shared layout unchanged: legacy readers still see a failure.
-  pool.failed = retained_quota ? 2 : 1;
+  pool.failed = 1;
   pool.acknowledged = 0;
   return true;
 }
@@ -1509,7 +1480,10 @@ void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes,
     throw system_error("lock zero-page calibration lease");
   auto reserve = [&] {
     Locked lock(*this);
-    verify_calibration_lease(fd_, calibration.fd);
+    struct stat held{}, selected{};
+    if (fstat(fd_, &held) < 0 || fstat(calibration.fd, &selected) < 0 ||
+        held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
+      throw std::runtime_error("KV budget calibration segment was replaced");
     const auto state = snapshot_locked(slot);
     const auto previous = state.budget_bytes;
     if (state.charged_bytes > previous ||
@@ -1549,7 +1523,10 @@ bool GpuBudget::recalibrate_with_lease(int calibration_fd,
     uint64_t pending = 0;
     {
       Locked lock(*this);
-      verify_calibration_lease(fd_, calibration_fd);
+      struct stat held{}, selected{};
+      if (fstat(fd_, &held) < 0 || fstat(calibration_fd, &selected) < 0 ||
+          held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
+        throw std::runtime_error("KV budget calibration segment was replaced");
       if (lease(calibration_fd, F_WRLCK, false, 1) < 0) {
         if (errno == EAGAIN || errno == EACCES)
           return false;

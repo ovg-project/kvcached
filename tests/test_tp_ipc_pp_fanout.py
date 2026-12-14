@@ -33,14 +33,14 @@ def test_target_pp_ranks_uses_single_explicit_stage(monkeypatch):
     tp_ipc_util = _import_tp_ipc_util(monkeypatch)
     monkeypatch.setenv("KVCACHED_PP_SIZE", "4")
 
-    assert tp_ipc_util._target_pp_ranks(2) == [2]
+    assert list(tp_ipc_util._target_pp_ranks(2)) == [2]
 
 
 def test_target_pp_ranks_expands_coordinator_marker(monkeypatch):
     tp_ipc_util = _import_tp_ipc_util(monkeypatch)
     monkeypatch.setenv("KVCACHED_PP_SIZE", "3")
 
-    assert tp_ipc_util._target_pp_ranks(-1) == [0, 1, 2]
+    assert list(tp_ipc_util._target_pp_ranks(-1)) == [0, 1, 2]
 
 
 def test_broadcast_map_fans_out_to_all_pp_stages(monkeypatch):
@@ -49,40 +49,17 @@ def test_broadcast_map_fans_out_to_all_pp_stages(monkeypatch):
 
     async def fake_send(rank, message, pp_rank=0):
         calls.append((pp_rank, rank, message))
-        states = {
-            "prepare_map_to_kv_tensors": "reserved",
-            "commit_prepared_map": "prepared",
-            "finalize_map_to_kv_tensors": "committed",
-        }
-        return {
-            "status": "success",
-            "transaction_state": states.get(message["cmd"]),
-        }
+        status = "reserved" if message["cmd"] == "prepare_map_to_kv_tensors" else "committed"
+        return {"status": status, "transaction_id": message["transaction_id"]}
 
     monkeypatch.setenv("KVCACHED_PP_SIZE", "2")
-    tp_ipc_util._PHYSICAL_DEVICE_ID_CACHE.update(
-        {(pp, rank): f"gpu-{rank}" for pp in range(2) for rank in range(3)}
-    )
     monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", fake_send)
-
-    asyncio.run(tp_ipc_util._broadcast_map_to_kv_tensors(3, [7, 11], pp_rank=-1))
-
-    prepare_calls = [
-        call
-        for call in calls
-        if call[2].get("cmd") == "prepare_map_to_kv_tensors"
-        and call[2].get("offsets") == [7, 11]
+    tp_ipc_util.broadcast_map_to_kv_tensors(3, [7, 11], pp_rank=-1)
+    assert [(msg["cmd"], pp, rank) for pp, rank, msg in calls] == [
+        (cmd, pp, rank) for cmd in ("prepare_map_to_kv_tensors", "commit_prepared_map")
+        for pp in range(2) for rank in range(3)
     ]
-    assert [(pp_rank, rank) for pp_rank, rank, _ in prepare_calls] == [
-        (0, 0),
-        (0, 1),
-        (0, 2),
-        (1, 0),
-        (1, 1),
-        (1, 2),
-    ]
-    assert all(call[2]["group_id"] == 0 for call in prepare_calls)
-    assert sum(call[2].get("cmd") == "commit_prepared_map" for call in calls) == 6
+    assert len({msg["transaction_id"] for _, _, msg in calls}) == 1
 
 
 def test_broadcast_error_reports_pp_and_rank(monkeypatch):
@@ -112,7 +89,6 @@ def test_uneven_pp_maps_and_retires_the_same_logical_pages(
     page = 2 * 1024 * 1024
     strides = [page * n * buffers if contiguous else page for n in layers]
     resident = [{0}, {0}]
-    ipc._PHYSICAL_DEVICE_ID_CACHE.update({(pp, 0): f"gpu-{pp}" for pp in range(2)})
     prepared = {}
     calls = []
 
@@ -128,13 +104,12 @@ def test_uneven_pp_maps_and_retires_the_same_logical_pages(
             assert offsets == [strides[pp_rank], 2 * strides[pp_rank]]
             prepared[pp_rank] = offsets
             if command == "prepare_map_to_kv_tensors":
-                return {"status": "success", "transaction_state": "reserved"}
+                assert not message.get("commit")
+                return {"status": "reserved", "transaction_id": message["transaction_id"]}
             return {"status": "prepared"}
-        if command in ("commit_prepared_map", "finalize_map_to_kv_tensors"):
-            assert ipc._worker_offsets(message, 3) == prepared[pp_rank]
-            resident[pp_rank].update(prepared[pp_rank])
-            state = "prepared" if command == "commit_prepared_map" else "committed"
-            return {"status": "success", "transaction_state": state}
+        if command == "commit_prepared_map":
+            resident[pp_rank].update(prepared.pop(pp_rank))
+            return {"status": "committed", "transaction_id": message["transaction_id"]}
         assert command == "commit_unmap_from_kv_tensors"
         resident[pp_rank].difference_update(prepared.pop(pp_rank))
         return {"status": "committed"}
@@ -153,55 +128,28 @@ def test_uneven_pp_maps_and_retires_the_same_logical_pages(
                          (1, "commit_unmap_from_kv_tensors")]
 
 
-@pytest.mark.parametrize("failure", ["prepare", "partial", "mapped", "lost_reply"])
-def test_uneven_pp_recovery_preserves_worker_local_offsets(monkeypatch, failure):
-    ipc = _import_tp_ipc_util(monkeypatch)
-    strides = [32, 64]
-    messages = []
-    ipc._PHYSICAL_DEVICE_ID_CACHE.update({(pp, 0): f"gpu-{pp}" for pp in range(2)})
+@pytest.mark.parametrize("abort", ["aborted", "error"])
+def test_prepare_rejection_aborts_only_reserved_peers(monkeypatch, abort):
+    from kvcached.errors import StateConsistencyError
 
-    async def send(rank, message, pp_rank=0):
-        messages.append((pp_rank, message["cmd"]))
-        monkeypatch.setattr(ipc.vmm_ops, "kv_mapping_page_size",
-                            lambda group_id=0: strides[pp_rank], raising=False)
-        assert ipc._worker_offsets(message, 0) == [0, strides[pp_rank]]
-        command = message["cmd"]
-        states = {
-            "prepare_map_to_kv_tensors": "reserved",
-            "commit_prepared_map": "prepared",
-            "finalize_map_to_kv_tensors": "committed",
-            "get_map_transaction_state": "prepared",
-            "abort_prepared_map": "aborted",
-            "orphan_map_transaction": "orphaned",
-        }
-        state = states[command]
-        if pp_rank == 0:
-            if failure == "prepare" and command == "prepare_map_to_kv_tensors":
-                return {"status": "error", "transaction_state": "not_prepared", "message": "capacity_exhausted"}
-            if command == "commit_prepared_map":
-                if failure in ("partial", "mapped"):
-                    return {"status": "error", "transaction_state": failure, "message": "partial commit"}
-                if failure == "lost_reply":
-                    raise RuntimeError("lost reply")
-        return {"status": "success", "transaction_state": state}
+    ipc = _import_tp_ipc_util(monkeypatch)
+    calls = []
+
+    async def send(rank, message, pp_rank):
+        cmd = message["cmd"]
+        calls.append((pp_rank, cmd))
+        status = abort
+        if cmd == "prepare_map_to_kv_tensors":
+            status = "rejected" if pp_rank == 0 else "reserved"
+        return {"status": status, "transaction_id": message["transaction_id"]}
 
     monkeypatch.setenv("KVCACHED_PP_SIZE", "2")
     monkeypatch.setattr(ipc, "_send_and_receive_message", send)
-    operation = ipc._broadcast_map_to_kv_tensors(
-        1, [0, strides[0]], pp_rank=-1, offset_stride=strides[0])
-    if failure == "lost_reply":
-        asyncio.run(operation)
-        assert (0, "get_map_transaction_state") in messages
-    elif failure == "prepare":
-        with pytest.raises(RuntimeError, match="capacity_exhausted"):
-            asyncio.run(operation)
-        assert messages == [(0, "prepare_map_to_kv_tensors"), (1, "prepare_map_to_kv_tensors"),
-                            (1, "abort_prepared_map")]
-    else:
-        with pytest.raises(ipc.MapRetainedError, match="partial commit"):
-            asyncio.run(operation)
-        assert {stage for stage, cmd in messages if cmd == "orphan_map_transaction"} == {0, 1}
-    assert not any("unmap" in command for _, command in messages)
+    with pytest.raises(RuntimeError) as error:
+        ipc.broadcast_map_to_kv_tensors(1, [0, 32], pp_rank=-1, offset_stride=32)
+    assert isinstance(error.value, StateConsistencyError) == (abort == "error")
+    assert calls == [(0, "prepare_map_to_kv_tensors"), (1, "prepare_map_to_kv_tensors"),
+                     (1, "abort_prepared_map")]
 
 
 @pytest.mark.parametrize("stride, offsets", [(0, [0]), (-1, [0]), (32, [16]),

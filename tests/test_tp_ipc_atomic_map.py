@@ -37,6 +37,64 @@ def _load_tp_ipc_util(monkeypatch):
     return importlib.reload(module)
 
 
+def test_transactional_map_fails_closed_with_legacy_extension(monkeypatch):
+    module = _load_tp_ipc_util(monkeypatch)
+    legacy_calls = []
+
+    monkeypatch.delattr(module.vmm_ops, "map_to_kv_tensors_with_result")
+    monkeypatch.setattr(
+        module,
+        "map_to_kv_tensors",
+        lambda offsets, group_id=0: legacy_calls.append((offsets, group_id)),
+    )
+
+    with pytest.raises(RuntimeError, match="does not support transactional map"):
+        module._map_to_kv_tensors_with_result([0, 2], group_id=7)
+
+    assert legacy_calls == []
+
+
+@pytest.mark.parametrize("fault", ["missed", "lost", "unreachable", "failed", "stuck"])
+def test_commit_reconciles_only_the_affected_rank(monkeypatch, fault):
+    ipc = _load_tp_ipc_util(monkeypatch)
+    calls = []
+    commit = "commit_prepared_map"
+    query = "get_map_transaction_state"
+
+    async def send(rank, message, pp_rank):
+        cmd = message["cmd"]
+        calls.append((cmd, rank, message["transaction_id"]))
+        if cmd == "prepare_map_to_kv_tensors":
+            status = "reserved"
+        elif cmd == commit:
+            if rank == 1 and fault == "failed":
+                return {"status": "error", "message": "native commit failed"}
+            if rank == 1 and (len(calls) == 4 or fault == "stuck"):
+                raise ConnectionError("commit lost")
+            status = "committed"
+        else:
+            assert cmd == query and rank == 1
+            if fault == "unreachable":
+                raise ConnectionError("no reply")
+            status = "committed" if fault == "lost" else "reserved"
+        return {"status": status, "transaction_id": message["transaction_id"]}
+
+    monkeypatch.setattr(ipc, "_send_and_receive_message", send)
+    if fault in ("unreachable", "failed", "stuck"):
+        with pytest.raises(StateConsistencyError):
+            ipc.broadcast_map_to_kv_tensors(2, [0])
+    else:
+        ipc.broadcast_map_to_kv_tensors(2, [0])
+    assert len({tx for _, _, tx in calls}) == 1
+    assert [(cmd, rank) for cmd, rank, _ in calls[2:]] == [(commit, 0), (commit, 1)] + {
+        "missed": [(query, 1), (commit, 1)],
+        "lost": [(query, 1)],
+        "unreachable": [(query, 1), (query, 1)],
+        "failed": [],
+        "stuck": [(query, 1), (commit, 1), (query, 1)],
+    }[fault]
+
+
 def test_unmap_commits_only_after_every_pp_rank_prepares(monkeypatch):
     module = _load_tp_ipc_util(monkeypatch)
     calls = []
@@ -138,6 +196,22 @@ def test_unmap_commit_failure_never_attempts_abort(monkeypatch):
     with pytest.raises(StateConsistencyError, match="state_consistency_unknown.*commit unconfirmed"):
         asyncio.run(module._broadcast_unmap_from_kv_tensors(2, [0]))
     assert "abort_unmap_from_kv_tensors" not in commands
+
+
+@pytest.mark.parametrize("phase", ["prepare_map_to_kv_tensors", "commit_prepared_map"])
+def test_native_failure_is_terminal_even_with_a_stale_reservation(monkeypatch, phase):
+    ipc = _load_tp_ipc_util(monkeypatch)
+
+    async def send(rank, message, pp_rank):
+        if message["cmd"] == phase and rank == 1:
+            return {"status": "error", "error_type": "state_consistency",
+                    "transaction_state": "reserved", "message": "native cleanup failed"}
+        status = "reserved" if message["cmd"] == "prepare_map_to_kv_tensors" else "committed"
+        return {"status": status, "transaction_id": message["transaction_id"]}
+
+    monkeypatch.setattr(ipc, "_send_and_receive_message", send)
+    with pytest.raises(StateConsistencyError, match="pp0/rank1.*native cleanup failed"):
+        ipc.broadcast_map_to_kv_tensors(2, [0])
 
 
 def test_unmap_prepare_fatal_is_not_hidden_by_successful_abort(monkeypatch):
