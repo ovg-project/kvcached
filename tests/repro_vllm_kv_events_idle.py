@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import gc
 import hashlib
 import json
@@ -28,12 +27,6 @@ def main():
     args = parser.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
-
-    # A normal supported controller environment is required. Do not substitute
-    # constants, mutate engine state, or manufacture a private callback sequence.
-    required = ("F_OFD_SETLK", "F_OFD_GETLK")
-    if any(not hasattr(fcntl, name) for name in required):
-        raise SystemExit("Controller Python lacks Linux OFD constants; use a standard Linux Python build. No compatibility patch is applied.")
 
     import msgspec
     import torch

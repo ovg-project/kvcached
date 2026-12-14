@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
+from typing import Any
 
 import pytest
 import torch
@@ -41,7 +42,7 @@ def _native_loop(path, depth):
     def skip(batch):
         return batch.skip_output
 
-    ns = dict(torch=torch, deque=deque, defaultdict=defaultdict, ScheduleBatch=NS, logger=logging.getLogger(__name__),
+    ns: dict[str, Any] = dict(torch=torch, deque=deque, defaultdict=defaultdict, ScheduleBatch=NS, logger=logging.getLogger(__name__),
               PPProxyTensors=lambda t: NS(tensors=t), _is_npu=False, is_xpu=lambda: False,
               _pp_can_skip_output_comm=skip,
               get_parallel=lambda: NS(pp_async_batch_depth=depth, enable_dsa_prefill_context_parallel=False))
@@ -272,6 +273,7 @@ def _worker(rank, uri, path, dp_attention):
     try:
         groups = {r: dist.new_group(list(r), timeout=timeout) for r in ((0, 1), (2, 3), (0, 2), (1, 3))}
         refs = [weakref.ref(group) for group in groups.values() if group != dist.GroupMember.NON_GROUP_MEMBER]
+        refs.append(weakref.ref(dist.group.WORLD))
         _exercise_schedule(rank, path, groups, dp_attention)
         dist.barrier()
     finally:

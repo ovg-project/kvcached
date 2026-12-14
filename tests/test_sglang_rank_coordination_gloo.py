@@ -100,6 +100,19 @@ def check_startup(rank, startup):
         else:
             log.assert_not_called()
 
+        startup.model_config.hf_config = NS(model_type="glm_moe_dsa")
+        startup.token_to_kv_pool_allocator = NS(_kvcached_dsa_mla_backing=object())
+        if startup.ps.pp_size != 1:
+            assert not select_rank_coordination(startup)
+            return
+        assert select_rank_coordination(startup)
+        if rank == 0:
+            startup.token_to_kv_pool_allocator = native
+        with pytest.raises(RuntimeError, match="GLM DSA storage must be available on every TP/PP rank"):
+            select_rank_coordination(startup)
+        startup.token_to_kv_pool_allocator = native
+        assert not select_rank_coordination(startup)
+
 
 def _exercise(rank):
     from test_sglang_rank_coordination import Req, coord, mode

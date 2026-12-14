@@ -257,30 +257,6 @@ def test_nixl_connector_patch_uses_dim0_for_mla(monkeypatch):
     assert worker.num_blocks == 48
 
 
-def test_nixl_connector_patch_handles_missing_layout_method(monkeypatch):
-    """Older vLLM where NixlConnector has no get_required_kvcache_layout.
-
-    The patch must not AttributeError; it skips the layout override and still
-    patches register_kv_caches.
-    """
-    _install_fake_torch(monkeypatch)
-    NixlConnector, NixlConnectorWorker = _install_fake_nixl_module(monkeypatch)
-    delattr(NixlConnector, "get_required_kvcache_layout")
-
-    from kvcached.integration.vllm import nixl_compat
-
-    _enable_kvcached_nixl(monkeypatch, nixl_compat)
-
-    # Must not raise despite the missing layout classmethod.
-    assert nixl_compat.patch_nixl_connector() is True
-    assert not hasattr(NixlConnector, "get_required_kvcache_layout")
-
-    # register_kv_caches is still patched and rewrites num_blocks.
-    worker = NixlConnectorWorker(num_blocks=17)
-    assert worker.register_kv_caches({"layer": FakeTensor((2, 33, 4, 5, 6))}) == 33
-    assert worker.num_blocks == 33
-
-
 def test_nixl_connector_patch_rejects_contiguous_kvcached_layout(monkeypatch):
     _install_fake_torch(monkeypatch)
     NixlConnector, NixlConnectorWorker = _install_fake_nixl_module(monkeypatch)

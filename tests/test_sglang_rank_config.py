@@ -38,7 +38,9 @@ def runtime(monkeypatch):
     )
     module = NS(**{f"get_{name}": lambda value=value: value for name, value in values.items()})
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", module)
-    monkeypatch.setitem(sys.modules, "sglang.srt.utils", NS(is_cuda=lambda: True))
+    cuda_utils = NS(is_cuda=lambda: True)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils", cuda_utils)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.common", NS())
     return values
 
 
@@ -166,8 +168,8 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
 
 @pytest.mark.parametrize("version,enabled", [
     ("0.0.0.dev0", False), ("0.5.17", False), ("0.5.20rc1", False),
-    ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", False),
-    ("0.5.24.dev1+gcd1dc28", True), ("0.5.24.dev1+g123", False), ("1.0.0", True),
+    ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", True),
+    ("1.0.0", True), ("1.0.1", False),
 ])
 def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, version, enabled):
     from kvcached.integration.sglang import autopatch
@@ -194,3 +196,121 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
         register.return_value.assert_called_once_with(install)
     else:
         register.assert_not_called()
+
+
+@pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
+def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hooks, priority, uses_native):
+    import torch
+
+    from kvcached.integration import sglang
+    from kvcached.integration.sglang import dsa_pool
+    from kvcached.integration.sglang.scheduler import rank_coordination
+
+    class Pool:
+        def _create_buffers(self):
+            pass
+
+        def _create_index_key_cache(self):
+            pass
+
+    class Configurator:
+        device = "cuda"
+        is_draft_worker = False
+        spec_algorithm = NS(is_none=lambda: True)
+        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+
+        def _build_dsa_kv_pool(self):
+            return Pool()
+
+    runtime["parallel"].tp_size = 2
+    runtime["parallel"].attn_dp_size = runtime["parallel"].attn_dcp_size = 1
+    runtime["memory"].enable_unified_cache_external_linker = False
+    runtime["exec"].features = NS(enable_memory_saver=False)
+    runtime["schedule"].enable_priority_scheduling = priority
+    runtime["schedule"].disable_priority_preemption = False
+    module = NS(KVCacheConfigurator=Configurator, DSATokenToKVPool=Pool,
+                **{f"get_{k}": lambda value=v: value for k, v in runtime.items()})
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(dsa_pool, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(sglang, "interfaces", NS(per_layer_layout_available=lambda: True), raising=False)
+    monkeypatch.setattr(rank_coordination, "installed", lambda: hooks)
+    assert dsa_pool.ResidentDSAPoolPatch().patch_resident_dsa(module)
+    config = module.KVCacheConfigurator()
+    assert config._kvcached_use_native_dsa() is uses_native
+    assert getattr(config._build_dsa_kv_pool(), "_kvcached_dsa_native_allocator", False) is uses_native
+
+
+@pytest.mark.parametrize("native_fallback", [False, True])
+def test_glm_hooks_bind_mla_and_index_on_each_rank(runtime, monkeypatch, native_fallback):
+    monkeypatch.setitem(sys.modules, "torch", NS(version=NS(hip=None)))
+    from kvcached.integration import sglang
+    from kvcached.integration.sglang import dsa_pool
+    from kvcached.integration.sglang.scheduler import config, rank_coordination
+
+    monkeypatch.setattr(dsa_pool, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(rank_coordination, "installed", lambda: not native_fallback)
+    monkeypatch.setattr(config, "rank_coordination_fallback_reason", lambda: None)
+    setup = Mock()
+    monkeypatch.setattr(sglang, "interfaces", NS(
+        per_layer_layout_available=lambda: True, init_kvcached=setup,
+    ), raising=False)
+    backing = Mock()
+    create_mla = Mock(return_value=("managed MLA", backing))
+    create_index = Mock(return_value=("managed index", Mock()))
+    monkeypatch.setitem(sys.modules, sglang.__name__ + ".dsa_backing", NS(
+        create_dsa_mla_backing=create_mla, create_dsa_index_cache=create_index,
+    ))
+
+    class Pool:
+        size = index_buf_size = 8192
+        page_size, kv_cache_dim, layer_num, index_kpool = 64, 512, 1, 1
+        store_dtype = object()
+        device = "cuda"
+
+        def _create_buffers(self):
+            self.kv_buffer = "native MLA"
+
+        def _create_index_key_cache(self):
+            return "native index"
+
+    class Configurator:
+        device = "cuda"
+        is_draft_worker = False
+        spec_algorithm = NS(is_none=lambda: True)
+        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+
+        def _build_dsa_kv_pool(self, *, dsa_pool_class, **kwargs):
+            pool = dsa_pool_class()
+            pool._create_buffers()
+            pool.index = pool._create_index_key_cache()
+            return pool
+
+    parallel = runtime["parallel"]
+    parallel.tp_size, parallel.pp_rank = 2, 0
+    parallel.attn_dp_size = parallel.attn_dcp_size = 1
+    runtime["memory"].enable_unified_cache_external_linker = False
+    runtime["exec"].features = NS(enable_memory_saver=False)
+    module = NS(KVCacheConfigurator=Configurator, DSATokenToKVPool=Pool,
+                **{f"get_{key}": lambda value=value: value for key, value in runtime.items()})
+
+    patch = dsa_pool.ResidentDSAPoolPatch()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda _: "1.0.0")
+    assert patch.apply(module)
+    for parallel.tp_rank in (0, 1):
+        pool = Configurator()._build_dsa_kv_pool(dsa_pool_class=Pool)
+        if native_fallback:
+            assert (pool.kv_buffer, pool.index) == ("native MLA", "native index")
+            assert pool._kvcached_dsa_native_allocator
+        else:
+            assert (pool.kv_buffer, pool.index) == ("managed MLA", "managed index")
+            assert pool._kvcached_dsa_mla_backing is backing
+            assert pool._kvcached_dsa_index_backing is not None
+    if native_fallback:
+        setup.assert_not_called()
+        create_mla.assert_not_called()
+        create_index.assert_not_called()
+    else:
+        assert [call.kwargs["tp_rank"] for call in setup.call_args_list] == [0, 1]
+        assert all(call.kwargs["world_size"] == 2 for call in setup.call_args_list)
+        assert create_mla.call_count == create_index.call_count == 2
+        assert backing.manager.page_allocator.start_prealloc_thread.call_count == 2

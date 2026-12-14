@@ -27,6 +27,7 @@ from .prefill_transaction import (
 )
 from .rank_plan import (
     batch_signature,
+    common_funded_rows,
     common_plan,
     matched_prefix_len,
     preview,
@@ -37,6 +38,7 @@ from .rank_plan import (
 LOG = logging.getLogger(__name__)
 _ACTIVE: ContextVar[Any] = ContextVar("kvcached_rank_coordination", default=None)
 _PATCHED = False
+_QSA_ONLY = False
 
 
 def active():
@@ -260,6 +262,7 @@ class RankCoordinator:
             except Exception as exc:
                 release_error = f"{type(exc).__name__}: {exc}"
             self.exchange("pipeline_release", None, error=release_error)
+        self.start_state = value
         self.token_budget = None
         if counts is not None:
             local, count_error = None, None
@@ -478,16 +481,25 @@ class RankCoordinator:
         if self.rank == 0:
             try:
                 chunk = getattr(self.scheduler, "chunked_req", None)
-                decision = {"p": common_plan([s["p"] for s in states], "P",
-                                             continuing=str(chunk.rid) if chunk is not None else None)}
-                if self.prefill_retry_cap and decision["p"]:
-                    decision["p"]["rows"] = decision["p"]["rows"][:self.prefill_retry_cap]
+                selected = common_plan([s["p"] for s in states], "P",
+                                       continuing=str(chunk.rid) if chunk is not None else None)
+                if selected is not None and "funding" in states[0]:
+                    rows = selected["rows"]
+                    count = common_funded_rows(len(rows), [s["funding"] for s in states])
+                    selected = dict(selected, rows=rows[:count]) if count else None
+                if self.prefill_retry_cap and selected:
+                    selected = dict(selected, rows=selected["rows"][:self.prefill_retry_cap])
+                decision = {"p": selected}
             except Exception as exc:
                 decision_error = f"{type(exc).__name__}: {exc}"
         self.prefill_plan = self.exchange("decision", decision, error=decision_error)[0]["p"]
         self.planned = True
-        if any((s != states[0] for s in states[1:])):
+        if any(s["p"] != states[0]["p"] for s in states[1:]):
             self.report_restriction("preview", states, self.prefill_plan)
+        # A parked prefill may fit after native DSA frees are sorted. Only
+        # reorder at this shared boundary, with no pending decode reservation.
+        return (self.prefill_plan is None and any(s.get("free_order") == "changed" for s in states)
+                and all(s.get("free_order") in ("ready", "changed") for s in states))
 
     def vote_qsa_request_slots(self, ready, *, error=None):
         self.qsa_slots_pending = False
@@ -660,23 +672,53 @@ def _runtime(scheduler):
     return runtime
 
 
-def installed() -> bool:
-    return _PATCHED
+def installed(*, qsa: bool = False) -> bool:
+    return _PATCHED and (qsa or not _QSA_ONLY)
 
 
 def patch_rank_coordination(scheduler_module) -> bool:
-    global _PATCHED
+    global _PATCHED, _QSA_ONLY
     if _PATCHED:
         return True
     if not _enabled("ENABLE_KVCACHED"):
         return False
-    from sglang.srt.constrained.grammar_manager import GrammarManager
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+    try:
+        from sglang.srt.constrained.grammar_manager import GrammarManager
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+    except ImportError:
+        return False
 
     from .pipeline import patch_pipeline_progress, select_rank_coordination
 
-    Scheduler = scheduler_module.Scheduler
+    Scheduler = getattr(scheduler_module, "Scheduler", None)
+    if Scheduler is None:
+        return False
+    hooks = (
+        (Scheduler, ("get_next_batch_to_run", "get_new_batch_prefill",
+                     "get_num_allocatable_reqs", "run_batch")),
+        (PrefillAdder, ("add_one_req", "_select_prefill_admission",
+                       "_commit_prefill_admission", "add_chunked_req")),
+        (SchedulePolicy, ("calc_priority",)),
+        (GrammarManager, ("get_ready_grammar_requests",)),
+        (ScheduleBatch, ("check_decode_mem", "prepare_for_extend", "prepare_for_decode")),
+    )
+    if not all(callable(getattr(owner, name, None))
+               for owner, names in hooks for name in names):
+        return False
+    budget_properties = {}
+    for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens"):
+        prop = getattr(PrefillAdder, name, None)
+        if name == "rem_swa_tokens" and prop is None:
+            # New QSA adders charge windows through memory_budget. Preserve
+            # the native fallback for DSV4 and GLM on these schedulers.
+            from .config import supports_qsa
+
+            if supports_qsa() and callable(getattr(PrefillAdder, "_request_slot_reserve_for_req", None)):
+                continue
+        if not isinstance(prop, property) or prop.fget is None:
+            return False
+        budget_properties[name] = prop
     original_init = Scheduler.__init__
 
     @functools.wraps(original_init)
@@ -757,14 +799,6 @@ def patch_rank_coordination(scheduler_module) -> bool:
             if hasattr(admission, name)
         }
 
-    budget_properties = {
-        name: getattr(PrefillAdder, name)
-        for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens")
-        if name != "rem_swa_tokens" or hasattr(PrefillAdder, name)
-    }
-    for name, prop in budget_properties.items():
-        if not isinstance(prop, property):
-            raise RuntimeError(f"unsupported PrefillAdder budget property: {name}")
     for name, prop in budget_properties.items():
 
         def coordinated_budget(original, stage):
@@ -868,7 +902,8 @@ def patch_rank_coordination(scheduler_module) -> bool:
         previous_chunk_limit = None
         applied_limit: int | None = None
         try:
-            candidates, error = (None, None)
+            candidates: dict[str, Any] | None = None
+            error = None
             try:
                 if self.grammar_manager.has_waiting_grammars():
                     for req in self.grammar_manager.get_ready_grammar_requests():
@@ -917,7 +952,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 runtime.priority_sorted = True
                 leading = self.chunked_req if self.chunked_req is not None else next(iter(queue), None)
                 limit = getattr(leading, "_kvcached_qsa_retry", None)
-                retry = (str(leading.rid), limit) if limit is not None else None
+                retry = (str(leading.rid), limit) if leading is not None and limit is not None else None
                 backoff_states = runtime.exchange(
                     "prefill_backoff", {"active": runtime.prefill_backoff_active(), "retry": retry}
                 )
@@ -961,16 +996,50 @@ def patch_rank_coordination(scheduler_module) -> bool:
                     demand_preview=shadow if allocator is not None or runtime.pp_size > 1 else None,
                     matches=preview_matches,
                 )
-                candidates = shadow(
-                    runtime.slot_budget,
-                    **{"new_slots": runtime.new_slot_budget} if runtime.new_slot_budget is not None else {},
-                )
+                def preview_slots() -> dict[str, Any]:
+                    return shadow(runtime.slot_budget,
+                                  **{"new_slots": runtime.new_slot_budget} if runtime.new_slot_budget is not None else {})
+
+                candidates = preview_slots()
+                backing: Any = getattr(self, "token_to_kv_pool_allocator", None)
+                order = getattr(backing, "_kvcached_prefill_order", None)
+                if order is not None and runtime.slot_budget and (self.waiting_queue or self.chunked_req is not None):
+                    first = self.chunked_req if self.chunked_req is not None else self.waiting_queue[0]
+                    admission = (runtime.start_state, str(first.rid), runtime.slot_budget, runtime.token_budget)
+                    candidates["free_order"] = order(admission)
             except RankConsensusError:
                 raise
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-            runtime.prepare(candidates, error=error)
-            if applied_limit is not None and runtime.prefill_plan is None and not runtime.other_pipeline_work(leading):
+            restore = None
+            if runtime.prepare(candidates, error=error):
+                previous_budget = runtime.token_budget
+                improved = True
+                try:
+                    try:
+                        restore = backing._kvcached_stage_prefill_order(admission)
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                    # Use the same capacity policy as an actual sorted
+                    # allocation, including its allowance for future tokens.
+                    runtime.refresh_token_budget("prefill_sorted_capacity", error)
+                    improved = runtime.token_budget[0] > previous_budget[0]
+                    if improved:
+                        try:
+                            candidates = preview_slots()
+                            candidates["funding"] = backing._kvcached_prefill_funding(candidates["p"], self.tree_cache)
+                        except Exception as exc:
+                            error = f"{type(exc).__name__}: {exc}"
+                        runtime.prepare(candidates, error=error)
+                finally:
+                    if runtime.prefill_plan is None:
+                        if restore is not None:
+                            restore(no_gain=not improved)
+                            restore = None
+                        runtime.token_budget = previous_budget
+                        backing._kvcached_update_budget(previous_budget)
+            if (applied_limit is not None and leading is not None and runtime.prefill_plan is None
+                    and not runtime.other_pipeline_work(leading)):
                 # A matched prefix can require more replay rows than the
                 # smaller cut permits. Avoid parking the same idle head forever.
                 step = runtime.retry_alignment()
@@ -988,7 +1057,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
             attempt = PrefillScheduleSnapshot(self)
             runtime.prefill_attempt = attempt
             try:
-                return original_new(self, running_batch)
+                result = original_new(self, running_batch)
             except PrefillPrepareDeferred:
                 rollback_error = None
                 try:
@@ -996,9 +1065,22 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 except Exception as exc:
                     rollback_error = f"{type(exc).__name__}: {exc}"
                 runtime.exchange("prepare_extend.schedule_rollback", True, error=rollback_error)
-                return empty_prefill(running_batch)
+                result = empty_prefill(running_batch)
             finally:
                 runtime.prefill_attempt = None
+            if restore is not None:
+                committed = getattr(result, "batch_to_run", result) is not None
+                runtime.agree("prefill_order.committed", committed)
+                if not committed:
+                    restore_error = None
+                    prior_quote = None
+                    try:
+                        prior_quote = restore(after_native=True)
+                    except Exception as exc:
+                        restore_error = f"{type(exc).__name__}: {exc}"
+                    runtime.refresh_token_budget("prefill_restored_capacity", restore_error)
+                    backing._kvcached_keep_prefill_rejection(prior_quote, admission, runtime.token_budget)
+            return result
         except RankConsensusError:
             try:
                 runtime.release_slots()
@@ -1270,30 +1352,46 @@ def patch_rank_coordination(scheduler_module) -> bool:
         runtime = _ACTIVE.get()
         if runtime is None:
             return original_check(self, selected_indices=selected_indices)
-        local, error = (False, None)
-        try:
-            local = original_check(self, selected_indices=selected_indices)
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        indices = range(len(self.reqs)) if selected_indices is None else selected_indices
-        ids = [str(self.reqs[i].rid) for i in indices]
-        states = runtime.exchange(
-            "decode_capacity", {"ids": ids, "can_run": bool(local)}, error=error
-        )
-        if any((s["ids"] != states[0]["ids"] for s in states[1:])):
-            raise RankConsensusError(f"decode retraction membership differs: {states}")
-        accepted = all((s["can_run"] for s in states))
-        if not accepted:
-            rollback_error = None
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        previous = None
+        recounted = False
+        while True:
+            local, error = (False, None)
             try:
-                release = getattr(getattr(self, "token_to_kv_pool_allocator", None),
-                                  "_kvcached_release_decode_reservation", None)
-                if release is not None:
-                    release()
+                local = original_check(self, selected_indices=selected_indices)
             except Exception as exc:
-                rollback_error = f"{type(exc).__name__}: {exc}"
-            runtime.exchange("decode_capacity.release", True, error=rollback_error)
-        return accepted
+                error = f"{type(exc).__name__}: {exc}"
+            indices = range(len(self.reqs)) if selected_indices is None else selected_indices
+            ids = [str(self.reqs[i].rid) for i in indices]
+            states = runtime.exchange(
+                "decode_capacity", {"ids": ids, "can_run": bool(local),
+                                    "retry_eviction": getattr(allocator, "_kvcached_decode_eviction_tokens", 0),
+                                    "budget_miss": getattr(allocator, "_kvcached_decode_budget_miss", False) is True},
+                error=error
+            )
+            if any((s["ids"] != states[0]["ids"] for s in states[1:])):
+                raise RankConsensusError(f"decode retraction membership differs: {states}")
+            accepted = all((s["can_run"] for s in states))
+            if not accepted:
+                rollback_error = None
+                try:
+                    release = getattr(allocator, "_kvcached_release_decode_reservation", None)
+                    if release is not None:
+                        release()
+                except Exception as exc:
+                    rollback_error = f"{type(exc).__name__}: {exc}"
+                runtime.exchange("decode_capacity.release", True, error=rollback_error)
+            remaining = max(s.get("retry_eviction", 0) for s in states)
+            retry_eviction = remaining and (previous is None or remaining < previous)
+            stale_budget = not recounted and any(s.get("budget_miss", False) for s in states)
+            if not accepted and (retry_eviction or stale_budget):
+                # Refresh once for a stale admission snapshot. Further passes
+                # require measurable progress evicting unlocked prefixes.
+                recounted = True
+                previous = remaining if remaining else None
+                runtime.refresh_token_budget("decode_eviction_capacity")
+                continue
+            return accepted
 
     def wrap_prepare(original, name):
 
@@ -1421,5 +1519,6 @@ def patch_rank_coordination(scheduler_module) -> bool:
     Scheduler.run_batch = run
     patch_pipeline_progress(Scheduler)
     Scheduler.__init__ = initialize
+    _QSA_ONLY = "rem_swa_tokens" not in budget_properties
     _PATCHED = True
     return True

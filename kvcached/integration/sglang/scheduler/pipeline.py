@@ -57,19 +57,29 @@ def managed_dsv4_allocator(scheduler: Any) -> Any:
 
 
 def select_rank_coordination(scheduler):
-    """Select scheduling from the global model and each rank's actual storage."""
+    """Every participating model rank votes, including ranks that built native storage."""
     ps = scheduler_parallel(scheduler)
     if getattr(ps, "tp_size", 1) * getattr(ps, "pp_size", 1) == 1:
         return False
     from sglang.srt.configs.model_config import is_deepseek_v4
 
-    config = scheduler.model_config.hf_config
-    if not is_deepseek_v4(config):
+    from kvcached.integration.sglang.dsa_pool import is_glm_dsa
+
+    if is_glm_dsa(scheduler.model_config):
+        if ps.pp_size != 1:
+            return False  # Resident GLM DSA uses native storage with PP.
+        allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
+        local = getattr(allocator, "_kvcached_dsa_mla_backing", None) is not None
+        model, cache = "GLM DSA", "MLA"
+    elif is_deepseek_v4(scheduler.model_config.hf_config):
+        local = managed_dsv4_allocator(scheduler) is not None
+        model, cache = "DeepSeek-V4", "SWA"
+    else:
         if ps.pp_size == 1:
             return False
         from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 
-        if parse_qsa_profile(config) is None:
+        if parse_qsa_profile(scheduler.model_config.hf_config) is None:
             return False
         allocator = scheduler.token_to_kv_pool_allocator
         count = sum_pipeline_counts(scheduler, int(getattr(allocator, "_pipeline_index", None) is not None),
@@ -77,20 +87,20 @@ def select_rank_coordination(scheduler):
         if count not in (0, ps.tp_size * ps.pp_size):
             raise RuntimeError("Managed QSA index storage must be available on every TP/PP rank")
         return count != 0
-    managed = sum_pipeline_counts(scheduler, int(managed_dsv4_allocator(scheduler) is not None),
-                                  phase="backing")
+
+    managed = sum_pipeline_counts(scheduler, int(local), phase="backing")
     if managed not in (0, ps.tp_size * ps.pp_size):
-        raise RuntimeError("Managed DSV4 storage must be available on every TP/PP rank")
+        raise RuntimeError(f"Managed {model} storage must be available on every TP/PP rank")
     if ps.tp_rank == 0 and ps.pp_rank == 0:
         from kvcached.utils import get_kvcached_logger
 
         if managed:
-            mode = "managed SWA, coordinated scheduling"
+            mode = f"managed {cache}, coordinated scheduling"
         else:
             pool = scheduler.tp_worker.model_runner.token_to_kv_pool
-            reason = getattr(pool, "_kvcached_dsv4_native_reason", None)
-            mode = f"native SWA, native scheduling: {reason or 'no managed SWA allocator was constructed'}"
-        get_kvcached_logger().info("DeepSeek-V4 startup (TP=%d, PP=%d): %s", ps.tp_size, ps.pp_size, mode)
+            reason = getattr(pool, "_kvcached_dsv4_native_reason", None) or f"no managed {cache} allocator was constructed"
+            mode = f"native {cache}, native scheduling: {reason}"
+        get_kvcached_logger().info("%s startup (TP=%d, PP=%d): %s", model, ps.tp_size, ps.pp_size, mode)
     return managed > 0
 
 

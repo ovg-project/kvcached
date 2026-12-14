@@ -14,7 +14,7 @@ import threading
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -552,6 +552,75 @@ class CoordinationTests(ContextTestCase):
         scheduler.run_batch(running)
         self.assertEqual(scheduler.forwards, 1)
         self.assertFalse(hasattr(scheduler, "_kvcached_rank_coordinator"))
+
+    def test_dsa_sorted_preview_only_commits_an_admitted_prefill(self):
+        for sorted_budget, funded, actual, mode, commits in (
+            (65536, True, True, "EXTEND", 1), (8193, True, True, "DECODE", 0),
+            (65536, False, True, "DECODE", 0), (65536, True, False, "DECODE", 0)
+        ):
+            self.world.rounds.clear()
+
+            def configure(rank, scheduler, batch):
+                scheduler.sorts = 0
+                scheduler.tree_cache = NS()
+
+                def update(counts):
+                    scheduler.available = counts[0]
+                    scheduler.actual_available = counts[0] if actual else 0
+
+                def stage(admission):
+                    scheduler.sorts += 1
+                    def restore(*, no_gain=False, after_native=False):
+                        scheduler.sorts -= 1
+                    return restore
+
+                scheduler.token_to_kv_pool_allocator = NS(
+                    _kvcached_budget_counts=lambda: (sorted_budget if scheduler.sorts else 8192,),
+                    _kvcached_budget_context=lambda counts: nullcontext(),
+                    _kvcached_prefill_order=lambda admission: "changed" if rank == 0 else "ready",
+                    _kvcached_prefill_funding=lambda plan, tree_cache: (
+                        len((plan or {}).get("rows", [])) if funded or rank != 0 else 0, None),
+                    _kvcached_invalidate_token_capacity=lambda: None,
+                    _kvcached_update_budget=update, _kvcached_stage_prefill_order=stage,
+                    _kvcached_keep_prefill_rejection=lambda prior, admission, counts: None,
+                )
+
+            schedulers, results = self.execute([8192] * 4, configure=configure)
+            self.assertFalse(any(isinstance(result, Exception) for result in results), results)
+            self.assertEqual([b.forward_mode.name for b in results], [mode] * 4)
+            self.assertEqual([s.sorts for s in schedulers], [commits] * 4)
+            self.assertEqual([s.available for s in schedulers], [sorted_budget if commits else 8192] * 4)
+
+    def test_common_funding_preserves_peer_eviction_threshold(self):
+        self.assertEqual(plans.common_funded_rows(2, [(1, 2), (0, 2)]), 2)
+        self.assertEqual(plans.common_funded_rows(3, [(0, 2), (0, 2)]), 2)
+        self.assertEqual(plans.common_funded_rows(2, [(1, None), (0, 2)]), 0)
+        self.assertEqual(plans.common_funded_rows(2, [(1, 2), (1, 2)]), 1)
+        self.assertEqual(plans.common_funded_rows(3, [(2, None), (0, 2)]), 2)
+
+    def test_separate_memory_budget_keeps_native_scheduler(self):
+        scheduler = sys.modules["sglang.srt.managers.scheduler"]
+        original = scheduler.Scheduler.get_new_batch_prefill
+        total = self.Adder.rem_total_tokens
+        delattr(self.Adder, "rem_swa_tokens")
+        with mock.patch.object(coord, "_PATCHED", False):
+            self.assertFalse(coord.patch_rank_coordination(scheduler))
+            self.assertIs(scheduler.Scheduler.get_new_batch_prefill, original)
+            self.assertIs(self.Adder.rem_total_tokens, total)
+        self.assertFalse(hasattr(self.Adder, "rem_swa_tokens"))
+
+    def test_qsa_budget_does_not_enable_other_model_backings(self):
+        scheduler = sys.modules["sglang.srt.managers.scheduler"]
+        delattr(self.Adder, "rem_swa_tokens")
+        with (
+            mock.patch.object(coord, "_PATCHED", False),
+            mock.patch.object(coord, "_QSA_ONLY", False),
+            mock.patch.object(self.Adder, "_request_slot_reserve_for_req", create=True),
+            mock.patch(package.__name__ + ".config.supports_qsa", return_value=True),
+        ):
+            self.assertTrue(coord.patch_rank_coordination(scheduler))
+            self.assertTrue(coord.installed(qsa=True))
+            self.assertFalse(coord.installed())
 
     def test_registration_is_idempotent(self):
         next_batch = self.Scheduler.get_next_batch_to_run

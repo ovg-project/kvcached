@@ -16,7 +16,8 @@ class CheckpointSlots:
         self.slots = {}
         # Aborts and session handoffs may bypass the radix checkpoint callback.
         self.cleanup = finalize(req, self.release)
-        self.cleanup.atexit = False
+        # finalize.atexit has a setter despite its empty __slots__ in typeshed.
+        self.cleanup.atexit = False  # type: ignore[misc]
 
     def release(self):
         if "state" in self.slots:

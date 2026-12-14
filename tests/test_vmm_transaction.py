@@ -84,6 +84,7 @@ def _compiled_vmm_ops():
         "create_kv_tensors",
         "map_to_kv_tensors_with_result",
         "prepare_map_to_kv_tensors",
+        "recalibrate_physical_budget",
         "commit_prepared_map",
         "abort_prepared_map",
         "has_prepared_map",
@@ -122,10 +123,16 @@ def test_prepared_growth_preserves_callers_cuda_device(monkeypatch, tmp_path, ou
             tensors[0][:128].fill_(19)
             torch.cuda.synchronize(1)
             assert torch.all(tensors[0][:128] == 19).item()
-        else:
+        elif outcome == "capacity":
+            assert native.recalibrate_physical_budget()
+            assert torch.cuda.current_device() == 0
             result = native.prepare_map_to_kv_tensors("device-scope", [0], 0)
             assert not result["success"]
-            assert result["capacity_rejections"] == (1 if outcome == "capacity" else 0)
+            assert result["capacity_rejections"] == 1
+            assert not native.has_prepared_map("device-scope", 0)
+        else:
+            with pytest.raises(RuntimeError, match="KVCACHED_GPU_UTILIZATION"):
+                native.recalibrate_physical_budget()
             assert not native.has_prepared_map("device-scope", 0)
         assert torch.cuda.current_device() == 0
     finally:
@@ -395,35 +402,33 @@ def test_prepared_map_deduplicates_offsets_before_reserving(
         vmm_ops.shutdown_kvcached()
 
 
-def test_physical_growth_rejects_non_finite_utilization(monkeypatch):
+def test_physical_growth_rejects_non_finite_utilization(monkeypatch, tmp_path):
     vmm_ops = _compiled_vmm_ops()
-    valid_offsets, _invalid_offset = _create_layout(vmm_ops, False, False)
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
     monkeypatch.setenv("KVCACHED_GPU_UTILIZATION", "nan")
 
     try:
-        prepared = vmm_ops.prepare_map_to_kv_tensors(
-            "invalid-limit", [valid_offsets[0]], 0
-        )
-        assert not prepared["success"]
+        with pytest.raises(RuntimeError, match="KVCACHED_GPU_UTILIZATION"):
+            _create_layout(vmm_ops, False, False)
         assert not vmm_ops.has_prepared_map("invalid-limit", 0)
     finally:
         vmm_ops.shutdown_kvcached()
 
 
 def test_physical_growth_lock_rejects_symlink(monkeypatch, tmp_path):
+    import torch
+
     vmm_ops = _compiled_vmm_ops()
-    valid_offsets, _invalid_offset = _create_layout(vmm_ops, False, False)
     monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
-    device_id = vmm_ops.current_device_pci_bus_id()
+    with torch.cuda.device(0):
+        device_id = vmm_ops.current_device_pci_bus_id()
     safe_device_id = "".join(char if char.isalnum() else "_" for char in device_id)
     lock_path = tmp_path / f"kvcached-physical-growth-{safe_device_id}.lock.budget-v2"
     lock_path.symlink_to(tmp_path / "unrelated")
 
     try:
-        prepared = vmm_ops.prepare_map_to_kv_tensors(
-            "symlink-lock", [valid_offsets[0]], 0
-        )
-        assert not prepared["success"]
+        with pytest.raises(RuntimeError, match="open KV budget"):
+            _create_layout(vmm_ops, False, False)
         assert not vmm_ops.has_prepared_map("symlink-lock", 0)
     finally:
         vmm_ops.shutdown_kvcached()

@@ -199,7 +199,7 @@ def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", parallel)
     monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
     monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
-    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda: False)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda *, qsa: False)
 
     initialize = qsa.qsa_initializer(object)
     with pytest.raises(qsa.KVCachedConfigError, match="pipeline parallel size 1"):
@@ -217,7 +217,7 @@ def test_pipeline_rejects_lazy_mamba_tracking_before_allocation(monkeypatch):
     monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
     monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
     monkeypatch.setattr("kvcached.integration.sglang.rank_groups.pipeline_stages", lambda: 2)
-    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda: True)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda *, qsa: True)
     monkeypatch.setattr("kvcached.integration.sglang.scheduler.config.rank_coordination_fallback_reason", lambda: None)
     with pytest.raises(qsa.KVCachedConfigError, match="use --mamba-radix-cache-strategy extra_buffer"):
         qsa.qsa_initializer(object)(object(), device="cuda")
