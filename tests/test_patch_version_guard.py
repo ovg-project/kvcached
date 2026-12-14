@@ -26,6 +26,7 @@ try:
         is_integration_version_supported,
     )
     from kvcached.integration.sglang.patches import SGLANG_ALL_RANGE  # noqa: E402
+    from kvcached.integration.version_utils import VersionRange  # noqa: E402
     from kvcached.integration.vllm.patches import VLLM_ALL_RANGE  # noqa: E402
 finally:
     if _remove_torch_stub:
@@ -72,7 +73,12 @@ def test_patch_manager_rejects_unknown_version(monkeypatch):
     ("vllm", "0.34.0", True),
     # A newer engine would get only the patches without an upper bound.
     ("vllm", "0.35.0.dev5", False),
-    ("vllm", "0.35.0", False),
+    ("vllm", "0.35.0rc0", True),
+    ("vllm", "0.35.0rc0+cu129", True),
+    ("vllm", "0.35.0rc1", False),
+    ("vllm", "0.35.0", True),
+    ("vllm", "0.35.0+cu129", True),
+    ("vllm", "0.35.1.dev0", False),
     ("sglang", "0.5.12.post1", False),
     ("sglang", "0.5.13", True),
     ("sglang", "0.5.20.post1", True),
@@ -107,3 +113,8 @@ def test_autopatches_guard_versions_before_constructing_manager():
         assert source.index(guard) < source.index(
             f'patch_manager = PatchManager("{integration}")'
         )
+
+
+def test_pinned_release_keeps_its_local_build_constraint():
+    assert VersionRange("==0.5.20").contains("0.5.20")
+    assert not VersionRange("==0.5.20").contains("0.5.20+vendor")
