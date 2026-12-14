@@ -153,7 +153,8 @@ class _ElasticAllocatorMeta(ABCMeta):
             return True
         native_cls = getattr(cls, "_native_allocator_cls", None)
         return (native_cls is not None and isinstance(instance, native_cls)
-                and getattr(instance, "_kvcached_zero_attention", False) is True)
+                and (getattr(instance, "_kvcached_zero_attention", False) is True
+                     or getattr(instance, "_kvcached_native_dsa", False) is True))
 
 
 _SGLANG_BATCH_ALLOCATION = threading.local()
@@ -812,10 +813,9 @@ def _sglang_prefill_input_blocks(adder: Any, page_size: int) -> int:
     """New input blocks already included in this adder's total-token offset."""
     blocks = 0
     for req in getattr(adder, "can_run_list", ()):
-        extend_range = getattr(req, "extend_range", None)
-        if getattr(req, "extend_end", None) is not None:
+        if getattr(req, "extend_end", None) is not None:  # 0.5.22+
             start, end = req.prefix_len, req.extend_end
-        elif extend_range is not None:
+        elif (extend_range := getattr(req, "extend_range", None)) is not None:
             start, end = extend_range.start, extend_range.end
         else:
             start = len(getattr(req, "prefix_indices", ()))
@@ -1007,7 +1007,6 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
         counter.events[consumer].finish_event.synchronize()
     tree_cache = scheduler.tree_cache
     mamba_allocator = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
-    chunked_after = scheduler.chunked_req
     requeue: List[Any] = []
     for req in batch.reqs:
         if req is chunked_before:
@@ -1045,6 +1044,7 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
         if chunked_before is not None and chunked_before not in scheduler.chunked_reqs:
             move([chunked_before], scheduler.chunked_reqs)
     else:
+        chunked_after = scheduler.chunked_req
         if chunked_after is not None:
             chunked_after.inflight_middle_chunks -= 1
         scheduler.chunked_req = chunked_before
@@ -1154,6 +1154,11 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
         @functools.wraps(original_profile)
         def _patched_profile_available_bytes(owner, pre_model_load_memory: int) -> int:
             if not enable_kvcached() or not _is_supported_gpu_device(owner.device):
+                return original_profile(owner, pre_model_load_memory)
+            # The resident DSA builder can delegate back to eager native
+            # storage. Size that pool against the memory actually free.
+            native_dsa = getattr(owner, "_kvcached_use_native_dsa", None)
+            if native_dsa is not None and native_dsa():
                 return original_profile(owner, pre_model_load_memory)
 
             if getattr(owner, "post_capture_kv_active", False):
@@ -1492,8 +1497,16 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
             kernels = _import_sglang_allocator_kernels()
             alloc_extend_kernel = kernels.alloc_extend_kernel
             alloc_decode_kernel = kernels.alloc_decode_kernel
+            # Fixed-width scans in newer SGLang kernels no longer take bs_upper.
+            extend_needs_bs = "bs_upper" in getattr(alloc_extend_kernel, "arg_names", ("bs_upper",))
+            decode_needs_bs = "bs_upper" in getattr(alloc_decode_kernel, "arg_names", ("bs_upper",))
 
-            from sglang.srt.utils import get_num_new_pages, next_power_of_2
+            from sglang.srt.utils import next_power_of_2
+
+            try:
+                from sglang.srt.mem_cache.utils import get_num_new_pages
+            except ImportError:
+                from sglang.srt.utils import get_num_new_pages
 
             class ElasticPagedTokenToKVPoolAllocator(
                 BaseTokenToKVPoolAllocator,  # type: ignore[misc, valid-type]
@@ -1503,6 +1516,19 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
 
                 def __new__(cls, size=None, page_size=None, dtype=None,
                             device=None, kvcache=None, *args, **kwargs):
+                    if (cls._native_allocator_cls is not None
+                            and getattr(kvcache, "_kvcached_dsa_native_allocator", False) is True):
+                        return cls._native_allocator_cls(
+                            size, page_size, dtype, device, kvcache, *args, **kwargs)
+                    backing = getattr(kvcache, "_kvcached_dsa_mla_backing", None)
+                    if backing is not None:
+                        from kvcached.integration.sglang.dsa_allocator import (
+                            DSAPagedTokenToKVPoolAllocator,
+                        )
+
+                        return DSAPagedTokenToKVPoolAllocator(
+                            size, page_size, dtype, device, kvcache, *args, backing=backing,
+                            index_backing=getattr(kvcache, "_kvcached_dsa_index_backing", None), **kwargs)
                     if (cls._native_allocator_cls is not None
                             and _sglang_pool_has_zero_attention_layers(kvcache)):
                         # Zero-layer attention pool (e.g. pure Mamba2):
@@ -1617,8 +1643,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         last_loc_ptr=last_loc,
                         free_page_ptr=free_pages,
                         out_indices=out_indices,
-                        bs_upper=next_power_of_2(bs),
                         page_size=self.page_size,
+                        **({"bs_upper": next_power_of_2(bs)} if extend_needs_bs else {}),
                     )
                     return out_indices
 
@@ -1655,8 +1681,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         last_loc,
                         free_pages,
                         out_indices,
-                        next_power_of_2(bs),
-                        self.page_size,
+                        page_size=self.page_size,
+                        **({"bs_upper": next_power_of_2(bs)} if decode_needs_bs else {}),
                     )
                     return out_indices
 
@@ -2129,6 +2155,62 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     raise NotImplementedError(
                         _INTERLEAVED_PD_LAYOUT_ERROR)
 
+                def _init_kv_copy_and_warmup(self):
+                    # The tiled kernel uses one scalar per buffer as both
+                    # the token pitch and the byte count of a row.
+                    if not self._kv_buffers_independently_contiguous():
+                        self._kv_copy_config = None
+                        return
+
+                    legacy_copy = not has_buffer_seam and self.layer_num > 0
+                    if legacy_copy:
+                        # The legacy allocation normally builds these tables
+                        # inline. Build them here only when copy is enabled.
+                        self.k_data_ptrs = torch.tensor(
+                            [buf.data_ptr() for buf in self.k_buffer],
+                            dtype=torch.uint64, device=self.device,
+                        )
+                        self.v_data_ptrs = torch.tensor(
+                            [buf.data_ptr() for buf in self.v_buffer],
+                            dtype=torch.uint64, device=self.device,
+                        )
+                        self.data_ptrs = torch.cat((self.k_data_ptrs, self.v_data_ptrs))
+                        self.data_strides = torch.tensor(
+                            [math.prod(buf.shape[1:]) * buf.element_size()
+                             for buf in (*self.k_buffer, *self.v_buffer)],
+                            dtype=torch.int64, device=self.device,
+                        )
+                    super()._init_kv_copy_and_warmup()
+                    if legacy_copy:
+                        # The manager can remap slot zero as soon as it starts.
+                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
+
+                def _move_interleaved_kv_cache(self, tgt_loc, src_loc):
+                    # Advanced indexing walks the real strides, mirroring
+                    # SGLang's move_kv_cache_native for NHD buffers.
+                    if tgt_loc.numel() == 0:
+                        return
+                    tgt = tgt_loc.view(-1).long()
+                    src = src_loc.view(-1).long()
+                    for k_cache, v_cache in zip(self.k_buffer, self.v_buffer):
+                        k_cache[tgt] = k_cache[src]
+                        v_cache[tgt] = v_cache[src]
+
+                if hasattr(MHATokenToKVPool, "_move_kv_cache_impl"):
+                    # 0.5.15+: the native entry point does the OOB checks.
+                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
+                        if self._kv_buffers_independently_contiguous():
+                            return super()._move_kv_cache_impl(tgt_loc, src_loc)
+                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+                else:
+                    def move_kv_cache(self, tgt_loc, src_loc):
+                        if self._kv_buffers_independently_contiguous():
+                            return super().move_kv_cache(tgt_loc, src_loc)
+                        size_limit = self.size + self.page_size
+                        mem_pool_mod.maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
+                        mem_pool_mod.maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
+                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
@@ -2164,44 +2246,11 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         # for interleaved views would make the kernel walk
                         # and overwrite unrelated bytes. Leave them unset
                         # instead so an unexpected consumer fails with
-                        # AttributeError, matching pre-0.5.16 elastic
-                        # pools, which never had them.
+                        # AttributeError.
                         if self._kv_buffers_independently_contiguous():
                             super()._init_data_ptrs_and_strides()
-
-                    def _init_kv_copy_and_warmup(self):
-                        # The warmup launches the copy kernel over the
-                        # pointer tables, which the interleaved layout
-                        # does not publish; move_kv_cache below covers
-                        # that layout without the kernel.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._init_kv_copy_and_warmup()
-                        else:
-                            self._kv_copy_config = None
-
-                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
-                        # Native move strategy hook (the base
-                        # move_kv_cache already did the OOB checks). For
-                        # interleaved views, advanced indexing on the
-                        # views walks the real strides, mirroring the
-                        # native move_kv_cache_native fallback; scale
-                        # buffers cannot exist here because quantized
-                        # recipes are refused above.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._move_kv_cache_impl(tgt_loc, src_loc)
-                            return
-                        if tgt_loc.numel() == 0:
-                            return
-                        tgt = tgt_loc.view(-1).long()
-                        src = src_loc.view(-1).long()
-                        for k_cache, v_cache in zip(self.k_buffer,
-                                                    self.v_buffer):
-                            k_cache[tgt] = k_cache[src]
-                            v_cache[tgt] = v_cache[src]
                 else:
-                    # Before 0.5.16 _create_buffers() is a single stage
-                    # (any pointer derivation is inlined after allocation),
-                    # so it is replaced whole, as before.
+                    # Before 0.5.16 _create_buffers() is a single stage.
                     def _create_buffers(self):
                         self._create_buffers_elastic()
 
@@ -2317,12 +2366,16 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     self.qk_rope_head_dim = qk_rope_head_dim
                     self.use_dsa = use_dsa
                     self.dcp_replicated = dcp_replicated
-                    if use_dsa and dtype == torch.float8_e4m3fn and override_kv_cache_dim is not None:
-                        self.dsa_kv_cache_store_fp8 = True
-                        self.kv_cache_dim = override_kv_cache_dim
-                    else:
-                        self.dsa_kv_cache_store_fp8 = False
-                        self.kv_cache_dim = kv_lora_rank + qk_rope_head_dim
+                    self.dsa_kv_cache_store_fp8 = (
+                        use_dsa
+                        and dtype == torch.float8_e4m3fn
+                        and override_kv_cache_dim is not None
+                    )
+                    self.kv_cache_dim = (
+                        cast(int, override_kv_cache_dim)
+                        if self.dsa_kv_cache_store_fp8
+                        else (kv_lora_rank + qk_rope_head_dim)
+                    )
                     # Attributes from parent that we skip but inherited methods may need
                     self.custom_mem_pool = None
 
@@ -3166,6 +3219,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 return slots
 
             def free(self, free_index, *, owned: bool = False) -> None:
+                # ``owned`` only spares a deferred free a copy; this one frees at once.
                 if free_index.numel() == 0:
                     return
                 block_ids = free_index.tolist()
@@ -4204,6 +4258,8 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
                 return original(owner, req)
             # A successful peer can still have its row rolled back. Keep the
             # lock with this request until all ranks can publish the batch.
+            # On 1.0.0 a later turn unparks the session row here instead,
+            # which must wait for the same verdict.
             pending.append(functools.partial(original, owner, req))
 
         self._mark_as_patched(take, marker)
@@ -4745,7 +4801,10 @@ class _PrefixCacheShrinkReclaimer:
         full = _token_kv_managers(allocator, component="full")
         self.swa = any(manager is item for item in swa) and not any(manager is item for item in full)
         native = getattr(allocator, "logical_attn_allocator", allocator)
-        backings = [getattr(native, "_kvcached_dsv4_backing", None)]
+        self.dsa = getattr(native, "_kvcached_native_dsa", False) is True
+        backings = [getattr(native, "_kvcached_dsv4_backing", None),
+                    getattr(native, "_kvcached_dsa_mla_backing", None),
+                    getattr(native, "_kvcached_dsa_index_backing", None)]
         for name in ("_kvcached_dsv4_full_backings", "_kvcached_dsv4_swa_backings"):
             backings.extend(getattr(native, name, ()))
         self.native_backing = next((item for item in backings
@@ -4757,8 +4816,12 @@ class _PrefixCacheShrinkReclaimer:
 
     def _cache(self) -> Tuple[Any, Any, int]:
         cache = getattr(self._scheduler(), "tree_cache", None)
-        evictable = (getattr(cache, "swa_evictable_size", None) if self.swa else
-                     getattr(cache, "full_evictable_size", None) or getattr(cache, "evictable_size", None))
+        if self.dsa:
+            evictable = getattr(cache, "evictable_size", None)
+        elif self.swa:
+            evictable = getattr(cache, "swa_evictable_size", None)
+        else:
+            evictable = getattr(cache, "full_evictable_size", None) or getattr(cache, "evictable_size", None)
         manager = self.manager
         tokens_per_page = (manager.page_size // manager.block_mem_size
                            * max(1, int(getattr(cache, "page_size", 1) or 1)))
@@ -4855,6 +4918,8 @@ def _token_kv_managers(allocator: Any, *, component: Optional[str] = None) -> Li
     backings = [
         (getattr(allocator, "_kvcached_dsv4_backing", None), "swa"),
         (getattr(allocator, "_kvcached_dsv4_full_backing", None), "full"),
+        (getattr(allocator, "_kvcached_dsa_mla_backing", None), "full"),
+        (getattr(allocator, "_kvcached_dsa_index_backing", None), "full"),
     ]
     backings.extend((backing, "full") for backing in
                     getattr(allocator, "_kvcached_dsv4_full_backings", ()))
@@ -4924,9 +4989,9 @@ def _sglang_lockstep_shrink_groups(scheduler: Any) -> List[Any]:
     micro-batch in each slot of ``event_loop_pp``, so they reach the idle
     hook on the same pass, like TP ranks do. The PD loops and DP attention do
     not keep that order. With HiCache, whether a device prefix can go
-    depends on the rank's own host backups, so an agreed count can still
-    pick different victims; only a write-through cache whose ranks agree on
-    the victims themselves (#641) takes part, and only without a pipeline.
+    depends on the rank's own host pool, so an agreed count can still pick
+    different victims; only a cache whose ranks agree on the victims
+    themselves (#641) takes part, and only without a pipeline.
     """
     if _sglang_parallel_size(scheduler) == 1:
         return []
@@ -4941,8 +5006,7 @@ def _sglang_lockstep_shrink_groups(scheduler: Any) -> List[Any]:
     elif hicache:
         from kvcached.integration.sglang.hicache_retention import shrink_trim_cache
 
-        # Victim agreement trims only a write-through cache (_excess), and
-        # only where its protocol is installed.
+        # Victim agreement needs its protocol installed.
         if shrink_trim_cache(scheduler) is None:
             return []
     return stage_cpu_groups()
@@ -4954,18 +5018,44 @@ _LOCKSTEP_SHRINK_INTERVAL = 8
 
 
 def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
-                          groups: Sequence[Any]) -> List[int]:
+                          groups: Sequence[Any], hicache: Any = None) -> List[int]:
     """The [full, SWA] tokens some rank of the group still needs evicted.
 
     Counts go by component, not by position: pipeline stages hold different
     layers and need not have the same pools. Every rank reduces, even one
-    without a reclaimer, so the collective always matches.
+    without a reclaimer, so the collective always matches. With HiCache
+    the group also agrees on write policy and backup-pool support.
     """
     counts = [0, 0]
     for reclaimer in reclaimers:
         slot = int(reclaimer.swa)
         counts[slot] = max(counts[slot], reclaimer.shrink_tokens())
+    if hicache is not None:
+        from kvcached.integration.sglang.hicache_retention import _backup_host_pool, _write_through
+
+        through = _write_through(hicache)
+        counts += [int(through), int(not through), int(not through and _backup_host_pool(hicache) is None)]
     return reduce_counts(counts, groups, "MAX")
+
+
+def _hold_hicache_shrink(scheduler: Any, agreed: Sequence[int]) -> bool:
+    """Hold HiCache shrinks when ranks cannot agree on safe write-back victims.
+
+    Ranks on different policies cannot agree on what a victim is. The flags
+    come from one reduce, so every rank decides alike. While they hold, the
+    pools report a lower max unsupported to kvctl and only cap growth.
+    """
+    hold = bool((agreed[2] and agreed[3]) or agreed[4])
+    if hold != getattr(scheduler, "_kvcached_hicache_shrink_held", False):
+        scheduler._kvcached_hicache_shrink_held = hold
+        if hold:
+            reason = "unsupported write-back host pool" if agreed[4] else "different HiCache write policies"
+            logger.warning("Holding KV pool shrinks: %s", reason)
+        for manager in getattr(scheduler, "_kvcached_control_managers", ()):
+            control = getattr(manager, "_runtime_control", None)
+            if control is not None:
+                control.hold_shrink(hold)
+    return hold
 
 
 def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
@@ -4991,7 +5081,12 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
     from kvcached.integration.sglang import hicache_retention
 
     hicache = getattr(scheduler, "_kvcached_shrink_hicache", None)
-    if hicache is not None and hicache_retention.parallel_hicache_trim_pending(hicache):
+    pending = hicache is not None and hicache_retention.parallel_hicache_trim_pending(hicache)
+    if not pending and passes % _LOCKSTEP_SHRINK_INTERVAL:
+        return
+    agreed = _agreed_shrink_tokens(reclaimers, groups, hicache)
+    held = hicache is not None and _hold_hicache_shrink(scheduler, agreed)
+    if pending:
         # A HiCache trim does bounded work per pass. The ranks started it on
         # the same pass and its verdicts are group votes, so they continue
         # and finish it together. kvctl may have raised the limit since the
@@ -4999,18 +5094,15 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
         # A partial raise keeps the old target, since a new one would restart
         # the plan's index; the check on the next pass bounds the excess to
         # one poll.
-        if _agreed_shrink_tokens(reclaimers, groups)[0] > 0:
+        if agreed[0] > 0 and not held:
             hicache_retention.evict_parallel_hicache(hicache, 0)
         else:
             hicache_retention.cancel_parallel_hicache_trim(hicache)
-    elif passes % _LOCKSTEP_SHRINK_INTERVAL:
-        return
     else:
-        agreed = _agreed_shrink_tokens(reclaimers, groups)
         # Pipeline stages share the logical prefix tree even when a stage
         # has no local backing pool for the component that requested space.
-        for slot, tokens in enumerate(agreed):
-            if tokens <= 0:
+        for slot, tokens in enumerate(agreed[:2]):
+            if tokens <= 0 or held:
                 continue
             if hicache is None:
                 _evict_shrink_tokens(scheduler.tree_cache, tokens, swa=bool(slot))
@@ -5228,6 +5320,12 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                                    # HiCache victim agreement covers only the full component.
                                    if not (reclaimer.swa and sched_self._kvcached_shrink_hicache is not None)]
                                   if sched_self._kvcached_shrink_lockstep_groups else [])
+                    hicache = getattr(sched_self, "_kvcached_shrink_hicache", None)
+                    if hicache is not None:
+                        # Publish capability only after every rank has checked
+                        # its layout and policy, even if the server never idles.
+                        agreed = _agreed_shrink_tokens((), sched_self._kvcached_shrink_lockstep_groups, hicache)
+                        control_options["initially_held"] = _hold_hicache_shrink(sched_self, agreed)
                     sched_self._kvcached_control_managers = initialize_runtime_controls(
                         "sglang", ranks=ranks, **control_options,
                         can_shrink=lambda manager: any(

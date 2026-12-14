@@ -8,6 +8,7 @@ import torch
 
 from kvcached import runtime_reservations
 from kvcached.kv_cache_manager import KVCacheManager
+from kvcached.kv_geometry import PAGE_GRANULARITY
 from kvcached.observability import (
     RuntimeReservationSnapshot,
     build_runtime_snapshot,
@@ -29,6 +30,7 @@ from kvcached.tp_ipc_util import (
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
     PAGE_SIZE,
+    KVCachedConfigError,
     get_kvcached_logger,
     get_page_size_for_block,
     normalize_gpu_device,
@@ -503,6 +505,22 @@ def kv_cache_pool_operation_snapshot_dicts() -> List[Dict[str, Any]]:
     return get_registered_kv_cache_pool_operation_snapshot_dicts(integration="vllm")
 
 
+def _create_registered_kv_tensors(
+    num_blocks: int, layer_bytes: int, dtype_size: int, device: str, num_layers: int,
+    num_kv_buffers: int, group_id: int, unified_pool: bool, page_size: int,
+):
+    capacity = {
+        "num_blocks": num_blocks, "ftensor_bytes_per_layer": layer_bytes,
+        "num_layers": num_layers, "num_kv_buffers": num_kv_buffers, "page_size": page_size,
+    }
+    # A manager constructed first may map pages as soon as creation completes.
+    _validate_registered_managers(group_id, capacity)
+    raw = create_kv_tensors(layer_bytes, dtype_size, device, num_layers, num_kv_buffers=num_kv_buffers,
+                            group_id=group_id, unified_pool=unified_pool, page_size=page_size)
+    _created_kv_tensor_capacity[group_id] = capacity
+    return raw
+
+
 def alloc_kv_cache(
     kvcache_shape: Tuple[int, ...],
     block_size: int,
@@ -679,30 +697,10 @@ def alloc_kv_cache(
     # (= gpu_mem_bytes_per_layer_k_or_v * num_k_or_v) above, which already
     # accounts for both K and V.
     compound_num_kv_buffers = 1 if unified_pool else num_k_or_v
-    created_capacity = {
-        "num_blocks": num_blocks_per_layer,
-        "ftensor_bytes_per_layer": ftensor_bytes_per_layer,
-        "num_layers": num_layers,
-        "num_kv_buffers": compound_num_kv_buffers,
-        "page_size": page_size,
-    }
-    # Manager-first order: a KVCacheManager for this group may already exist,
-    # polling kv_tensors_created() from its _post_init thread and mapping
-    # pages as soon as it flips. Validate it against the geometry about to be
-    # created before create_kv_tensors() makes the tensors available for
-    # mapping (issue #437).
-    _validate_registered_managers(group_id, created_capacity)
-    raw_kv_tensors = create_kv_tensors(
-        ftensor_bytes_per_layer, dtype.itemsize, device, num_layers,
-        num_kv_buffers=compound_num_kv_buffers, group_id=group_id,
-        unified_pool=unified_pool,
-        page_size=page_size,
+    raw_kv_tensors = _create_registered_kv_tensors(
+        num_blocks_per_layer, ftensor_bytes_per_layer, dtype.itemsize, device, num_layers,
+        compound_num_kv_buffers, group_id, unified_pool, page_size,
     )
-
-    # Record the geometry actually created for this group so that
-    # get_kv_cache_manager() can refuse (or derive) a manager configuration
-    # that does not match it (issue #437).
-    _created_kv_tensor_capacity[group_id] = created_capacity
 
     actual_kvcache_shape: List[int] = list(kvcache_shape)
     actual_kvcache_shape[blocks_dim_idx] = num_blocks_per_layer
@@ -967,6 +965,7 @@ def _resolve_manager_num_blocks(
     num_layers: int,
     num_kv_buffers: int,
     group_id: int,
+    page_size: Optional[int] = None,
 ) -> int:
     """Validate or derive the manager's block capacity for ``group_id``.
 
@@ -993,7 +992,7 @@ def _resolve_manager_num_blocks(
     if num_blocks is None:
         num_blocks = _created_capacity_num_blocks(record, block_mem_size, num_kv_buffers)
     _validate_manager_against_created_tensors(
-        record, num_blocks, block_mem_size, num_layers, num_kv_buffers, group_id
+        record, num_blocks, block_mem_size, num_layers, num_kv_buffers, group_id, page_size
     )
     return num_blocks
 
@@ -1006,6 +1005,7 @@ def get_kv_cache_manager(
     num_kv_buffers: int = 2,
     group_id: int = 0,
     pool_name: Optional[str] = None,
+    permanent_block_ids: tuple[int, ...] = (),
 ) -> KVCacheManager:
     """Create and register the KVCacheManager for one KV cache group.
 
@@ -1015,12 +1015,29 @@ def get_kv_cache_manager(
     manager is created first, ``alloc_kv_cache`` runs the same validation
     before creating the tensors.
     """
+    return _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_buffers,
+                                 group_id, pool_name, None, permanent_block_ids=permanent_block_ids)
+
+
+def _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_buffers,
+                          group_id, pool_name, page_size, *, permanent_block_ids=()) -> KVCacheManager:
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
 
+    block_bytes = block_size * cell_size
+    if block_bytes <= 0:
+        raise ValueError("KV block size in bytes must be positive")
+    resolved_page_size = get_page_size_for_block(block_bytes, PAGE_SIZE) if page_size is None else page_size
+    if page_size is not None and (page_size <= 0 or page_size % PAGE_GRANULARITY):
+        raise KVCachedConfigError("Manager page size must be a positive multiple of 2 MiB")
     num_blocks = _resolve_manager_num_blocks(
-        num_blocks, block_size, cell_size, num_layers, num_kv_buffers, group_id
+        num_blocks, block_size, cell_size, num_layers, num_kv_buffers, group_id, resolved_page_size
     )
+    if page_size is not None and num_blocks * block_bytes < page_size:
+        minimum = (page_size + block_bytes - 1) // block_bytes
+        raise KVCachedConfigError(
+            f"KV pool has {num_blocks} blocks and needs at least {minimum} for one physical page"
+        )
 
     manager = KVCacheManager(
         num_blocks,
@@ -1035,7 +1052,9 @@ def get_kv_cache_manager(
         reserve_null_block=True,
         pool_name=pool_name,
         defer_physical_release=_async_sched,
-        page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
+        page_size=resolved_page_size,
+        permanent_block_ids=permanent_block_ids,
+        reserve_padding_together=bool(permanent_block_ids),
     )
     register_kv_cache_pool(
         manager,

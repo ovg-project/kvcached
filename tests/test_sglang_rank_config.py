@@ -186,3 +186,45 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
         register.return_value.assert_called_once_with(install)
     else:
         register.assert_not_called()
+
+
+@pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
+def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hooks, priority, uses_native):
+    import torch
+
+    from kvcached.integration import sglang
+    from kvcached.integration.sglang import dsa_pool
+    from kvcached.integration.sglang.scheduler import rank_coordination
+
+    class Pool:
+        def _create_buffers(self):
+            pass
+
+        def _create_index_key_cache(self):
+            pass
+
+    class Configurator:
+        device = "cuda"
+        is_draft_worker = False
+        spec_algorithm = NS(is_none=lambda: True)
+        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+
+        def _build_dsa_kv_pool(self):
+            return Pool()
+
+    runtime["parallel"].tp_size = 2
+    runtime["parallel"].attn_dp_size = runtime["parallel"].attn_dcp_size = 1
+    runtime["memory"].enable_unified_cache_external_linker = False
+    runtime["exec"].features = NS(enable_memory_saver=False)
+    runtime["schedule"].enable_priority_scheduling = priority
+    runtime["schedule"].disable_priority_preemption = False
+    module = NS(KVCacheConfigurator=Configurator, DSATokenToKVPool=Pool,
+                **{f"get_{k}": lambda value=v: value for k, v in runtime.items()})
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(dsa_pool, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(sglang, "interfaces", NS(per_layer_layout_available=lambda: True), raising=False)
+    monkeypatch.setattr(rank_coordination, "installed", lambda: hooks)
+    assert dsa_pool.ResidentDSAPoolPatch().patch_resident_dsa(module)
+    config = module.KVCacheConfigurator()
+    assert config._kvcached_use_native_dsa() is uses_native
+    assert getattr(config._build_dsa_kv_pool(), "_kvcached_dsa_native_allocator", False) is uses_native
