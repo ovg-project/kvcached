@@ -19,6 +19,7 @@ from kvcached.integration.vllm.patches import ElasticBlockPoolPatch
     ("0.28.0", True),
     ("0.29.0", True),
     ("0.30.0", True),
+    ("0.31.0", True),
 ])
 def test_native_metadata_is_selected_from_026(version, use_native):
     target = ModuleType("_versioned_elastic_pool")
@@ -44,7 +45,7 @@ def test_native_pool_rejects_unpinned_blocks():
         NativeBlockPoolMixin.unpin_blocks(NativeBlockPoolMixin.__new__(NativeBlockPoolMixin), [])
 
 
-@pytest.mark.parametrize("version", [None, "0.25.0", "0.29.0", "0.31.0"])
+@pytest.mark.parametrize("version", [None, "0.25.0", "0.29.0", "0.32.0"])
 def test_events_reject_unvalidated_versions_before_pool_allocation(version):
     from kvcached.utils import KVCachedConfigError
 

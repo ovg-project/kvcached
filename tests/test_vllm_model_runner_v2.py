@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with actual vLLM 0.29/0.30 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.31 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.")):
-    pytest.skip("requires the vLLM 0.29/0.30 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.")):
+    pytest.skip("requires the vLLM 0.29–0.31 view contract", allow_module_level=True)
 
 import torch
 from vllm.v1.core.kv_cache_utils import (
@@ -276,6 +276,8 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    if counts == (30, 31) and hasattr(mla, "block_stride_alignment"):
+        mla = dataclasses.replace(mla, block_stride_alignment=mla.state_content_size_bytes)
     stages = [resident_dsa_config(n, n, mla) for n in counts]
     specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
     original = kv_cache_utils._get_kv_cache_bytes_per_block
@@ -748,12 +750,14 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
                                            get_resolved_kv_cache_layout=lambda: layout),
         model_config=types.SimpleNamespace(max_model_len=1, original_max_model_len=1),
         device_config=types.SimpleNamespace(device_type="cuda"),
-        parallel_config=types.SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        parallel_config=types.SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1,
+                                              prefill_context_parallel_size=1),
         scheduler_config=types.SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
         attention_config=types.SimpleNamespace(hisparse_config=None),
         speculative_config=None,
         num_speculative_tokens=draft_tokens,
+        num_prefill_lookahead_tokens=draft_tokens,
     )
     kwargs = dict(head_size=128, dtype=torch.bfloat16, compress_ratio=4,
                   cache_config=engine.cache_config, vllm_config=engine)

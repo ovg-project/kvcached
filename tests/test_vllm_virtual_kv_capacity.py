@@ -300,6 +300,53 @@ def test_determine_available_memory_injects_automatic_virtual_budget(
     capacity.assert_not_called()
 
 
+@pytest.mark.parametrize(("version", "randomize", "fail"), [
+    ("0.30.0", True, False), ("0.31.0", False, False), ("0.31.0", True, False),
+    ("0.31.0", True, True),
+])
+def test_worker_preserves_native_profile_context(monkeypatch, patches, version, randomize, fail):
+    events: list[object] = []
+    _install_memory_profiling(monkeypatch, torch_peak_increase=50, events=events)
+
+    @contextlib.contextmanager
+    def scope(name):
+        events.append(("enter", name))
+        try:
+            yield
+        finally:
+            events.append(("exit", name))
+
+    def profile_run(**kwargs):
+        events.append(("forward", kwargs))
+        if fail:
+            raise RuntimeError("profile failed")
+
+    class Worker:
+        init_device = determine_available_memory = mock.Mock(side_effect=AssertionError)
+        init_snapshot = object()
+        requested_memory = 800
+        cache_config = _worker_config()
+        model_runner = types.SimpleNamespace(model_memory_usage=200, profile_run=profile_run)
+
+        def _scoped_allocator_max_split(self, *, max_split_size_mb):
+            return scope(max_split_size_mb)
+
+    if version == "0.31.0":
+        setattr(Worker, "randomize_dummy_inputs", property(lambda self: randomize))
+    worker = _patch_worker(patches, monkeypatch, Worker)()
+    if fail:
+        with pytest.raises(RuntimeError, match="profile failed"):
+            worker.determine_available_memory()
+    else:
+        assert worker.determine_available_memory() == 550
+    expected: list[object] = ["profile_enter"]
+    if version == "0.30.0":
+        expected.append(("forward", {}))
+    else:
+        expected.extend([("enter", 20), ("forward", {"randomize_inputs": randomize}), ("exit", 20)])
+    assert events == (expected if fail else [*expected, "profile_exit"])
+
+
 def test_determine_available_memory_records_but_ignores_cudagraph_estimate(
     monkeypatch, patches
 ):
@@ -790,3 +837,23 @@ def test_kvcached_disabled_keeps_original_memory_paths(monkeypatch, patches):
     assert worker.determine_available_memory() == 123
     init_device.assert_called_once()
     determine.assert_called_once()
+
+
+def test_selective_kv_release_rejects_before_native_discard(patches, monkeypatch):
+    native = mock.Mock(return_value="native release")
+
+    class EngineCore:
+        def release_kv_cache_memory(self, **kwargs):
+            return native(**kwargs)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.31.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    engine = object.__new__(EngineCore)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    with pytest.raises(patches.KVCachedConfigError, match="Selective KV memory release"):
+        engine.release_kv_cache_memory()
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    assert engine.release_kv_cache_memory(reset_connector=False) == "native release"
+    native.assert_called_once_with(reset_connector=False)
