@@ -110,7 +110,8 @@ def evict_prefix_cache(cache: Any, params: "EvictParams") -> Any:
     Parallel execution and unsupported caches keep native victim selection.
     """
     if (
-        params.num_tokens <= 0
+        not hasattr(params, "mamba_num")
+        or params.num_tokens <= 0
         or ((getattr(params, "swa_num_tokens", 0) or getattr(params, "window_num_tokens", {}))
             and len(getattr(cache, "tree_components", ()) or ()) < 2)
         or params.mamba_num
