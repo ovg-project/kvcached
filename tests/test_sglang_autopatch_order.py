@@ -21,13 +21,17 @@ def _registered(monkeypatch, version):
 
 @pytest.mark.parametrize("version,enabled", [
     ("0.5.20", True), ("0.5.21", False), ("0.5.23", False),
-    ("0.5.24.dev1+gcd1dc28", True), ("0.5.24.dev1+g123", False),
+    ("0.5.24.dev1+gcd1dc28", True),
     ("1.0.0", True), ("1.0.0+cu130", True),
 ])
 def test_qsa_is_separate_from_engine_support(monkeypatch, version, enabled):
     patches = _registered(monkeypatch, version)
     assert "ElasticAllocatorPatch" in patches
     assert ("QSAIndexPatch" in patches) is enabled
+
+
+def test_unrecognized_qsa_preview_registers_no_patches(monkeypatch):
+    assert not _registered(monkeypatch, "0.5.24.dev1+g123")
 
 
 def test_virtual_capacity_patch_runs_after_memory_pool_aliases(monkeypatch):
