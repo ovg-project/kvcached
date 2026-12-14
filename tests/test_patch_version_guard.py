@@ -62,8 +62,8 @@ def test_patch_manager_rejects_unknown_version(monkeypatch):
 
 
 @pytest.mark.parametrize("library,detected_version,supported", [
-    ("vllm", "0.16.0", False),
-    ("vllm", "0.17.0", True),
+    ("vllm", "0.19.1", False),
+    ("vllm", "0.20.0", True),
     ("vllm", "0.30.1", True),
     # A newer engine would get only the patches without an upper bound.
     ("vllm", "0.31.0.dev5", False),

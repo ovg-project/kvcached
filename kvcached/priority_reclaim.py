@@ -74,6 +74,7 @@ class PriorityReclaimGroup:
         if self.failed or not self.active or not any(self.asks) or size > self.limit:
             return False
         self._consume(size)
+        member._dense_reusable_pages = None
         member._priority_retired_ids = claimed | {page_id}
         retained: set[int] = getattr(member, "_priority_retained_ids", set())
         retained.discard(page_id)
@@ -123,6 +124,8 @@ class PriorityReclaimGroup:
                 retained: set[int] = getattr(member, "_priority_retained_ids", set())
                 for page_id in member._retiring_page_ids():
                     if not self.claim(member, page_id):
+                        if page_id not in retained:
+                            member._dense_reusable_pages = None
                         retained.add(page_id)
                 member._priority_retained_ids = retained
             for member in self.release_members:

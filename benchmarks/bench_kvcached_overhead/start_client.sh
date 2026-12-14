@@ -1,5 +1,5 @@
 #!/bin/bash
-set -x
+set -ex
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ENGINE_DIR=$(cd "$SCRIPT_DIR/../../engine_integration" && pwd)
@@ -19,10 +19,9 @@ op=$1
 
 
 if [ "$op" == "vllm" ]; then
-    source "$ENGINE_DIR/vllm-v0.9.2/.venv/bin/activate"
+    source "$ENGINE_DIR/vllm-pip-venv/bin/activate"
     uv pip install pandas datasets
-    pushd $ENGINE_DIR/vllm-v0.9.2/benchmarks
-    python benchmark_serving.py --backend=vllm \
+    vllm bench serve --backend=vllm --temperature 0 \
       --model $MODEL \
       --dataset-name sharegpt \
       --dataset-path $SCRIPT_DIR/ShareGPT_V3_unfiltered_cleaned_split.json \
@@ -30,9 +29,8 @@ if [ "$op" == "vllm" ]; then
       --num-prompts $NUM_PROMPTS \
       --port $VLLM_PORT
     deactivate
-    popd
 elif [ "$op" == "sgl" -o "$op" == "sglang" ]; then
-    source "$ENGINE_DIR/sglang-v0.4.6.post2/.venv/bin/activate"
+    source "$ENGINE_DIR/sglang-pip-venv/bin/activate"
     pushd $SCRIPT_DIR
     python -m sglang.bench_serving --backend sglang-oai \
       --model $MODEL \

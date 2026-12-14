@@ -464,7 +464,7 @@ def _evict_radix_cache_page_aware(
         has_callback = hasattr(full, "session_ref_eviction_strategy")
         callback = getattr(full, "session_ref_eviction_strategy", None)
         if has_callback:
-            full.session_ref_eviction_strategy = tree.eviction_strategy.get_priority
+            setattr(full, "session_ref_eviction_strategy", tree.eviction_strategy.get_priority)
         try:
             result = radix_cache.evict(
                 replace(params, num_tokens=token_count, swa_num_tokens=0, mamba_num=0)
@@ -472,7 +472,7 @@ def _evict_radix_cache_page_aware(
         finally:
             tree.eviction_strategy = original_strategy
             if has_callback:
-                full.session_ref_eviction_strategy = callback
+                setattr(full, "session_ref_eviction_strategy", callback)
         if result is not None and result.num_tokens_evicted != token_count:
             raise RuntimeError("SGLang radix eviction did not honor the exact selected-node budget")
         return result
