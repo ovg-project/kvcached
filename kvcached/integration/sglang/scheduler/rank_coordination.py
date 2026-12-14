@@ -38,6 +38,7 @@ from .rank_plan import (
 LOG = logging.getLogger(__name__)
 _ACTIVE: ContextVar[Any] = ContextVar("kvcached_rank_coordination", default=None)
 _PATCHED = False
+_QSA_ONLY = False
 
 
 def active():
@@ -671,23 +672,53 @@ def _runtime(scheduler):
     return runtime
 
 
-def installed() -> bool:
-    return _PATCHED
+def installed(*, qsa: bool = False) -> bool:
+    return _PATCHED and (qsa or not _QSA_ONLY)
 
 
 def patch_rank_coordination(scheduler_module) -> bool:
-    global _PATCHED
+    global _PATCHED, _QSA_ONLY
     if _PATCHED:
         return True
     if not _enabled("ENABLE_KVCACHED"):
         return False
-    from sglang.srt.constrained.grammar_manager import GrammarManager
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+    try:
+        from sglang.srt.constrained.grammar_manager import GrammarManager
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+    except ImportError:
+        return False
 
     from .pipeline import patch_pipeline_progress, select_rank_coordination
 
-    Scheduler = scheduler_module.Scheduler
+    Scheduler = getattr(scheduler_module, "Scheduler", None)
+    if Scheduler is None:
+        return False
+    hooks = (
+        (Scheduler, ("get_next_batch_to_run", "get_new_batch_prefill",
+                     "get_num_allocatable_reqs", "run_batch")),
+        (PrefillAdder, ("add_one_req", "_select_prefill_admission",
+                       "_commit_prefill_admission", "add_chunked_req")),
+        (SchedulePolicy, ("calc_priority",)),
+        (GrammarManager, ("get_ready_grammar_requests",)),
+        (ScheduleBatch, ("check_decode_mem", "prepare_for_extend", "prepare_for_decode")),
+    )
+    if not all(callable(getattr(owner, name, None))
+               for owner, names in hooks for name in names):
+        return False
+    budget_properties = {}
+    for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens"):
+        prop = getattr(PrefillAdder, name, None)
+        if name == "rem_swa_tokens" and prop is None:
+            # New QSA adders charge windows through memory_budget. Preserve
+            # the native fallback for DSV4 and GLM on these schedulers.
+            from .config import supports_qsa
+
+            if supports_qsa() and callable(getattr(PrefillAdder, "_request_slot_reserve_for_req", None)):
+                continue
+        if not isinstance(prop, property) or prop.fget is None:
+            return False
+        budget_properties[name] = prop
     original_init = Scheduler.__init__
 
     @functools.wraps(original_init)
@@ -768,14 +799,6 @@ def patch_rank_coordination(scheduler_module) -> bool:
             if hasattr(admission, name)
         }
 
-    budget_properties = {
-        name: getattr(PrefillAdder, name)
-        for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens")
-        if name != "rem_swa_tokens" or hasattr(PrefillAdder, name)
-    }
-    for name, prop in budget_properties.items():
-        if not isinstance(prop, property):
-            raise RuntimeError(f"unsupported PrefillAdder budget property: {name}")
     for name, prop in budget_properties.items():
 
         def coordinated_budget(original, stage):
@@ -1496,5 +1519,6 @@ def patch_rank_coordination(scheduler_module) -> bool:
     Scheduler.run_batch = run
     patch_pipeline_progress(Scheduler)
     Scheduler.__init__ = initialize
+    _QSA_ONLY = "rem_swa_tokens" not in budget_properties
     _PATCHED = True
     return True

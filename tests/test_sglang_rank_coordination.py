@@ -598,6 +598,30 @@ class CoordinationTests(ContextTestCase):
         self.assertEqual(plans.common_funded_rows(2, [(1, 2), (1, 2)]), 1)
         self.assertEqual(plans.common_funded_rows(3, [(2, None), (0, 2)]), 2)
 
+    def test_separate_memory_budget_keeps_native_scheduler(self):
+        scheduler = sys.modules["sglang.srt.managers.scheduler"]
+        original = scheduler.Scheduler.get_new_batch_prefill
+        total = self.Adder.rem_total_tokens
+        delattr(self.Adder, "rem_swa_tokens")
+        with mock.patch.object(coord, "_PATCHED", False):
+            self.assertFalse(coord.patch_rank_coordination(scheduler))
+            self.assertIs(scheduler.Scheduler.get_new_batch_prefill, original)
+            self.assertIs(self.Adder.rem_total_tokens, total)
+        self.assertFalse(hasattr(self.Adder, "rem_swa_tokens"))
+
+    def test_qsa_budget_does_not_enable_other_model_backings(self):
+        scheduler = sys.modules["sglang.srt.managers.scheduler"]
+        delattr(self.Adder, "rem_swa_tokens")
+        with (
+            mock.patch.object(coord, "_PATCHED", False),
+            mock.patch.object(coord, "_QSA_ONLY", False),
+            mock.patch.object(self.Adder, "_request_slot_reserve_for_req", create=True),
+            mock.patch(package.__name__ + ".config.supports_qsa", return_value=True),
+        ):
+            self.assertTrue(coord.patch_rank_coordination(scheduler))
+            self.assertTrue(coord.installed(qsa=True))
+            self.assertFalse(coord.installed())
+
     def test_registration_is_idempotent(self):
         next_batch = self.Scheduler.get_next_batch_to_run
         run_batch = self.Scheduler.run_batch

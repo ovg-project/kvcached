@@ -327,7 +327,7 @@ def qsa_initializer(cls):
             )
             from kvcached.integration.sglang.scheduler.rank_coordination import installed
 
-            if not installed():
+            if not installed(qsa=True):
                 raise KVCachedConfigError("Elastic QSA requires pipeline parallel size 1 without coordinated admission")
             try:
                 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage

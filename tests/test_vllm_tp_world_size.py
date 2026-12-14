@@ -37,45 +37,26 @@ def vllm_modules(monkeypatch):
 
 
 
-@pytest.mark.parametrize("version", ["0.9.2", "0.10.2", "0.11.2", "0.12.0", "0.22.1", "0.28.0", None])
-def test_hash_granularity_preserves_native_value(vllm_modules, version):
+def test_hash_granularity_preserves_native_value(vllm_modules):
     _, patches = vllm_modules
-    pool = types.SimpleNamespace(hash_block_size=4)
-    assert patches._get_native_hash_block_size(pool, 16, version) == 4
+    assert patches._get_native_hash_block_size(types.SimpleNamespace(hash_block_size=4)) == 4
 
 
-@pytest.mark.parametrize("version", ["0.9.2", "0.10.2", "0.11.2"])
-def test_legacy_pool_without_hash_granularity_uses_allocation_size(vllm_modules, version):
-    _, patches = vllm_modules
-    assert patches._get_native_hash_block_size(types.SimpleNamespace(), 16, version) == 16
-
-
-@pytest.mark.parametrize("version", ["0.12.0", "0.22.1", "0.28.0", "unknown", None])
-def test_modern_or_unknown_pool_must_expose_hash_granularity(vllm_modules, version):
-    _, patches = vllm_modules
-    with pytest.raises(RuntimeError, match="BlockPool.hash_block_size is missing"):
-        patches._get_native_hash_block_size(types.SimpleNamespace(), 16, version)
-
-
-@pytest.mark.parametrize("version", ["0.11.2", "0.28.0"])
 @pytest.mark.parametrize("value", [None, 0, -4, "4"])
-def test_invalid_native_hash_granularity_never_falls_back(vllm_modules, version, value):
+def test_invalid_native_hash_granularity(vllm_modules, value):
     _, patches = vllm_modules
     with pytest.raises(RuntimeError, match="positive integer"):
-        patches._get_native_hash_block_size(
-            types.SimpleNamespace(hash_block_size=value), 16, version,
-        )
+        patches._get_native_hash_block_size(types.SimpleNamespace(hash_block_size=value))
 
 
-@pytest.mark.parametrize("version", ["0.11.2", "0.28.0", None])
-def test_missing_native_pool_never_uses_legacy_fallback(vllm_modules, version):
+def test_missing_native_pool(vllm_modules):
     _, patches = vllm_modules
     with pytest.raises(RuntimeError, match="missing its native BlockPool"):
-        patches._get_native_hash_block_size(None, 16, version)
+        patches._get_native_hash_block_size(None)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("version", ["0.11.2", "0.12.0", "0.22.1", "0.28.0", None])
+@pytest.mark.parametrize("version", ["0.20.0", "0.28.0"])
 def test_coordinator_missing_hash_field_fails_before_initialization(
     monkeypatch, vllm_modules, enabled, version,
 ):
@@ -109,15 +90,11 @@ def test_coordinator_missing_hash_field_fails_before_initialization(
     patch = patches.KVCacheCoordinatorPatch()
     patch.detected_version = version
     assert patch.patch_coordinator(types.SimpleNamespace(KVCacheCoordinator=Coordinator))
-    if enabled and version != "0.11.2":
+    if enabled:
         with pytest.raises(RuntimeError, match="BlockPool.hash_block_size is missing"):
             Coordinator()
         initialize.assert_not_called()
         constructor.assert_not_called()
-    elif enabled:
-        Coordinator()
-        assert constructor.call_args.kwargs["hash_block_size"] == 16
-        initialize.assert_called_once()
     else:
         assert Coordinator().block_pool is native_pool
         initialize.assert_not_called()

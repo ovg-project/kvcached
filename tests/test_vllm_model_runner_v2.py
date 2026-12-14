@@ -173,6 +173,261 @@ def test_mla_native_views_preserve_latent_vectors_and_neighboring_pages(monkeypa
             assert torch.all(caches[name][block, ..., 512:] == 100 + 10 * layer + block)
 
 
+def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memory=4 * 1024**2, num_blocks=3):
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+
+    if mla is None:
+        mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    indexer = types.SimpleNamespace(cache_config=types.SimpleNamespace(block_size=64),
+                                    head_dim=132, dtype=torch.uint8)
+    index = DeepseekV32IndexerCache.get_kv_cache_spec(indexer, None)
+    specs = {f"mla_{i}": mla for i in range(mla_layers)}
+    specs.update({f"index_{i}": index for i in range(index_layers)})
+    group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(block_size=64, kv_cache_specs=specs))
+    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLNHC,
+        num_gpu_blocks_override=num_blocks,
+        prefix_cache_retention_interval=None,
+    ), attention_config=types.SimpleNamespace(hisparse_config=None))
+    return get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
+
+
+@pytest.mark.parametrize(("mla_layers", "index_layers", "expected"),
+                         [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1154560)])
+def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected):
+    from vllm.v1.core import kv_cache_utils
+
+    mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
+                           dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    original = kv_cache_utils._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
+                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+    monkeypatch.setenv("ENABLE_KVCACHED", "false")
+    native = resident_dsa_config(index_layers, mla_layers, mla)
+    packed = native.kv_cache_tensors[0].block_stride
+    assert packed % 656
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    managed = resident_dsa_config(index_layers, mla_layers, mla)
+    assert expected % 656 == 0
+    adapter.cache_geometry(managed)
+    for tensor in managed.kv_cache_tensors:
+        assert tensor.block_stride == expected
+        assert tensor.size == managed.num_blocks * expected
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", False)
+    assert adapter.packed_dsa_block_bytes(native.kv_cache_groups, packed) == packed
+
+
+@pytest.mark.parametrize("outcomes", [(True,), (False, True), (False,) * 5 + (True,)])
+def test_resident_dsa_worker_headroom(monkeypatch, outcomes):
+    import kvcached
+
+    worker = types.SimpleNamespace(device="cuda:1")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: types.SimpleNamespace(total_memory=2048))
+    state = dict(budget_bytes=0, charged_bytes=192, watermark_bytes=12, unreflected_bytes=0,
+                 instance_limit_bytes=2048, instance_charged_bytes=0)
+    attempts: list[bool] = []
+
+    def calibrate(group):
+        result = outcomes[len(attempts)]
+        attempts.append(result)
+        if result:
+            state["budget_bytes"] = 256 - state["unreflected_bytes"]
+        return state if result else None
+
+    monkeypatch.setattr(kvcached, "vmm_ops", types.SimpleNamespace(startup_physical_budget_state=calibrate), raising=False)
+    assert adapter._worker_dsa_memory(worker) == (2048, 52, 2048)
+    assert tuple(attempts) == outcomes
+    attempts.clear()
+    state.update(instance_limit_bytes=200, instance_charged_bytes=160, unreflected_bytes=32)
+    assert adapter._worker_dsa_memory(worker) == (2048, 20, 40)
+
+
+def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypatch):
+    import time
+
+    import kvcached
+
+    clock = iter([0.0, 10.1])
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(kvcached, "vmm_ops", types.SimpleNamespace(startup_physical_budget_state=lambda group: None),
+                        raising=False)
+    with pytest.raises(TimeoutError, match="fresh GPU budget"):
+        adapter._worker_dsa_memory(types.SimpleNamespace(device="cuda:1"))
+
+
+@pytest.mark.parametrize(("counts", "budget_mib", "override", "min_usable", "room_mib"), [
+    ((30, 31), 1024, None, 631, 1024), ((30, 30), 1024, None, 669, 1024),
+    ((10, 10), 1024, None, 2056, 1024), ((10, 10), 1024, 50000, 37500, 1024),
+    ((10, 10), 2048, 2000, 1973, 2048), ((30, 30), 24480, None, 16000, 24480),
+    ((20, 20), 2048, 2105, 2000, 2048), ((20, 20), 2048, 2105, 41, 64),
+    ((10, 10), 1025, None, 2048, 80), ((10, 10), 1024, None, 2048, 68),
+    ((10, 10), 1024, None, 1, 40), ((6, 6), 1024, 1024, 1, 18),
+    ((10, 10), 1024, None, 1, 16), ((10, 10), 1024, None, 2056, 2048),
+    ((10, 10), 1024, None, 1, 0), ((30, 30), 1024, None, 1, 64),
+])
+def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budget_mib, override, min_usable, room_mib):
+    from vllm.v1.core import kv_cache_utils
+
+    mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
+                           dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    stages = [resident_dsa_config(n, n, mla) for n in counts]
+    specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
+    original = kv_cache_utils._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
+                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+
+    @adapter.with_pipeline_dsa_geometry
+    def plan(vllm_config, kv_cache_specs, available_memory):
+        return [resident_dsa_config(n, n, mla, available_memory=budget, num_blocks=override)
+                for n, budget in zip(counts, available_memory)]
+
+    device_bytes = 24 * 1024**3
+    rpc = []
+
+    def worker_memory(method):
+        rpc.append(method.__name__)
+        room = room_mib * 1024**2
+        budget = budget_mib * 1024**2
+        allowance = 64 * 1024**2 if counts == (30, 30) and room_mib == 64 else device_bytes
+        return [(device_bytes, room, allowance), (device_bytes, budget, allowance)]
+
+    config = types.SimpleNamespace(
+        parallel_config=types.SimpleNamespace(pipeline_parallel_size=2, decode_context_parallel_size=1),
+        model_config=types.SimpleNamespace(original_max_model_len=-1,
+                                           max_model_len=131072 if counts == (10, 10) and override is None else 4096),
+        cache_config=types.SimpleNamespace(num_gpu_blocks_override=override))
+
+    @adapter.with_pipeline_executor
+    def initialize(engine):
+        return plan(config, specs, [budget_mib * 1024**2] * len(specs))
+
+    engine = types.SimpleNamespace(model_executor=types.SimpleNamespace(collective_rpc=worker_memory))
+    stages = initialize(engine)
+    assert rpc == ["_worker_dsa_memory"]
+    adapter.check_worker_geometry(stages)
+    blocks = min(stage.num_blocks for stage in stages)
+    for stage in stages:
+        geometry = adapter.cache_geometry(stage)
+        assert adapter.cache_geometry(generate_scheduler_kv_cache_config([stage])) == geometry
+        if counts == (30, 30) and room_mib == 64:
+            assert geometry.physical_page_size * geometry.num_pools <= 32 * 1024**2
+        unit = geometry.page_bytes
+        page = adapter.PAGE_SIZE
+        assert blocks * unit <= device_bytes // geometry.num_pools // page * page
+        end = blocks * unit // page * page
+        usable = sum(block * unit // page == ((block + 1) * unit - 1) // page
+                     for block in range(1, end // unit))
+        assert usable >= min_usable
+        assert config.model_config.max_model_len <= usable * geometry.block_size
+        # With an opaque legacy grant the lower bound may be zero. Select
+        # the smallest startup footprint, which fits the 16 MiB left here.
+        startup_pages = (room_mib or 16) * 1024**2 // (page * geometry.num_pools) - 1
+        assert startup_pages >= 1
+        if override == 2105:
+            funded = budget_mib * 1024**2 // (page * geometry.num_pools) * page
+            assert sum(block * unit // page == ((block + 1) * unit - 1) // page
+                       for block in range(1, min(end, funded) // unit)) >= min_usable
+            assert sum(block * unit // page == ((block + 1) * unit - 1) // page
+                       for block in range(1, min(end, startup_pages * page) // unit)) >= min_usable
+    if override:
+        assert blocks == override
+    if counts == (30, 30) and budget_mib == 1024:
+        assert blocks >= (44000 + 63) // 64
+        # Request more than the backing can ever serve and check both native
+        # model-length modes against an independent count of whole block IDs.
+        config.model_config.max_model_len = config.model_config.original_max_model_len = 65536
+        with pytest.raises(adapter.KVCachedConfigError, match="after reserving its null block"):
+            initialize(engine)
+        config.model_config.original_max_model_len = -1
+        stages = initialize(engine)
+        bounds = []
+        for stage in stages:
+            g = adapter.cache_geometry(stage)
+            span = stage.num_blocks * g.page_bytes // g.physical_page_size * g.physical_page_size
+            whole = sum(i * g.page_bytes // g.physical_page_size
+                        == ((i + 1) * g.page_bytes - 1) // g.physical_page_size
+                        for i in range(1, span // g.page_bytes))
+            bounds.append(whole * g.block_size)
+        assert config.model_config.max_model_len == min(bounds)
+    if counts == (10, 10) and override is None:
+        assert (blocks - 1) * 64 >= 131072
+
+
+@pytest.mark.parametrize(("index_layers", "num_pools"), [(4, 8), (3, 6)])
+def test_resident_dsa_with_shared_topk(monkeypatch, index_layers, num_pools):
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+    from vllm.v1.worker.utils import allocate_kv_cache as native_allocate
+
+    captured = mock_native_allocator(monkeypatch, True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda _: types.SimpleNamespace(total_memory=16 * 1024**2))
+    config = resident_dsa_config(index_layers)
+    geometry = adapter.cache_geometry(config)
+    assert adapter.cache_geometry(generate_scheduler_kv_cache_config([config])) == geometry
+    assert geometry.num_pools == num_pools
+    packed_bytes = 64 * (4 * 576 * 2 + index_layers * 132)
+    assert geometry.cell_size * geometry.block_size * geometry.num_pools == packed_bytes
+
+    native = native_allocate(config, torch.device("cpu"), KVCacheLayout.BLNHC, [64])
+    actual = adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLNHC, [64])
+    assert captured[0][3] == num_pools
+    assert actual.keys() == native.keys()
+    for layer_id, (name, view) in enumerate(actual.items()):
+        reference = native[name]
+        assert (view.shape, view.stride(), view.dtype, view.storage_offset()) == (
+            reference.shape, reference.stride(), reference.dtype, reference.storage_offset())
+        for block in range(config.num_blocks):
+            view[block].fill_(10 * layer_id + block)
+            reference[block].fill_(10 * layer_id + block)
+    # The FP8 indexer puts 128 key bytes per token before the block's FP32 scales.
+    # Overwriting the scales must leave every MLA vector, key and neighbor intact.
+    bound = types.SimpleNamespace()
+    DeepseekV32IndexerCache.bind_kv_cache(bound, actual["index_0"])
+    assert bound.kv_cache.shape == (3, 64, 132)
+    bound.kv_cache[1].view(-1)[64 * 128:].fill_(251)
+    for name, view in actual.items():
+        expected = native[name].clone()
+        if name == "index_0":
+            expected[1].view(-1)[64 * 128:].fill_(251)
+        assert torch.equal(view, expected)
+
+
+def test_resident_dsa_worker_geometry_before_scheduler_collapse(monkeypatch):
+    from kvcached.integration.vllm.patches import EngineCorePatch
+
+    mock_native_allocator(monkeypatch, True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+
+    class EngineCore:
+        def __init__(self, config):
+            pass
+
+    engine = types.SimpleNamespace(EngineCore=EngineCore,
+                                   generate_scheduler_kv_cache_config=generate_scheduler_kv_cache_config)
+    patch = EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    assert patch.patch_engine_init(engine)
+    config = resident_dsa_config(3)
+    stages = [config, resident_dsa_config(4)]
+    monkeypatch.setenv("ENABLE_KVCACHED", "false")
+    assert engine.generate_scheduler_kv_cache_config(stages) == generate_scheduler_kv_cache_config(stages)
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    # Uneven PP partitions can map the same block IDs per page with different
+    # stage-local strides. The worker translates each page ID on receipt.
+    uneven = [resident_dsa_config(4), resident_dsa_config(2, mla_layers=2)]
+    assert adapter.cache_geometry(uneven[0]).num_pools != adapter.cache_geometry(uneven[1]).num_pools
+    assert engine.generate_scheduler_kv_cache_config(uneven) == generate_scheduler_kv_cache_config(uneven)
+    with pytest.raises(adapter.KVCachedConfigError, match="rank 0 .*rank 1"):
+        engine.generate_scheduler_kv_cache_config(stages)
+
+
 def mixed_config(layout_name):
     small = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
     large = FullAttentionSpec(block_size=2, num_kv_heads=3, head_size=4, dtype=torch.bfloat16)

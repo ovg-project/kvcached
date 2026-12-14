@@ -216,6 +216,18 @@ async def test_unknown_model_is_a_404():
             await router.close()
 
 
+async def test_unknown_model_is_not_tracked():
+    """A tracked typo would later be picked by auto-sleep and "put to sleep"."""
+    router = _router(1, ["ok"])
+    try:
+        with pytest.raises(ModelNotFoundError):
+            await router.route_request("nope", {"model": "nope"})
+    finally:
+        await router.close()
+
+    assert router.traffic_monitor.get_all_model_stats() == {}
+
+
 async def test_unreachable_engine_is_a_503():
     # Bind and release a port so nothing is listening there.
     import socket

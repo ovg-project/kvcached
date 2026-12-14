@@ -706,10 +706,9 @@ def get_kv_cache_manager(
         # SWA and Mamba pools differ in size from the full-attention pool:
         # each needs its own limit and usage, i.e. its own segment.
         own_segment=True,
-        contiguous_layout=_contiguous_layout,
+        contiguous_layout=_contiguous_layout and not per_layer,
         page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
         defer_physical_release=_defer_physical_release,
-        **({"per_layer": True} if per_layer else {}),
     )
     if _defer_physical_release:
         # During construction there is no PP output ring. Once the loop starts,

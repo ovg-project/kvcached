@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""Physical backing for the native paged allocation boundaries in SGLang 0.5.20."""
+"""Physical backing for the native SGLang paged allocation boundaries."""
 
 from bisect import bisect_right
 from contextlib import AbstractContextManager, contextmanager
@@ -11,7 +11,11 @@ from time import monotonic
 
 import torch
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
-from sglang.srt.utils import get_num_new_pages
+
+try:  # SGLang 1.0 moved the page-count helper.
+    from sglang.srt.mem_cache.utils import get_num_new_pages
+except ImportError:
+    from sglang.srt.utils import get_num_new_pages
 
 from kvcached.integration.sglang.dsv4_backing import (
     _largest_fitting_prefix,
@@ -272,7 +276,11 @@ class DSAPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         limit = pages * self.page_size
         funded, _ = shared_prefix_capacity(self._backings, self.free_pages, limit, limit, 0, self.page_size)
         count = bisect_right(ends, funded)
-        if count < len(rows) and tree_cache is not None and not tree_cache.is_chunk_cache() and tree_cache.evictable_size() > 0:
+        if count == len(rows) or tree_cache is None:
+            return count, None
+        supports_sharing = getattr(tree_cache, "supports_prefix_sharing", None)
+        shares_prefixes = supports_sharing() if callable(supports_sharing) else not tree_cache.is_chunk_cache()
+        if shares_prefixes and tree_cache.evictable_size() > 0:
             # A peer can require a larger batch to trigger native eviction.
             # Send both limits without truncating the common logical preview.
             eviction_target = 0
