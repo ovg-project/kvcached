@@ -586,7 +586,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                        "_commit_prefill_admission", "add_chunked_req")),
         (SchedulePolicy, ("calc_priority",)),
         (GrammarManager, ("get_ready_grammar_requests",)),
-        (ScheduleBatch, ("check_decode_mem",)),
+        (ScheduleBatch, ("check_decode_mem", "prepare_for_extend", "prepare_for_decode")),
     )
     if not all(callable(getattr(owner, name, None))
                for owner, names in hooks for name in names):
@@ -622,13 +622,15 @@ def patch_rank_coordination(scheduler_module) -> bool:
             for name in ("prefix_len", "extend_len", "max_new_tokens", "is_chunked")
         }
 
-    budget_properties = {
-        name: getattr(PrefillAdder, name)
-        for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens")
-    }
-    for name, prop in budget_properties.items():
-        if not isinstance(prop, property):
-            raise RuntimeError(f"unsupported PrefillAdder budget property: {name}")
+    budget_names = ["rem_total_tokens", "cur_rem_tokens"]
+    if hasattr(PrefillAdder, "rem_swa_tokens"):
+        budget_names.append("rem_swa_tokens")
+    budget_properties = {}
+    for name in budget_names:
+        prop = getattr(PrefillAdder, name, None)
+        if not isinstance(prop, property) or prop.fget is None:
+            return False
+        budget_properties[name] = prop
     for name, prop in budget_properties.items():
 
         def coordinated_budget(original, stage):

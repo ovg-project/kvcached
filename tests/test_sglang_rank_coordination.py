@@ -407,6 +407,15 @@ class CoordinationTests(ContextTestCase):
         self.assertEqual(plans.common_funded_rows(2, [(1, 2), (1, 2)]), 1)
         self.assertEqual(plans.common_funded_rows(3, [(2, None), (0, 2)]), 2)
 
+    def test_rank_hooks_accept_adder_without_separate_swa_budget(self):
+        delattr(self.Adder, "rem_swa_tokens")
+        scheduler = sys.modules["sglang.srt.managers.scheduler"]
+        with mock.patch.object(coord, "_PATCHED", False):
+            with mock.patch.object(self.Adder, "cur_rem_tokens", None):
+                self.assertFalse(coord.patch_rank_coordination(scheduler))
+            self.assertTrue(coord.patch_rank_coordination(scheduler))
+        self.assertFalse(hasattr(self.Adder, "rem_swa_tokens"))
+
     def test_registration_is_idempotent(self):
         next_batch = self.Scheduler.get_next_batch_to_run
         run_batch = self.Scheduler.run_batch

@@ -1472,7 +1472,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                 def __new__(cls, size=None, page_size=None, dtype=None,
                             device=None, kvcache=None, *args, **kwargs):
                     if (cls._native_allocator_cls is not None
-                            and getattr(kvcache, "_kvcached_dsa_native_allocator", False) is True):
+                            and (getattr(kvcache, "_kvcached_dsa_native_allocator", False) is True
+                                 or getattr(kvcache, "needs_paged_swa_allocator", None) is False)):
                         return cls._native_allocator_cls(
                             size, page_size, dtype, device, kvcache, *args, **kwargs)
                     backing = getattr(kvcache, "_kvcached_dsa_mla_backing", None)
@@ -3393,34 +3394,31 @@ def _pool_buffer_nbytes(pool: Any, buffer_name: str) -> int:
 
 
 def _collect_dsv4_runtime_reservations(kvcache: Any) -> dict[str, int]:
-    return {
+    kv_pools = {4: getattr(kvcache, "c4_kv_pool", None), 128: getattr(kvcache, "c128_kv_pool", None)}
+    kv_pools.update(getattr(kvcache, "kv_pools", {}))
+    index_pools = {4: getattr(kvcache, "c4_indexer_kv_pool", None)}
+    index_pools.update(getattr(kvcache, "index_pools", {}))
+    breakdown = {
         "dsv4.unified_kv_pool": sum(_pool_buffer_nbytes(
             getattr(kvcache, "unified_kv_pool", None), buffer_name
         ) for buffer_name in ("kv_buffer", "kv_buffer_rope")),
         "dsv4.swa_kv_pool": _pool_buffer_nbytes(
             getattr(kvcache, "swa_kv_pool", None), "kv_buffer"
         ),
-        "dsv4.c4_kv_pool": _pool_buffer_nbytes(
-            getattr(kvcache, "c4_kv_pool", None), "kv_buffer"
-        ),
-        "dsv4.c128_kv_pool": _pool_buffer_nbytes(
-            getattr(kvcache, "c128_kv_pool", None), "kv_buffer"
-        ),
-        "dsv4.c4_indexer_kv_pool": sum(_pool_buffer_nbytes(
-            getattr(kvcache, "c4_indexer_kv_pool", None),
-            buffer_name,
-        ) for buffer_name in (
-            "index_k_with_scale_buffer",
-            "index_k_payload_buffer",
-            "index_k_scale_buffer",
-        )),
-        "dsv4.compress_state_pools": _sum_dsv4_state_pool_nbytes(
-            getattr(kvcache, "compress_state_pools", None)
-        ),
-        "dsv4.indexer_compress_state_pools": _sum_dsv4_state_pool_nbytes(
-            getattr(kvcache, "indexer_compress_state_pools", None)
-        ),
     }
+    for ratio, pool in kv_pools.items():
+        breakdown[f"dsv4.c{ratio}_kv_pool"] = _pool_buffer_nbytes(pool, "kv_buffer")
+    for ratio, pool in index_pools.items():
+        breakdown[f"dsv4.c{ratio}_indexer_kv_pool"] = sum(
+            _pool_buffer_nbytes(pool, buffer_name)
+            for buffer_name in ("index_k_with_scale_buffer", "index_k_payload_buffer", "index_k_scale_buffer")
+        )
+    for name in ("compress_state_pools", "indexer_compress_state_pools"):
+        breakdown[f"dsv4.{name}"] = _sum_dsv4_state_pool_nbytes(getattr(kvcache, name, None))
+    window = getattr(kvcache, "request_window_memory", None)
+    if window is not None:
+        breakdown["dsv4.request_window_memory"] = int(window.nbytes)
+    return breakdown
 
 
 def _register_dsv4_runtime_reservations(

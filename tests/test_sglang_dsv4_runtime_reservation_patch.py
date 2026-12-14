@@ -66,6 +66,25 @@ def test_split_indexer_buffers_are_counted_unless_managed(monkeypatch):
     assert patches._collect_dsv4_runtime_reservations(pool)["dsv4.c4_indexer_kv_pool"] == 0
 
 
+def test_request_window_and_ratio_maps_count_only_native_storage(monkeypatch):
+    _, patches, _ = _load_sglang_modules(monkeypatch)
+    c4 = types.SimpleNamespace(kv_buffer=[FakeTensor(19)])
+    index = types.SimpleNamespace(index_k_with_scale_buffer=[FakeTensor(7)])
+    pool = types.SimpleNamespace(
+        request_window_memory=FakeTensor(31), c4_kv_pool=c4, c4_indexer_kv_pool=index,
+        kv_pools={1: types.SimpleNamespace(kv_buffer=[FakeTensor(11)]), 4: c4},
+        index_pools={2: types.SimpleNamespace(index_k_payload_buffer=[FakeTensor(5)],
+                                              index_k_scale_buffer=[FakeTensor(2)]), 4: index},
+    )
+    sizes = patches._collect_dsv4_runtime_reservations(pool)
+    assert {name: size for name, size in sizes.items() if size} == {
+        "dsv4.request_window_memory": 31, "dsv4.c1_kv_pool": 11, "dsv4.c4_kv_pool": 19,
+        "dsv4.c2_indexer_kv_pool": 7, "dsv4.c4_indexer_kv_pool": 7,
+    }
+    pool.kv_pools[1]._kvcached_managed = True
+    assert patches._collect_dsv4_runtime_reservations(pool)["dsv4.c1_kv_pool"] == 0
+
+
 @pytest.mark.parametrize("split_rope", [False, True])
 def test_unified_fp8_rope_buffers_are_counted_unless_managed(monkeypatch, split_rope):
     _, patches, _ = _load_sglang_modules(monkeypatch)
