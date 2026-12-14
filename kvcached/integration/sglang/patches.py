@@ -3426,6 +3426,12 @@ def _collect_dsv4_runtime_reservations(kvcache: Any) -> dict[str, int]:
     window = getattr(kvcache, "request_window_memory", None)
     if window is not None:
         breakdown["dsv4.request_window_memory"] = int(window.nbytes)
+    elif (request_window := getattr(kvcache, "request_window", None)) is not None:
+        breakdown["dsv4.request_window_memory"] = (
+            _pool_buffer_nbytes(request_window.state, "kv_buffer")
+            + _sum_buffer_nbytes(request_window.tags)
+            + _pool_buffer_nbytes(request_window.workspace, "kv_buffer")
+        )
     return breakdown
 
 

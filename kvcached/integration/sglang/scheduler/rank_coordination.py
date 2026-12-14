@@ -622,11 +622,10 @@ def patch_rank_coordination(scheduler_module) -> bool:
             for name in ("prefix_len", "extend_len", "max_new_tokens", "is_chunked")
         }
 
-    budget_names = ["rem_total_tokens", "cur_rem_tokens"]
-    if hasattr(PrefillAdder, "rem_swa_tokens"):
-        budget_names.append("rem_swa_tokens")
+    # The preview updates the adder's token offsets directly. PrefillAdder
+    # versions with a separate memory budget dropped the SWA budget property.
     budget_properties = {}
-    for name in budget_names:
+    for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens"):
         prop = getattr(PrefillAdder, name, None)
         if not isinstance(prop, property) or prop.fget is None:
             return False

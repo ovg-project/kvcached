@@ -40,7 +40,7 @@ def runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", module)
     cuda_utils = NS(is_cuda=lambda: True)
     monkeypatch.setitem(sys.modules, "sglang.srt.utils", cuda_utils)
-    monkeypatch.setitem(sys.modules, "sglang.srt.utils.common", cuda_utils)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.common", NS())
     return values
 
 
@@ -155,7 +155,7 @@ def test_pipeline_configuration(runtime):
 
 def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     runtime["parallel"].pp_size = 2
-    monkeypatch.setattr(sys.modules["sglang.srt.utils.common"], "is_cuda", lambda: False)
+    monkeypatch.setattr(sys.modules["sglang.srt.utils"], "is_cuda", lambda: False)
     assert config.rank_coordination_fallback_reason()
 
 

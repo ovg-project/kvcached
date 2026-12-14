@@ -17,7 +17,7 @@ def rank_coordination_fallback_reason() -> str | None:
         get_schedule,
         get_spec,
     )
-    from sglang.srt.utils.common import is_cuda
+    from sglang.srt.utils import is_cuda
 
     schedule, parallel = get_schedule(), get_parallel()
     slot_delay = getattr(schedule, "min_free_slots_delay", None)

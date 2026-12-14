@@ -85,6 +85,18 @@ def test_request_window_and_ratio_maps_count_only_native_storage(monkeypatch):
     assert patches._collect_dsv4_runtime_reservations(pool)["dsv4.c1_kv_pool"] == 0
 
 
+def test_request_window_counts_state_tags_and_lazily_allocated_workspace(monkeypatch):
+    _, patches, _ = _load_sglang_modules(monkeypatch)
+    window = types.SimpleNamespace(state=types.SimpleNamespace(kv_buffer=[FakeTensor(17)]),
+                                   tags=FakeTensor(11), workspace=None)
+    pool = types.SimpleNamespace(request_window=window)
+    assert patches._collect_dsv4_runtime_reservations(pool)["dsv4.request_window_memory"] == 28
+    window.workspace = types.SimpleNamespace(kv_buffer=[FakeTensor(3)])
+    assert patches._collect_dsv4_runtime_reservations(pool)["dsv4.request_window_memory"] == 31
+    pool.request_window_memory = FakeTensor(31)
+    assert patches._collect_dsv4_runtime_reservations(pool)["dsv4.request_window_memory"] == 31
+
+
 @pytest.mark.parametrize("split_rope", [False, True])
 def test_unified_fp8_rope_buffers_are_counted_unless_managed(monkeypatch, split_rope):
     _, patches, _ = _load_sglang_modules(monkeypatch)
