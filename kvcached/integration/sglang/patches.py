@@ -74,6 +74,7 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
     "regions, so PD transfer cannot register it. Use the per-layer layout "
     "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
     "(ENABLE_KVCACHED=false) for disaggregation.")
+_INTERLEAVED_KV_COPY_MAX_LOCS = 64
 
 # Version ranges for SGLang support
 # All supported versions. Autopatch leaves any other SGLang unpatched, so
@@ -2155,17 +2156,20 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     raise NotImplementedError(
                         _INTERLEAVED_PD_LAYOUT_ERROR)
 
-                def _init_kv_copy_and_warmup(self):
-                    # The tiled kernel uses one scalar per buffer as both
-                    # the token pitch and the byte count of a row.
-                    if not self._kv_buffers_independently_contiguous():
-                        self._kv_copy_config = None
-                        return
-
-                    legacy_copy = not has_buffer_seam and self.layer_num > 0
-                    if legacy_copy:
-                        # The legacy allocation normally builds these tables
-                        # inline. Build them here only when copy is enabled.
+                def _init_data_ptrs_and_strides(self):
+                    # The Triton copy kernel uses one scalar per buffer as
+                    # both the token pitch and the bytes to copy. In the
+                    # contiguous layout a token's K/V for every layer is one
+                    # dense (layers, 2, heads, dim) row, so the whole pool is
+                    # a single buffer under that contract and one launch
+                    # moves all layers. k/v_data_ptrs stay unset there:
+                    # HiCache reads them as per-layer regions. 0.5.16+ calls
+                    # this from _create_buffers(); before that the tables
+                    # were built inline, so _init_kv_copy_and_warmup calls it.
+                    if self._kv_buffers_independently_contiguous():
+                        if has_buffer_seam:
+                            super()._init_data_ptrs_and_strides()
+                            return
                         self.k_data_ptrs = torch.tensor(
                             [buf.data_ptr() for buf in self.k_buffer],
                             dtype=torch.uint64, device=self.device,
@@ -2180,45 +2184,67 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                              for buf in (*self.k_buffer, *self.v_buffer)],
                             dtype=torch.int64, device=self.device,
                         )
-                    super()._init_kv_copy_and_warmup()
-                    if legacy_copy:
-                        # The manager can remap slot zero as soon as it starts.
-                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
-
-                def _move_interleaved_kv_cache(self, tgt_loc, src_loc):
-                    # Advanced indexing walks the real strides, mirroring
-                    # SGLang's move_kv_cache_native for NHD buffers.
-                    if tgt_loc.numel() == 0:
                         return
-                    tgt = tgt_loc.view(-1).long()
-                    src = src_loc.view(-1).long()
-                    for k_cache, v_cache in zip(self.k_buffer, self.v_buffer):
-                        k_cache[tgt] = k_cache[src]
-                        v_cache[tgt] = v_cache[src]
+                    views = [buf for pair in zip(self.k_buffer, self.v_buffer)
+                             for buf in pair]
+                    base = views[0].data_ptr()
+                    item_bytes = views[0].element_size()
+                    slot_elems = views[0][0].numel()
+                    row_elems = len(views) * slot_elems
+                    if all(view.stride(0) == row_elems
+                           and view[0].is_contiguous()
+                           and view.data_ptr() == base + i * slot_elems * item_bytes
+                           for i, view in enumerate(views)):
+                        self.data_ptrs = torch.tensor(
+                            [base], dtype=torch.uint64, device=self.device)
+                        self.data_strides = torch.tensor(
+                            [row_elems * item_bytes], dtype=torch.int64,
+                            device=self.device)
 
-                if hasattr(MHATokenToKVPool, "_move_kv_cache_impl"):
-                    # 0.5.15+: the native entry point does the OOB checks.
-                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
-                        if self._kv_buffers_independently_contiguous():
-                            return super()._move_kv_cache_impl(tgt_loc, src_loc)
-                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
-                else:
-                    def move_kv_cache(self, tgt_loc, src_loc):
-                        if self._kv_buffers_independently_contiguous():
-                            return super().move_kv_cache(tgt_loc, src_loc)
-                        size_limit = self.size + self.page_size
-                        mem_pool_mod.maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
-                        mem_pool_mod.maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
-                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+                def _init_kv_copy_and_warmup(self):
+                    legacy_copy = not has_buffer_seam and self.layer_num > 0
+                    if legacy_copy:
+                        self._init_data_ptrs_and_strides()
+                    if self.layer_num > 0 and not hasattr(self, "data_ptrs"):
+                        raise NotImplementedError(
+                            "ElasticMHATokenToKVPool cannot copy KV for "
+                            "speculative decoding: the K/V views are neither "
+                            "per-layer dense nor one dense row per token.")
+                    if self._kv_buffers_independently_contiguous():
+                        super()._init_kv_copy_and_warmup()
+                    else:
+                        # The native warmup would launch the 512-byte x
+                        # 128-location tile, which spills registers for this
+                        # wide row (one 64-bit pointer per tile byte per
+                        # location); 0.5.22+ also asserts per-layer dense
+                        # views. Use the native tiling with the location tile
+                        # capped, and warm it up through the runtime move.
+                        stride_bytes = int(self.data_strides[0].item())
+                        tile = (512 if stride_bytes >= 8192 else
+                                256 if stride_bytes >= 4096 else 128)
+                        self._kv_copy_config = {
+                            "bytes_per_tile": tile,
+                            "byte_tiles": -(-stride_bytes // tile),
+                            "num_warps": 8 if tile == 512 else 4,
+                            "num_locs_upper": _INTERLEAVED_KV_COPY_MAX_LOCS,
+                        }
+                        dummy_loc = torch.zeros(
+                            _INTERLEAVED_KV_COPY_MAX_LOCS,
+                            dtype=torch.int64, device=self.device)
+                        self.move_kv_cache(dummy_loc, dummy_loc)
+                    if self.layer_num > 0:
+                        # The warmup copies slot zero, which the manager's
+                        # background initializer can remap as soon as it
+                        # starts.
+                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
 
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
                     # dq_k/dq_v_buffer to None before dispatching here, and
-                    # its tail builds _kv_buffer_descs from the elastic
-                    # buffers. The pointer-table part of the tail is
-                    # guarded below: it is only valid when every K/V view
-                    # is independently contiguous.
+                    # its tail builds _kv_buffer_descs and the pointer
+                    # tables (see _init_data_ptrs_and_strides above) from
+                    # the elastic buffers.
                     def _create_buffers_normal(self):
                         self._create_buffers_elastic()
 
@@ -2234,21 +2260,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "quantized KV cache recipes (quant_method). "
                             "Disable kvcached (ENABLE_KVCACHED=false) to "
                             "use a quantized KV cache.")
-
-                    def _init_data_ptrs_and_strides(self):
-                        # The native tables store one scalar per buffer,
-                        # prod(shape[1:]) * itemsize, and every consumer
-                        # (the Triton copy kernel in
-                        # kernels/ops/kvcache/cache_move.py) uses that
-                        # scalar both as the token-address pitch and as
-                        # the bytes to copy. That only holds when rows are
-                        # independently contiguous; publishing the tables
-                        # for interleaved views would make the kernel walk
-                        # and overwrite unrelated bytes. Leave them unset
-                        # instead so an unexpected consumer fails with
-                        # AttributeError.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._init_data_ptrs_and_strides()
                 else:
                     # Before 0.5.16 _create_buffers() is a single stage.
                     def _create_buffers(self):
