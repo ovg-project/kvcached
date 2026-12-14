@@ -790,10 +790,9 @@ def _sglang_prefill_input_blocks(adder: Any, page_size: int) -> int:
     """New input blocks already included in this adder's total-token offset."""
     blocks = 0
     for req in getattr(adder, "can_run_list", ()):
-        extend_range = getattr(req, "extend_range", None)
-        if getattr(req, "extend_end", None) is not None:
+        if getattr(req, "extend_end", None) is not None:  # 0.5.22+
             start, end = req.prefix_len, req.extend_end
-        elif extend_range is not None:
+        elif (extend_range := getattr(req, "extend_range", None)) is not None:
             start, end = extend_range.start, extend_range.end
         else:
             start = len(getattr(req, "prefix_indices", ()))
@@ -971,7 +970,6 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
         counter.events[consumer].finish_event.synchronize()
     tree_cache = scheduler.tree_cache
     mamba_allocator = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
-    chunked_after = scheduler.chunked_req
     requeue: List[Any] = []
     for req in batch.reqs:
         if req is chunked_before:
@@ -1009,6 +1007,7 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
         if chunked_before is not None and chunked_before not in scheduler.chunked_reqs:
             move([chunked_before], scheduler.chunked_reqs)
     else:
+        chunked_after = scheduler.chunked_req
         if chunked_after is not None:
             chunked_after.inflight_middle_chunks -= 1
         scheduler.chunked_req = chunked_before
@@ -3175,6 +3174,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 return slots
 
             def free(self, free_index, *, owned: bool = False) -> None:
+                # ``owned`` only spares a deferred free a copy; this one frees at once.
                 if free_index.numel() == 0:
                     return
                 block_ids = free_index.tolist()
@@ -4213,6 +4213,8 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
                 return original(owner, req)
             # A successful peer can still have its row rolled back. Keep the
             # lock with this request until all ranks can publish the batch.
+            # On 1.0.0 a later turn unparks the session row here instead,
+            # which must wait for the same verdict.
             pending.append(functools.partial(original, owner, req))
 
         self._mark_as_patched(take, marker)
