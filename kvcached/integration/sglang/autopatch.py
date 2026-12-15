@@ -59,6 +59,7 @@ from kvcached.integration.sglang.patches import (
     SWARadixCacheLimitPatch,
     UnifiedRadixCacheLimitPatch,
 )
+from kvcached.integration.sglang.scheduler.config import supports_qsa
 from kvcached.integration.sglang.shutdown import SGLangShutdownPatch
 from kvcached.integration.version_utils import VersionManager, VersionRange
 from kvcached.utils import get_kvcached_logger
@@ -81,6 +82,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
 
     # Create patch manager and register version-specific SGLang patches
     patch_manager = PatchManager("sglang")
+    qsa = [(QSAIndexPatch(), SGLANG_ALL_RANGE)] if supports_qsa() else []
 
     patch_manager.register_patches_with_versions(
         [
@@ -92,7 +94,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (ElasticMLAMemoryPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticMambaPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticHybridLinearKVPoolPatch(), SGLANG_ALL_RANGE),
-            (QSAIndexPatch(), "==0.5.20"),
+            *qsa,
             (DeepSeekV4RuntimeReservationPatch(), SGLANG_ALL_RANGE),
             (DeepSeekV4KVPoolPatch(), ">=0.5.20"),
             (DeepSeekV4SWAAllocatorPatch(), ">=0.5.13"),
