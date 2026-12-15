@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -12,7 +13,7 @@ from kv_control import KVControlClient
 from router import LLMRouter, RouteError
 from sleep_manager import SleepConfig, SleepManager
 from traffic_monitor import TrafficMonitor
-from utils import extract_kv_instances, extract_models_mapping, set_ulimit
+from utils import extract_kv_instances, extract_models_mapping, resolve_kv_ledger_dir, set_ulimit
 
 from kvcached.utils import get_kvcached_logger
 
@@ -881,6 +882,9 @@ async def main():
     # Build SleepConfig from YAML
     sleep_config = _extract_sleep_config(raw_cfg)
     kv_instances = extract_kv_instances(raw_cfg)
+    ledger_dir = resolve_kv_ledger_dir(raw_cfg)
+    if ledger_dir is not None:
+        os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"] = ledger_dir
 
     server = MultiLLMFrontend(
         port=args.port,
