@@ -47,6 +47,7 @@ struct InstanceControl {
   uint64_t min_bytes = 0;
   int64_t priority = 0;
   uint64_t headroom_bytes = 0;
+  bool allow_running_reclaim = true;
   // The part of the instance's posted demand its headroom does not cover,
   // and the free bytes higher priorities keep from it on this GPU.
   uint64_t shortfall_bytes = 0;
@@ -111,6 +112,7 @@ struct ControlUpdate {
   std::optional<int64_t> priority;
   std::optional<uint64_t> headroom_bytes;
   std::optional<int64_t> retention_tokens = {};
+  std::optional<bool> allow_running_reclaim = {};
 };
 
 struct BudgetSnapshot {
@@ -126,6 +128,8 @@ struct BudgetSnapshot {
   uint64_t sync_acquire_ns = 0;
   uint64_t sync_wait_ns = 0;
   uint64_t sync_dead_owner_recoveries = 0;
+  // Bytes excluded from the budget published by a startup sample.
+  uint64_t unreflected_bytes = 0;
 };
 
 // Bound both the pre-release withdrawal and the post-release refund batch.
@@ -265,6 +269,10 @@ public:
                               uint64_t expected_participants = 0,
                               uint64_t minimum_pages = 0);
   void ready_control_pool(size_t slot);
+  // Whether a ready pool can shrink now. An engine that can no longer evict
+  // what a lower max needs clears it, so the max reports unsupported and
+  // only caps growth; setting it again resumes the shrink.
+  bool set_control_can_shrink(size_t slot, bool can_shrink);
   InstanceControl query_control(const std::string &instance,
                                 size_t slot = SIZE_MAX);
   InstanceControl observe_control(const std::string &instance);
@@ -306,6 +314,12 @@ public:
   // the plan asks for nothing.
   ReclaimPlan reclaim_plan(size_t slot);
   bool recalibrate(const Sampler &sampler, bool wait = false);
+  // Reserve GPU-wide headroom for an uncharged startup allocation while its
+  // driver call runs. Ordinary grants can still use the remaining capacity.
+  void allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &sampler,
+                          const std::function<void()> &allocate);
+  bool recalibrate(const Sampler &sampler, size_t slot,
+                   BudgetSnapshot *startup);
   void begin_mutation();
   void end_mutation();
   void refund(size_t slot, uint64_t bytes);
@@ -329,10 +343,15 @@ private:
     uint64_t retired = 0;
     Headroom room;
   };
-  bool calibrate(const Sampler &sampler, bool wait, PhysicalSample &sample);
+  struct StartupSample {
+    uint64_t unreflected = 0;
+    bool materialized = false;
+  };
+  bool calibrate(const Sampler &sampler, bool wait, PhysicalSample &sample,
+                 size_t slot = SIZE_MAX, BudgetSnapshot *startup = nullptr);
   PhysicalSample begin_sample_locked() const;
-  uint64_t sampled_budget_locked(const PhysicalSample &sample,
-                                 int64_t room) const;
+  uint64_t sampled_budget_locked(const PhysicalSample &sample, int64_t room,
+                                 StartupSample *startup = nullptr) const;
   void change_resident(size_t slot, uint64_t bytes, bool resident,
                        bool restoring);
   struct Shared;
@@ -352,6 +371,9 @@ private:
   void check_owner() const;
   void reclaim_instances_locked();
   void retire_dead_pools();
+  bool recalibrate_with_lease(int calibration_fd, const Sampler &sampler,
+                              PhysicalSample &sample, size_t slot,
+                              BudgetSnapshot *startup, uint64_t started = 0);
   void invalidate_pool_reclaimable_locked(size_t instance);
   BudgetSnapshot snapshot_locked(size_t slot) const;
   bool pool_alive(size_t slot, const Shared *data) const;

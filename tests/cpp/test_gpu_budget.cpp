@@ -7,6 +7,7 @@
 #include <chrono>
 #include <csignal>
 #include <fcntl.h>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -61,7 +62,7 @@ struct ExitBudgetCleanup {
     receipt.reset();
     budget.reset();
     unlink(path.c_str());
-    rmdir(directory.c_str());
+    std::filesystem::remove_all(directory);
   }
 };
 static ExitBudgetCleanup exit_cleanup;
@@ -407,12 +408,217 @@ static void check_retirement_crash(const std::string &path) {
                "conservative credit\n";
 }
 
+static void check_startup_grants(const std::string &path) {
+  constexpr uint64_t mib = 1024 * 1024;
+  auto worker = GpuBudget::connect(path, [] { return 4096 * mib; });
+  auto peer = GpuBudget::connect(path, [] { return 0; });
+  const auto a = worker->register_pool("startup", 0);
+  const auto b = peer->register_pool("neighbor", 0);
+  BudgetSnapshot state;
+  auto room = [&] { return state.budget_bytes - state.charged_bytes; };
+  assert(worker->recalibrate([] { return 64 * mib; }, a, &state));
+  const auto no_sample = []() -> int64_t {
+    throw std::logic_error("unexpected sampling");
+  };
+  worker->allocate_zero_page(a, 16 * mib, no_sample, [&] {
+    assert(!peer->recalibrate([] { return 64 * mib; }));
+    rejected([&] { peer->grant(b, 49 * mib); });
+    assert(peer->snapshot(b).charged_bytes == 0);
+  });
+  assert(peer->snapshot(b).budget_bytes == 48 * mib);
+  try {
+    worker->allocate_zero_page(a, 8 * mib, no_sample, [] {
+      throw std::logic_error("driver allocation failed");
+    });
+    assert(false);
+  } catch (const std::logic_error &) {
+    assert(peer->snapshot(b).budget_bytes == 48 * mib);
+  }
+  assert(worker->recalibrate([] { return 2 * mib; }, a, &state));
+  worker->allocate_zero_page(a, 4 * mib, [] { return 32 * mib; }, [] {});
+  assert(peer->snapshot(b).budget_bytes == 28 * mib);
+  // A peer completes a grant during each of the first two samples. The
+  // zero page still fits once the driver's reading stabilizes.
+  auto grant = peer->grant(b, 28 * mib);
+  auto left = grant->take(14 * mib);
+  auto right = grant->take(14 * mib);
+  unsigned reads = 0, allocations = 0;
+  worker->allocate_zero_page(
+      a, 4 * mib,
+      [&] {
+        if (++reads <= 2)
+          BudgetReceipt::set_resident({reads == 1 ? left.get() : right.get()},
+                                      true);
+        return 4 * mib;
+      },
+      [&] { ++allocations; });
+  assert(reads == 3 && allocations == 1);
+  assert(peer->snapshot(b).budget_bytes == 28 * mib);
+  grant->finish();
+  // Persistent churn cannot publish a partial sample or report a shortfall.
+  reads = 0;
+  try {
+    worker->allocate_zero_page(
+        a, 4 * mib,
+        [&] {
+          ++reads;
+          BudgetReceipt::set_resident({left.get()}, false);
+          BudgetReceipt::set_resident({left.get()}, true);
+          return 4 * mib;
+        },
+        [&] { ++allocations; });
+    assert(false);
+  } catch (const std::runtime_error &e) {
+    assert(std::string(e.what()).find("Timed out") == 0);
+    assert(reads > 2 && allocations == 1);
+    assert(peer->snapshot(b).budget_bytes == 28 * mib);
+  }
+  reads = 0;
+  try {
+    worker->allocate_zero_page(
+        a, 4 * mib,
+        [&] {
+          ++reads;
+          return 0;
+        },
+        [&] { ++allocations; });
+    assert(false);
+  } catch (const std::runtime_error &e) {
+    assert(std::string(e.what()).find("capacity_exhausted:") == 0);
+    assert(reads == 1 && allocations == 1);
+  }
+  left->release();
+  right->release();
+  const auto departed = fork();
+  assert(departed >= 0);
+  if (!departed) {
+    auto owner = GpuBudget::connect(path, [] { return 0; });
+    auto grant =
+        owner->grant(owner->register_pool("zero-page-peer", 0), 3 * mib);
+    auto receipt = grant->take(3 * mib);
+    BudgetReceipt::set_resident({receipt.get()}, true);
+    grant->finish();
+    _exit(0);
+  }
+  child_ok(departed);
+  try {
+    worker->allocate_zero_page(a, 4 * mib, no_sample, [&] {
+      peer->register_pool("retiring-peer", 0);
+      throw std::logic_error("driver allocation failed");
+    });
+    assert(false);
+  } catch (const std::logic_error &) {
+    assert(peer->snapshot(b).budget_bytes == 25 * mib);
+  }
+  assert(worker->recalibrate([] { return 4096 * mib; }, a, &state));
+  auto resident = peer->grant(b, 2032 * mib);
+  auto pages = resident->take(2032 * mib);
+  BudgetReceipt::set_resident({pages.get()}, true);
+  resident->finish();
+  assert(worker->recalibrate([] { return 2048 * mib; }, a, &state));
+  assert(room() == 2048 * mib);
+  pages->release();
+
+  auto mixed = peer->grant(b, 64 * mib);
+  auto mapped = mixed->take(16 * mib);
+  BudgetReceipt::set_resident({mapped.get()}, true);
+  assert(worker->recalibrate(
+      [&] {
+        peer->snapshot(
+            b); // read-only polling cannot invalidate the observation
+        return 64 * mib;
+      },
+      a, &state));
+  assert(room() == 16 * mib && state.unreflected_bytes == 48 * mib);
+  rejected([&] { peer->grant(b, 32 * mib); });
+  assert(worker->recalibrate([] { return 2048 * mib; }, a, &state));
+  assert(room() == 2000 * mib);
+  mixed->finish(); // unused credits never needed a CUDA allocation
+  std::unique_ptr<BudgetReceipt> raced;
+  unsigned samples = 0;
+  assert(worker->recalibrate(
+      [&] {
+        if (++samples > 1)
+          return 16 * mib;
+        mapped->release();
+        auto fresh = peer->grant(b, 16 * mib);
+        raced = fresh->take(16 * mib);
+        BudgetReceipt::set_resident({raced.get()}, true);
+        fresh->finish();
+        return 32 * mib;
+      },
+      a, &state));
+  assert(room() ==
+         16 * mib); // same charge before/after, new pages during sample
+  raced->release();
+  assert(samples == 2);
+  assert(worker->recalibrate([] { return 2048 * mib; }));
+  auto in_flight = peer->grant(b, 64 * mib);
+  auto becoming_resident = in_flight->take(64 * mib);
+  samples = 0;
+  assert(worker->recalibrate(
+      [&] {
+        if (!samples++) {
+          BudgetReceipt::set_resident({becoming_resident.get()}, true);
+          in_flight->finish();
+        }
+        return 80 * mib;
+      },
+      a, &state));
+  assert(samples == 2 && room() == 80 * mib);
+  becoming_resident->release();
+
+  assert(worker->recalibrate([] { return 208 * mib; }));
+  auto overlapping = peer->grant(b, 128 * mib);
+  auto first_page = overlapping->take(64 * mib);
+  auto second_page = overlapping->take(64 * mib);
+  const auto before = peer->snapshot(b).budget_bytes;
+  samples = 0;
+  assert(!worker->recalibrate(
+      [&] {
+        BudgetReceipt::set_resident(
+            {samples == 0 ? first_page.get() : second_page.get()}, true);
+        return ++samples == 1 ? 208 * mib : 80 * mib;
+      },
+      a, &state));
+  assert(samples == 2 && peer->snapshot(b).budget_bytes == before);
+  overlapping->finish();
+  assert(worker->recalibrate([] { return 80 * mib; }, a, &state));
+  assert(room() == 80 * mib);
+  first_page->release();
+  second_page->release();
+  // Aliases of the same ledger share both charges and residency.
+  const auto alias = path + "-alias";
+  std::filesystem::create_hard_link(path, alias);
+  auto linked = GpuBudget::connect(alias, [] { return 0; });
+  auto pending = linked->grant(linked->register_pool("linked", 0), 48 * mib);
+  assert(worker->recalibrate([] { return 64 * mib; }, a, &state));
+  assert(room() == 16 * mib && state.unreflected_bytes == 48 * mib);
+  auto physical = pending->take(48 * mib);
+  BudgetReceipt::set_resident({physical.get()}, true);
+  pending->finish();
+  assert(worker->recalibrate([] { return 64 * mib; }, a, &state));
+  assert(room() == 64 * mib && state.unreflected_bytes == 0);
+  physical->release();
+  const auto child = fork();
+  assert(child >= 0);
+  if (!child) {
+    auto dying = GpuBudget::connect(path, [] { return 0; });
+    auto abandoned = dying->grant(dying->register_pool("dying", 0), 16 * mib);
+    _exit(0);
+  }
+  child_ok(child);
+  assert(worker->recalibrate([] { return 80 * mib; }, a, &state));
+  assert(state.charged_bytes == 16 * mib && room() == 80 * mib);
+}
+
 int main() {
   const char *temp = std::getenv("TMPDIR");
   std::string dir =
       std::string(temp ? temp : "/tmp") + "/kvcached-budget-test-XXXXXX";
   assert(mkdtemp(dir.data()));
   const std::string path = dir + "/budget";
+  check_startup_grants(path);
   {
     auto budget = GpuBudget::connect(path, [] { return 6 * page; });
     auto same_gpu = GpuBudget::connect(path, []() -> uint64_t {

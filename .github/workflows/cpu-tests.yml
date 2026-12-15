@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -37,6 +37,16 @@ jobs:
             /python/sglang/srt/mem_cache/allocator/paged.py
             /python/sglang/srt/mem_cache/allocator/swa.py
 
+      - name: Check out SGLang 1.0.0 request release for the prefix cap test
+        uses: actions/checkout@v4
+        with:
+          repository: sgl-project/sglang
+          ref: 168f85b3a1d85935da845cef2dd7fdd777329db1
+          path: .ci-sglang-release
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /python/sglang/srt/mem_cache/common.py
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -59,4 +69,5 @@ jobs:
       - name: Run CPU-only pytest suite
         env:
           SGLANG_SOURCE: ${{ github.workspace }}/.ci-sglang
+          SGLANG_RELEASE_SOURCE: ${{ github.workspace }}/.ci-sglang-release
         run: bash tools/run_cpu_tests.sh

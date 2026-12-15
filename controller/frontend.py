@@ -24,7 +24,8 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
     sleep_cfg_dict: Dict[str, Any] = raw_cfg.get("sleep_manager", {}) or {}
 
     # Extract model configurations for sleep manager from parsed instances
-    vllm_config, sglang_config = {}, {}
+    vllm_config: Dict[str, Dict[str, str]] = {}
+    sglang_config: Dict[str, Dict[str, Any]] = {}
     endpoints = extract_models_mapping(
         raw_cfg)  # {model: {'endpoint': {...}}}
     for model_name, entry in endpoints.items():
@@ -35,8 +36,13 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
         engine_name = endpoint_info.get("engine") or ""
         engine_name = engine_name.lower()
 
-        target = vllm_config if engine_name == "vllm" else sglang_config
-        target[model_name] = {"host": host, "port": port}
+        if engine_name == "vllm":
+            vllm_config[model_name] = {"host": host, "port": port}
+        else:
+            sglang_config[model_name] = {
+                "host": host, "port": port,
+                "weights_cpu_backup": entry.get("weights_cpu_backup", False),
+            }
 
     # Merge extracted model configs, guaranteeing dict type
     sleep_cfg_dict.update(
@@ -61,15 +67,22 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
         vllm_sleep_mode=sleep_cfg_dict.get("vllm_sleep_mode", SleepConfig.vllm_sleep_mode),
         vllm_sleep_timeout_seconds=sleep_cfg_dict.get(
             "vllm_sleep_timeout_seconds", SleepConfig.vllm_sleep_timeout_seconds),
+        idle_empty_cache_enabled=sleep_cfg_dict.get(
+            "idle_empty_cache_enabled", SleepConfig.idle_empty_cache_enabled),
+        idle_empty_cache_seconds=sleep_cfg_dict.get(
+            "idle_empty_cache_seconds", SleepConfig.idle_empty_cache_seconds),
         vllm_models_config=sleep_cfg_dict.get("vllm_models_config", {}),
         sglang_models_config=sleep_cfg_dict.get("sglang_models_config", {}),
     )
 
     logger.info(
-        "Created SleepConfig from YAML: auto_sleep=%s, idle_threshold=%ss, wakeup_on_request=%s",
+        "Created SleepConfig from YAML: auto_sleep=%s, idle_threshold=%ss, wakeup_on_request=%s, "
+        "idle_empty_cache=%s (%ss)",
         config.auto_sleep_enabled,
         config.idle_threshold_seconds,
         config.wakeup_on_request,
+        config.idle_empty_cache_enabled,
+        config.idle_empty_cache_seconds,
     )
 
     return config

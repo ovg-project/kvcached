@@ -184,6 +184,7 @@ struct GpuBudget::Shared {
     Observed<uint64_t> min;
     Observed<int64_t> priority;
     Observed<uint64_t> headroom;
+    Observed<uint64_t> allow_running_reclaim;
     Observed<uint64_t> demand;
     Observed<uint64_t> empty;
     Observed<uint64_t> cache;
@@ -501,6 +502,7 @@ size_t GpuBudget::register_pool(const std::string &instance, int64_t group,
         entry.min = startup.min_bytes;
         entry.priority = startup.priority;
         entry.headroom = startup.headroom_bytes;
+        entry.allow_running_reclaim = 1;
         entry.generation = add(shared_->next_generation, 1);
         shared_->next_generation = entry.generation;
         publish(entry.valid, 1);
@@ -790,6 +792,8 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
       const Tier tier = step == 0 ? kEmpty : step == 1 ? kCache : kRunning;
       std::vector<size_t> victims;
       for (size_t i = 0; i < kInstances; ++i) {
+        if (tier == kRunning && !data->instances[i].allow_running_reclaim)
+          continue;
         if (detailed[i]) {
           if (left[tier][i] && priority(i) < priority(requester) &&
               std::any_of(live_pools[i].begin(), live_pools[i].end(),
@@ -1150,6 +1154,7 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
   state.min_bytes = entry.min;
   state.priority = entry.priority;
   state.headroom_bytes = entry.headroom;
+  state.allow_running_reclaim = entry.allow_running_reclaim != 0;
   state.watermark_bytes = watermark_locked(instance, data);
   const auto plan = reclaim_locked(instance, data);
   state.reclaim_bytes = plan.total();
@@ -1258,6 +1263,9 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
           (update.min_bytes && *update.min_bytes != entry.min) ||
           (update.priority && *update.priority != entry.priority) ||
           (update.headroom_bytes && *update.headroom_bytes != entry.headroom) ||
+          (update.allow_running_reclaim.has_value() &&
+           *update.allow_running_reclaim !=
+               (entry.allow_running_reclaim != 0)) ||
           (update.retention_tokens &&
            (entry.retention_revision != *revision ||
             *update.retention_tokens != entry.retention_tokens)))
@@ -1305,6 +1313,8 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
     entry.priority = *update.priority;
   if (update.headroom_bytes)
     publish(entry.headroom, *update.headroom_bytes);
+  if (update.allow_running_reclaim.has_value())
+    publish(entry.allow_running_reclaim, *update.allow_running_reclaim);
   entry.revision =
       revision.value_or(entry.has_revision ? entry.revision + 1 : 1);
   entry.has_revision = 1;
@@ -1398,6 +1408,16 @@ InstanceControl GpuBudget::control_state(size_t slot) {
   return control_state_locked(shared_->pools[slot].instance, slot);
 }
 
+bool GpuBudget::set_control_can_shrink(size_t slot, bool can_shrink) {
+  Locked lock(*this);
+  (void)snapshot_locked(slot);
+  auto &pool = shared_->pools[slot];
+  if (!pool.ready)
+    return false;
+  pool.can_shrink = can_shrink;
+  return true;
+}
+
 bool GpuBudget::acknowledge_control(size_t slot, uint64_t revision) {
   Locked lock(*this);
   (void)snapshot_locked(slot);
@@ -1443,7 +1463,8 @@ GpuBudget::PhysicalSample GpuBudget::begin_sample_locked() const {
 }
 
 uint64_t GpuBudget::sampled_budget_locked(const PhysicalSample &sample,
-                                          int64_t room) const {
+                                          int64_t room,
+                                          StartupSample *startup) const {
   const auto &before = sample.before;
   // Only credit physical handles known resident throughout the driver sample.
   // A replacement in the same pool cannot restore a withdrawn certificate.
@@ -1471,6 +1492,11 @@ uint64_t GpuBudget::sampled_budget_locked(const PhysicalSample &sample,
           continuous = old->bytes - removed;
       }
       credit = add(credit, continuous);
+      if (startup) {
+        startup->unreflected =
+            add(startup->unreflected, p.charged - continuous);
+        startup->materialized |= p.resident > continuous;
+      }
     }
   }
   // A retired charge can disappear (and its slot can be reused) after the
@@ -1485,8 +1511,66 @@ bool GpuBudget::recalibrate(const Sampler &sampler, bool wait) {
   return calibrate(sampler, wait, sample);
 }
 
+void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes,
+                                   const Sampler &sampler,
+                                   const std::function<void()> &allocate) {
+  CalibrationLease calibration(path_);
+  auto reserve = [&] {
+    Locked lock(*this);
+    struct stat held{}, selected{};
+    if (fstat(fd_, &held) < 0 || fstat(calibration.fd, &selected) < 0 ||
+        held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
+      throw std::runtime_error("KV budget calibration segment was replaced");
+    const auto state = snapshot_locked(slot);
+    const auto previous = state.budget_bytes;
+    if (state.charged_bytes > previous ||
+        bytes > previous - state.charged_bytes ||
+        state.watermark_bytes > previous - state.charged_bytes - bytes)
+      return false;
+    publish(shared_->budget, previous - bytes);
+    return true;
+  };
+  for (unsigned attempt = 0;; ++attempt) {
+    if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
+      throw system_error("lock zero-page calibration lease");
+    if (reserve())
+      break;
+    BudgetSnapshot refreshed;
+    PhysicalSample sample;
+    if (recalibrate_with_lease(calibration.fd, sampler, sample, slot,
+                               &refreshed)) {
+      if (reserve())
+        break;
+      throw std::runtime_error(
+          "capacity_exhausted: no headroom for KV zero page");
+    }
+    // Both samples raced with new physical handles. Let other samplers
+    // progress during backoff, then check their published budget first.
+    if (attempt == 7)
+      throw std::runtime_error(
+          "Timed out waiting for a stable GPU budget for KV zero page");
+    if (lease(calibration.fd, F_UNLCK, false, 1) < 0)
+      throw system_error("unlock zero-page calibration lease");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1u << attempt));
+  }
+  try {
+    allocate();
+  } catch (...) {
+    Locked lock(*this);
+    publish(shared_->budget, add(shared_->budget, bytes));
+    throw;
+  }
+}
+
+bool GpuBudget::recalibrate(const Sampler &sampler, size_t slot,
+                            BudgetSnapshot *startup) {
+  PhysicalSample sample;
+  return calibrate(sampler, false, sample, slot, startup);
+}
+
 bool GpuBudget::calibrate(const Sampler &sampler, bool wait,
-                          PhysicalSample &sample) {
+                          PhysicalSample &sample, size_t slot,
+                          BudgetSnapshot *startup) {
   CalibrationLease calibration(path_);
   const auto started = monotonic_ns();
   if (lease(calibration.fd, F_WRLCK, false, 1) < 0) {
@@ -1498,22 +1582,46 @@ bool GpuBudget::calibrate(const Sampler &sampler, bool wait,
     if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
       throw system_error("wait for calibration lease");
   }
-  {
+  return recalibrate_with_lease(calibration.fd, sampler, sample, slot, startup,
+                                wait ? started : 0);
+}
+
+bool GpuBudget::recalibrate_with_lease(int calibration_fd,
+                                       const Sampler &sampler,
+                                       PhysicalSample &sample, size_t slot,
+                                       BudgetSnapshot *startup,
+                                       uint64_t started) {
+  for (unsigned attempt = 0;; ++attempt) {
+    {
+      Locked lock(*this);
+      struct stat held{}, selected{};
+      if (fstat(fd_, &held) < 0 || fstat(calibration_fd, &selected) < 0 ||
+          held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
+        throw std::runtime_error("KV budget calibration segment was replaced");
+      if (started && shared_->last_sample_ns > started)
+        return true;
+      sample = begin_sample_locked();
+    }
+    sample.room = sampler();
     Locked lock(*this);
-    struct stat held{}, selected{};
-    if (fstat(fd_, &held) < 0 || fstat(calibration.fd, &selected) < 0 ||
-        held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
-      throw std::runtime_error("KV budget calibration segment was replaced");
-    if (wait && shared_->last_sample_ns > started)
-      return true;
-    sample = begin_sample_locked();
+    StartupSample status;
+    const auto capacity = sampled_budget_locked(sample, sample.room.effective,
+                                                startup ? &status : nullptr);
+    // Startup sizes its pool from this snapshot. If new handles may already
+    // be included in the driver read, retry once before publishing anything.
+    if (status.materialized) {
+      if (!attempt)
+        continue;
+      return false;
+    }
+    publish(shared_->budget, capacity);
+    shared_->last_sample_ns = monotonic_ns();
+    if (startup) {
+      *startup = snapshot_locked(slot);
+      startup->unreflected_bytes = status.unreflected;
+    }
+    return true;
   }
-  sample.room = sampler();
-  Locked lock(*this);
-  publish(shared_->budget,
-          sampled_budget_locked(sample, sample.room.effective));
-  shared_->last_sample_ns = monotonic_ns();
-  return true;
 }
 
 void GpuBudget::change_resident(size_t slot, uint64_t bytes, bool resident,

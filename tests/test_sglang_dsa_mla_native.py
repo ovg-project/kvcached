@@ -31,6 +31,19 @@ def test_resident_dsa_native_builder(reserve):
                    env=env, check=True, timeout=120)
 
 
+def test_dsa_paired_rank_rollback():
+    _compiled_vmm_ops()
+    import torch
+
+    pytest.importorskip("sglang")
+    if torch.version.hip or importlib.metadata.version("sglang") != "0.5.20":
+        pytest.skip("Requires the released SGLang 0.5.20 CUDA index cache")
+    env = dict(os.environ, KVCACHED_CONTIGUOUS_LAYOUT="false", KVCACHED_PAGE_SIZE_MB="2",
+               KVCACHED_PAGE_PREALLOC_ENABLED="false", GLOO_SOCKET_IFNAME="lo")
+    subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_dsa_index_ranks.py")],
+                   env=env, check=True, timeout=150)
+
+
 @pytest.mark.parametrize("elastic", [False, True], ids=["native", "elastic-mla"])
 @pytest.mark.parametrize("shared", [False, True], ids=["all-index", "shared-topk"])
 @pytest.mark.parametrize("layout", ["bf16", "raw-fp8", "scaled-fp8"])
