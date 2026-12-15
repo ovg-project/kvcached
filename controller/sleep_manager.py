@@ -347,7 +347,11 @@ class SleepManager:
         if model_name not in self.config.vllm_models_config:
             self._verified.add(model_name)
             return
-        await self.resync_sleep_state(model_name)
+        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+            # Requests that waited here share the first probe's answer.
+            if model_name in self._verified:
+                return
+            await self._resync_sleep_state(model_name)
 
     def is_model_sleeping(self, model_name: str) -> bool:
         """Check if a model is currently sleeping"""

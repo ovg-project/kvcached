@@ -851,14 +851,32 @@ async def test_resync_probes_once_until_a_sleep_call_fails(fake_vllm):
     assert probes == ["m"]
 
 
-async def test_model_without_vllm_config_is_verified_without_a_probe():
+async def test_concurrent_first_requests_share_one_probe(fake_vllm, monkeypatch):
+    manager = _manager_for(fake_vllm)
+    probes = []
+    real = manager.check_model_sleep_status
+
+    async def counting(name, timeout=10):
+        probes.append(name)
+        await asyncio.sleep(0.05)
+        return await real(name, timeout=timeout)
+
+    monkeypatch.setattr(manager, "check_model_sleep_status", counting)
+    await asyncio.gather(
+        *(manager.resync_sleep_state_if_needed("m") for _ in range(12)))
+    assert probes == ["m"]
+
+
+async def test_model_without_vllm_config_is_verified_without_a_probe(
+        monkeypatch):
     manager = SleepManager(SleepConfig(), traffic_monitor=TrafficMonitor())
     manager.config.sglang_models_config["s"] = {"host": "127.0.0.1", "port": "1"}
-    manager.check_model_sleep_status = AsyncMock(return_value=None)
+    probe = AsyncMock(return_value=None)
+    monkeypatch.setattr(manager, "check_model_sleep_status", probe)
 
     await manager.resync_sleep_state_if_needed("s")
 
-    manager.check_model_sleep_status.assert_not_awaited()
+    probe.assert_not_awaited()
     assert "s" in manager._verified
     assert "s" not in manager._model_locks
 
