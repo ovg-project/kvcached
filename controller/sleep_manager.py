@@ -5,7 +5,7 @@ import asyncio
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 from traffic_monitor import TrafficMonitor
@@ -17,6 +17,8 @@ logger = get_kvcached_logger()
 # After a state probe finds the engine unreachable, requests go on without a
 # resync for this long, instead of each one waiting out a probe timeout.
 _RESYNC_RETRY_SECONDS = 5
+# Longest a /sleep call that outlived its client timeout is awaited for.
+_PENDING_SLEEP_GRACE_SECONDS = 600
 
 
 @dataclass
@@ -80,6 +82,13 @@ class SleepManager:
         )  # Models manually put to sleep
         self._model_locks: Dict[str, asyncio.Lock] = {}
         self._sleep_transitions: Set[str] = set()
+        # (host, port) -> /sleep request that outlived its client timeout.
+        self._unfinished_sleeps: Dict[Tuple[str, str], asyncio.Task] = {}
+        # Models whose timed-out sleep is still running in the engine. While
+        # it runs, /is_sleeping cannot be trusted (vLLM `wait` mode reports
+        # "sleeping" as soon as new work is paused, before the offload ends),
+        # so the model is neither woken nor routed to until the call ends.
+        self._pending_sleeps: Dict[str, asyncio.Task] = {}
         # Models whose sleep state was last confirmed against the engine. A
         # new controller knows nothing, and a sleep call that fails or times
         # out may still have put the engine to sleep.
@@ -114,7 +123,8 @@ class SleepManager:
     async def stop(self):
         """Stop the sleep manager"""
         self._running = False
-        for task in (self._monitor_task, self._empty_cache_task):
+        for task in (self._monitor_task, self._empty_cache_task,
+                     *self._unfinished_sleeps.values()):
             if task:
                 task.cancel()
                 try:
@@ -143,6 +153,9 @@ class SleepManager:
                                   manual: bool) -> bool:
         if model_name in self.sleeping_models:
             logger.info(f"Model {model_name} is already sleeping")
+            return False
+        if model_name in self._pending_sleeps:
+            logger.info(f"Model {model_name} is still finishing a sleep call")
             return False
 
         self._sleep_transitions.add(model_name)
@@ -179,9 +192,20 @@ class SleepManager:
 
                     success = await self._call_vllm_sleep_api(host, port, level=1)
                     if not success:
-                        # A timed-out `wait` sleep still completes in the
-                        # engine; ask it before reporting a failure.
                         self._verified.discard(model_name)
+                        # A timed-out `wait` sleep still runs in the engine.
+                        # Its answer is the only reliable end marker, so keep
+                        # the transition pending instead of probing.
+                        unfinished = self._unfinished_sleeps.get((host, port))
+                        if unfinished is not None and not unfinished.done():
+                            self._pending_sleeps[model_name] = unfinished
+                            unfinished.add_done_callback(
+                                lambda task: self._settle_pending_sleep(
+                                    model_name, manual, task))
+                            logger.warning(
+                                f"vLLM sleep call for {model_name} timed out "
+                                f"but is still running; keeping it pending")
+                            return False
                         if await self._engine_is_sleeping(model_name):
                             self._record_sleep(model_name, manual)
                             return True
@@ -217,6 +241,18 @@ class SleepManager:
         finally:
             self._sleep_transitions.discard(model_name)
 
+    def _settle_pending_sleep(self, model_name: str, manual: bool,
+                              task: asyncio.Task) -> None:
+        if self._pending_sleeps.get(model_name) is not task:
+            return
+        del self._pending_sleeps[model_name]
+        if task.cancelled() or task.result() is not True:
+            self._verified.discard(model_name)
+            return
+        self._record_sleep(model_name, manual)
+        logger.info(f"Model {model_name} finished sleeping after its call "
+                    f"timed out (manual: {manual})")
+
     async def wakeup_model(self,
                            model_name: str,
                            *,
@@ -241,7 +277,14 @@ class SleepManager:
                             model_name: str,
                             *,
                             respect_manual_hold: bool) -> bool:
-        if model_name not in self.sleeping_models:
+        if model_name in self._pending_sleeps:
+            logger.info(f"Model {model_name} is still finishing a sleep call; "
+                        f"not waking it before the offload ends")
+            return False
+        # A request that queued behind another wake reuses its result; only
+        # an explicit wake looks for a sleep the controller never tracked.
+        if (model_name not in self.sleeping_models
+                and not (respect_manual_hold and model_name in self._verified)):
             await self._resync_sleep_state(model_name)
         if model_name not in self.sleeping_models:
             logger.info(f"Model {model_name} is not sleeping")
@@ -376,7 +419,8 @@ class SleepManager:
     def is_model_sleeping_or_transitioning(self, model_name: str) -> bool:
         """Whether a request must go through the wake path for this model."""
         return (model_name in self.sleeping_models
-                or model_name in self._sleep_transitions)
+                or model_name in self._sleep_transitions
+                or model_name in self._pending_sleeps)
 
     def get_sleeping_models(self) -> Dict[str, Dict]:
         """Get information about all sleeping models"""
@@ -409,7 +453,9 @@ class SleepManager:
             self.config.idle_threshold_seconds)
         candidates = []
         for model in idle_models:
-            if model in self.sleeping_models or model in self._sleep_transitions:
+            if (model in self.sleeping_models
+                    or model in self._sleep_transitions
+                    or model in self._pending_sleeps):
                 continue
             cooldown = self._auto_sleep_cooldown(model)
             if cooldown > 0:
@@ -560,6 +606,8 @@ class SleepManager:
         # The hold is enforced under the model lock, where an in-flight sleep
         # has already recorded itself.
         success = await self.wakeup_model(model_name, respect_manual_hold=True)
+        if model_name in self._pending_sleeps:
+            return False
         return success or model_name not in self.sleeping_models
 
     def update_config(self, **kwargs):
@@ -584,12 +632,34 @@ class SleepManager:
         url = f"http://{host}:{port}/sleep"
         params = {"level": str(level), "mode": self.config.vllm_sleep_mode}
 
+        # The request runs on its own task so that it survives the client
+        # timeout: vLLM finishes the offload anyway, and its answer is how we
+        # learn that it is over.
+        task = asyncio.ensure_future(self._post_vllm_sleep(url, params, level))
+        try:
+            done, _ = await asyncio.wait(
+                {task}, timeout=self.config.vllm_sleep_timeout_seconds)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task in done:
+            return task.result()
+        key = (host, port)
+        self._unfinished_sleeps[key] = task
+        task.add_done_callback(lambda t: self._unfinished_sleeps.pop(key, None)
+                               if self._unfinished_sleeps.get(key) is t else None)
+        logger.error(f"vLLM sleep API at {url} did not answer within "
+                     f"{self.config.vllm_sleep_timeout_seconds}s")
+        return False
+
+    async def _post_vllm_sleep(self, url: str, params: Dict[str, str],
+                               level: int) -> bool:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                         url, params=params,
                         timeout=aiohttp.ClientTimeout(
-                            total=self.config.vllm_sleep_timeout_seconds)) as response:
+                            total=_PENDING_SLEEP_GRACE_SECONDS)) as response:
                     if response.status == 200:
                         logger.info(
                             f"Successfully called vLLM sleep API at {url} with level {level}"

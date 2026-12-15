@@ -738,6 +738,12 @@ class _FakeVllm:
 
     def __init__(self, asleep=False, drain=0.0):
         self.asleep, self.drain, self.wakes = asleep, drain, 0
+        self.probes = 0
+        # vLLM 0.30 `wait` mode: /is_sleeping is true as soon as new work is
+        # paused, before the offload ends.
+        self.sleeping_while_draining = False
+        self.draining = False
+        self.probe_gate = None  # asyncio.Event: /is_sleeping waits for it
         self.mute = False  # True: /is_sleeping answers with an error
         app = web.Application()
         app.router.add_post("/sleep", self._sleep)
@@ -754,7 +760,9 @@ class _FakeVllm:
         return web.json_response({})
 
     async def _drain(self):
+        self.draining = True
         await asyncio.sleep(self.drain)
+        self.draining = False
         self.asleep = True
 
     async def _wake_up(self, request):
@@ -763,9 +771,15 @@ class _FakeVllm:
         return web.json_response({})
 
     async def _is_sleeping(self, request):
+        self.probes += 1
+        if self.probe_gate is not None:
+            await self.probe_gate.wait()
         if self.mute:
             return web.Response(status=500)
-        return web.json_response({"is_sleeping": self.asleep})
+        return web.json_response({
+            "is_sleeping":
+            self.asleep or (self.sleeping_while_draining and self.draining)
+        })
 
 
 @pytest.fixture
@@ -787,7 +801,7 @@ async def test_timed_out_sleep_is_resynced_from_the_engine(fake_vllm):
 
     assert await manager.put_model_to_sleep("m", manual=True) is False
     await asyncio.sleep(0.4)  # the engine finishes sleeping after the client gave up
-    assert fake_vllm.asleep and not manager.is_model_sleeping("m")
+    assert fake_vllm.asleep and manager.is_model_sleeping("m")
 
     await manager.resync_sleep_state("m")
     assert manager.is_model_sleeping("m")
@@ -917,7 +931,7 @@ async def test_request_wakes_engine_whose_sleep_call_timed_out(fake_vllm):
 
     assert await manager.put_model_to_sleep("m") is False
     await asyncio.sleep(0.4)  # the engine went to sleep after the client gave up
-    assert fake_vllm.asleep and not manager.is_model_sleeping("m")
+    assert fake_vllm.asleep and manager.is_model_sleeping("m")
 
     result = await asyncio.wait_for(router.route_request("m", {"model": "m"}), 5)
     assert result == {"id": "cmpl-1", "choices": []}
@@ -963,3 +977,64 @@ def test_yaml_detects_sglang_weights_cpu_backup(args, expected):
         "model": "model", "engine": "sglang", "engine_args": args,
     }]})
     assert config.sglang_models_config["model"]["weights_cpu_backup"] is expected
+
+
+def _router_for(engine, manager):
+    return LLMRouter(
+        {"models": {"m": {"endpoint": {"host": "127.0.0.1", "port": engine.server.port}}}},
+        sleep_manager=manager,
+        traffic_monitor=manager.traffic_monitor,
+    )
+
+
+async def test_wake_before_a_timed_out_sleep_ends_is_refused(fake_vllm):
+    """The engine reports "sleeping" while it still drains; a wake sent then
+    would be followed by the sleep and leave the engine asleep."""
+    fake_vllm.drain = 0.3
+    fake_vllm.sleeping_while_draining = True
+    manager = _manager_for(fake_vllm, vllm_sleep_timeout_seconds=0.05)
+    router = _router_for(fake_vllm, manager)
+
+    assert await manager.put_model_to_sleep("m") is False
+    assert fake_vllm.draining and manager.is_model_sleeping_or_transitioning("m")
+    assert await manager.wakeup_model("m") is False
+    assert await manager.handle_model_wakeup_on_request("m") is False
+    assert fake_vllm.wakes == 0
+
+    await asyncio.sleep(0.4)  # the last in-flight request is done, offload ends
+    assert fake_vllm.asleep and manager.is_model_sleeping("m")
+    assert await manager.wakeup_model("m") is True
+    assert fake_vllm.wakes == 1 and not fake_vllm.asleep
+    assert await router.route_request("m", {"model": "m"})
+
+
+async def test_concurrent_requests_to_a_sleeping_engine_probe_and_wake_once(
+        fake_vllm):
+    fake_vllm.asleep = True
+    manager = _manager_for(fake_vllm)
+    router = _router_for(fake_vllm, manager)
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(router.route_request("m", {"model": "m"})
+                         for _ in range(12))), 10)
+
+    assert results == [{"id": "cmpl-1", "choices": []}] * 12
+    assert fake_vllm.probes == 1
+    assert fake_vllm.wakes == 1
+
+
+async def test_cancelled_probe_does_not_leave_the_request_in_flight(fake_vllm):
+    fake_vllm.probe_gate = asyncio.Event()
+    manager = _manager_for(fake_vllm)
+    router = _router_for(fake_vllm, manager)
+
+    task = asyncio.ensure_future(router.route_request("m", {"model": "m"}))
+    while fake_vllm.probes == 0:
+        await asyncio.sleep(0.01)
+    assert manager.traffic_monitor.get_model_stats("m").inflight_requests == 1
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    fake_vllm.probe_gate.set()
+    assert manager.traffic_monitor.get_model_stats("m").inflight_requests == 0
