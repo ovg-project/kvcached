@@ -679,6 +679,9 @@ def test_manager_snapshot_counts_available_blocks_against_logical_capacity(monke
             free = [i for i in range(self.total_pages) if i not in self.inuse]
             return list(dict.fromkeys([*free[:limit], *(p for p in neighbors if p in free)]))
 
+        def allocatable_page_snapshot(self, limit=None, neighbors=()):
+            return self.allocatable_page_ids(limit, neighbors), 0
+
         def request_preallocation(self):
             pass
 

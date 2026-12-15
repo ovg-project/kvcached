@@ -5,10 +5,10 @@
 #include <iostream>
 
 int main() {
-  size_t n, budget;
+  size_t n, budget, reserved;
   int64_t need;
   bool count_only;
-  while (std::cin >> n >> budget >> need >> count_only) {
+  while (std::cin >> n >> budget >> need >> count_only >> reserved) {
     std::vector<int64_t> gains(n);
     std::vector<uint8_t> joins(n);
     std::vector<size_t> order(n);
@@ -22,7 +22,7 @@ int main() {
     for (auto &i : order)
       std::cin >> i;
     const auto [ids, score, capacities] = kvcached::cross_page::plan(
-        gains, joins, order, budget, need, count_only);
+        gains, joins, order, budget, need, count_only, reserved);
     std::cout << score << ' ' << capacities.size();
     for (auto count : capacities)
       std::cout << ' ' << count;

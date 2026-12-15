@@ -60,8 +60,52 @@ static void check_page_selection() {
   }
 }
 
+// Compare the bounded reserve search with every possible allocation.
+static void check_reserve_selection() {
+  using namespace kvcached::cross_page;
+  const Candidates pool{{1, 1, 0, 2, 0, 1, 1, 0},
+                        {0, 1, 1, 0, 1, 0, 0, 1},
+                        {3, 6, 4, 7, 1, 5, 2, 0}};
+  Mask idle(8);
+  for (size_t i = 0; i < 4; ++i)
+    idle[pool.order[i]] = true;
+  for (size_t size : {3, 4}) {
+    for (int64_t need = 1; need <= 9; ++need) {
+      const auto subset = pool.mixed(idle, size, 1, 2, need);
+      size_t minimum = 3;
+      unsigned chosen = 0;
+      for (auto i : subset)
+        chosen |= 1u << i;
+      bool witnessed = false;
+      for (unsigned mask = 0; mask < 256; ++mask) {
+        if (size_t(__builtin_popcount(mask)) != size)
+          continue;
+        int64_t blocks = 0;
+        unsigned reserves = 0;
+        for (size_t i = 0; i < 8; ++i) {
+          if (!(mask & (1u << i)))
+            continue;
+          if (idle[i])
+            reserves |= 1u << i;
+          blocks += pool.gain[i] + (pool.join[i] && (mask & (1u << (i - 1))));
+        }
+        size_t fresh = size - __builtin_popcount(reserves);
+        if (fresh < 1 || fresh > 2 || blocks < need)
+          continue;
+        minimum = std::min(minimum, fresh);
+        witnessed |= reserves == chosen;
+      }
+      if (minimum == 3)
+        assert(subset.empty());
+      else
+        assert(witnessed && size - subset.size() == minimum);
+    }
+  }
+}
+
 int main() {
   check_page_selection();
+  check_reserve_selection();
   using kvcached::claim_exact_blocks;
   std::vector<int64_t> free{1, 4, 7, 8};
   const auto before = free;

@@ -30,9 +30,9 @@ def native_planner(tmp_path_factory):
                     "-o", str(binary)], check=True)
     with subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as proc, pytest.MonkeyPatch.context() as patch:
-        def plan(gains, joins, order, budget, need, count_only):
+        def plan(gains, joins, order, budget, need, count_only, reserved):
             assert proc.stdin and proc.stdout
-            print(len(gains), budget, need, int(count_only), *gains, *joins, *order,
+            print(len(gains), budget, need, int(count_only), reserved, *gains, *joins, *order,
                   file=proc.stdin, flush=True)
             score, size, *values = map(int, proc.stdout.readline().split())
             return values[size:], score, values[:size]
@@ -83,6 +83,8 @@ class Page:
 
 
 class Backend:
+    allocatable_page_ids: Any
+
     def __init__(self):
         self.calls = []
         self.released = []
@@ -94,6 +96,9 @@ class Backend:
 
     def get_num_reserved_pages(self):
         return self.reserved_pages
+
+    def allocatable_page_snapshot(self, limit=None, neighbors=()):
+        return self.allocatable_page_ids(limit, neighbors), self.reserved_pages
 
     def get_num_free_pages(self):
         return 8
@@ -462,19 +467,28 @@ def test_mixed_page_path_matches_feasible_reserve_subsets():
     held = {0}
     pages = [4, 7, 5, 8, 2, 6, 3, 1]
     reserved = pages[:4]
+    manager = make_manager()
+    manager.full_pages = dict.fromkeys(held)
+    manager.page_allocator.reserved_pages = len(reserved)
+    manager.page_allocator.allocatable_page_ids = free_page_snapshot(pages)
+
     def gain(group):
         return sum(set(block_pages(i, 3, 4)) <= held.union(group) for i in range(1, 12))
-    for size in (3, 4):
-        groups = list(combinations(pages, size))
-        for need in range(3, 8):
-            feasible = [g for g in groups if 1 <= len(set(g) - set(reserved)) <= 2 and gain(g) >= need]
-            subset = layout._mixed_reserves(held, pages, reserved, size, 1, 2, need)
-            if feasible:
-                assert subset is not None
-                assert size - len(subset) == min(len(set(g) - set(reserved)) for g in feasible)
-                assert any(set(g).intersection(reserved) == set(subset) for g in feasible)
-            else:
-                assert subset is None
+
+    for budget in range(4, 9):
+        groups = [s for k in range(1, budget + 1) for s in combinations(pages, k)]
+        for need in range(1, 13):
+            feasible = [s for s in groups if gain(s) >= need]
+            ids = layout.choose(manager, need, budget)
+            if not feasible:
+                assert ids is None
+                continue
+            assert ids is not None and len(set(ids)) == need
+            claimed = {p for bid in ids for p in block_pages(bid, 3, 4)} - held
+            assert len(claimed) <= budget
+            minimum = min(map(len, feasible))
+            optimum = min(len(set(s) - set(reserved)) for s in feasible if len(s) == minimum)
+            assert len(claimed - set(reserved)) <= optimum
 
 
 def test_large_optional_reserve_search_keeps_the_feasible_grant():
@@ -486,7 +500,6 @@ def test_large_optional_reserve_search_keeps_the_feasible_grant():
     manager.page_allocator.reserved_pages = len(reserved)
     manager.page_allocator.allocatable_page_ids = free_page_snapshot(free)
     layout = CrossPageLayout(255, 256, 6000 * 256 // 255)
-    assert layout._mixed_reserves(held, free, reserved, 299, 289, 296, 300) is None
     ids = layout.choose(manager, 300, 300)
     assert len(set(ids)) == 300
     assert len({p for i in ids for p in block_pages(i, 255, 256)} - held) <= 300
@@ -508,6 +521,53 @@ def test_optimal_one_page_request_uses_only_the_native_head():
     manager.page_allocator.allocatable_page_ids = fetch
     assert layout.choose(manager, 2, 1) == [3, 2]
     assert calls == [(1, 0)]
+
+
+def test_contiguous_growth_never_fetches_the_whole_pool(monkeypatch):
+    manager = make_manager()
+    manager.full_pages = {0: None}
+    layout = CrossPageLayout(3, 4, 40_000)
+    reads = []
+
+    def fetch(limit=None, neighbors=()):
+        assert limit == 5 and not neighbors
+        reads.append(limit)
+        return list(range(1, 6))
+
+    manager.page_allocator.allocatable_page_ids = fetch
+    monkeypatch.setattr(cross_page, "_plan_pages", lambda *args: pytest.fail("unneeded search"))
+    assert layout.choose(manager, 7, 30_000) is not None
+    assert layout.growth_capacity(manager, 5) == 7
+    assert reads == [5, 5]
+
+
+def test_rotated_prefix_at_byte_bound_avoids_full_search(monkeypatch):
+    manager = make_manager()
+    layout = CrossPageLayout(3, 4, 40_000)
+    free = [*range(3, 30_000), 0, 1, 2]
+    reads = []
+
+    def fetch(limit=None, neighbors=()):
+        assert limit == 15_000 and not neighbors
+        reads.append(limit)
+        return free[:limit]
+
+    manager.page_allocator.allocatable_page_ids = fetch
+    manager.page_allocator.get_num_free_pages = lambda: len(free)
+    monkeypatch.setattr(cross_page, "_plan_pages", lambda *args: pytest.fail("unneeded search"))
+    assert layout.growth_capacity(manager, 15_000) == 20_000
+    assert layout.demand(manager, 20_000, 0) == 15_000
+    assert sorted(layout.choose(manager, 20_000, len(free))) == list(range(4, 20_004))
+    assert reads == [15_000] * 3
+
+
+def test_two_idle_pages_beat_a_single_fresh_page():
+    manager = make_manager()
+    manager.full_pages = {0: None}
+    manager.page_allocator.reserved_pages = 2
+    manager.page_allocator.allocatable_page_ids = free_page_snapshot([3, 6, 2, 1])
+    layout = CrossPageLayout(3, 4, 12)
+    assert layout.choose(manager, 2, 4) == [4, 8]
 
 
 def test_reversed_rotated_free_list_fits_the_grant():
@@ -567,7 +627,7 @@ def test_tied_pairs_use_the_native_head_and_cache_exact_counts(monkeypatch):
     assert layout.placement(54, 82) == ([], 81)
 
 
-def test_fragmented_demand_reuses_one_exact_capacity_row(monkeypatch):
+def test_fragmented_demand_uses_one_snapshot_and_one_native_call(monkeypatch):
     manager = make_manager()
     manager.full_pages = dict.fromkeys(range(0, 1200, 6))
     free = [p for p in range(1200) if p not in manager.full_pages]
@@ -578,14 +638,21 @@ def test_fragmented_demand_reuses_one_exact_capacity_row(monkeypatch):
     plan = cross_page._plan_pages
     probes = []
 
-    def track(gains, joins, order, budget, target, count_only):
-        probes.append((budget, count_only))
-        return plan(gains, joins, order, budget, target, count_only)
+    def track(gains, joins, order, budget, target, count_only, reserved):
+        probes.append((budget, target))
+        return plan(gains, joins, order, budget, target, count_only, reserved)
 
     monkeypatch.setattr(cross_page, "_plan_pages", track)
+    snapshots = []
+
+    def snapshot():
+        snapshots.append(1)
+        return free, 0
+
+    manager.page_allocator.allocatable_page_snapshot = snapshot
     assert CrossPageLayout(*geometry).demand(manager, need, 0) == 600
-    assert sum(count_only for _, count_only in probes) == 1
-    assert len(probes) <= 3
+    assert snapshots == [1]
+    assert probes == [(len(free), need)]
 
 
 def test_greedy_success_cannot_cap_the_next_request():

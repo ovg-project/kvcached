@@ -636,7 +636,9 @@ STABLE_TORCH_LIBRARY_IMPL(kvcached, CompositeExplicitAutograd, m) {
 // are registered via the dispatcher above.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "kvcached VMM plugin";
-  m.def("plan_cross_page", &kvcached::cross_page::plan,
+  m.def("plan_cross_page", &kvcached::cross_page::plan, py::arg("gain"),
+        py::arg("join"), py::arg("order"), py::arg("budget"), py::arg("need"),
+        py::arg("count_only"), py::arg("reserved") = 0,
         py::call_guard<py::gil_scoped_release>());
   auto errors = py::module_::import("kvcached.errors");
   py::register_exception<kvcached::MapQuarantinedError>(
@@ -795,6 +797,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            &kvcached::PageAllocator::allocatable_page_ids,
            py::arg("limit") = -1,
            py::arg("neighbors") = std::vector<kvcached::page_id_t>{})
+      .def("allocatable_page_snapshot",
+           &kvcached::PageAllocator::allocatable_page_snapshot,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{},
+           py::call_guard<py::gil_scoped_release>())
       .def("request_preallocation",
            &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",

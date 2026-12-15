@@ -569,6 +569,12 @@ int64_t PageAllocator::get_num_free_pages() const {
 
 std::vector<page_id_t> PageAllocator::allocatable_page_ids(
     int64_t limit, const std::vector<page_id_t> &neighbors) const {
+  return allocatable_page_snapshot(limit, neighbors).first;
+}
+
+std::pair<std::vector<page_id_t>, size_t>
+PageAllocator::allocatable_page_snapshot(
+    int64_t limit, const std::vector<page_id_t> &neighbors) const {
   std::lock_guard<std::mutex> guard(lock_);
   if (transaction_failed_.load(std::memory_order_acquire)) {
     throw StateConsistencyError(transaction_error_);
@@ -593,7 +599,7 @@ std::vector<page_id_t> PageAllocator::allocatable_page_ids(
         ids.push_back(id);
     }
   }
-  return ids;
+  return {std::move(ids), reserved_page_list_.size()};
 }
 
 int64_t

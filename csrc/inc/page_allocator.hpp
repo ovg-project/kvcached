@@ -106,6 +106,9 @@ public:
   std::vector<page_id_t>
   allocatable_page_ids(int64_t limit = -1,
                        const std::vector<page_id_t> &neighbors = {}) const;
+  std::pair<std::vector<page_id_t>, size_t>
+  allocatable_page_snapshot(int64_t limit = -1,
+                            const std::vector<page_id_t> &neighbors = {}) const;
   void trigger_preallocation();
   // Capacity of reserved pages, then the next new_page_limit free pages in
   // alloc_page() order, clipped to max_block_id when nonnegative. This is a
