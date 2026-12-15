@@ -22,6 +22,8 @@ from kv_control import KVControlClient, parse_kv_action, parse_size_bytes
 from sleep_manager import SleepConfig
 from utils import collect_env_mods, extract_kv_instances
 
+from kvcached.utils import _sanitize_segment
+
 
 class _FakeKVClient:
     def __init__(self, result, *, status_result=None):
@@ -182,12 +184,15 @@ async def test_kv_action_targets_launched_worker_ipc_name():
         "status": "accepted",
     })
     encoded = quote(model, safe="")
-    async with _kv_frontend(kv_instances, client) as port, aiohttp.ClientSession() as session:
-        async with session.post(
+    async with (
+        _kv_frontend(kv_instances, client) as port,
+        aiohttp.ClientSession() as session,
+        session.post(
             f"http://127.0.0.1:{port}/kv/action/{encoded}",
             json={"priority": 1},
-        ) as resp:
-            assert resp.status == 200
+        ) as resp,
+    ):
+        assert resp.status == 200
     assert client.calls == [(launched_name, {"priority": 1})]
 
 
@@ -293,3 +298,64 @@ async def test_kv_action_endpoint_responses():
             json={"max": "8G"},
         ) as resp:
             assert resp.status == 503
+
+
+@pytest.mark.parametrize(
+    "inst_extra,expected_ipc",
+    [
+        ({"kvcached_env": ["KVCACHED_IPC_NAME=old", "KVCACHED_IPC_NAME=new"]}, "new"),
+        ({"kvcached_env": ["KVCACHED_IPC_NAME=foo "]}, "foo-"),
+        ({"engine_env": ["KVCACHED_IPC_NAME=from_eng"]}, "from_eng"),
+    ],
+)
+async def test_kv_action_targets_launched_worker_for_env_ipc_edge_cases(
+    inst_extra, expected_ipc
+):
+    inst = {"name": "worker1", "model": "meta-llama/Llama-3.2-1B", **inst_extra}
+    launched_ipc = _sanitize_segment(collect_env_mods(inst)["KVCACHED_IPC_NAME"])
+    assert launched_ipc == expected_ipc
+
+    kv_instances = extract_kv_instances({"instances": [inst]})
+    assert kv_instances == {"meta-llama/Llama-3.2-1B": expected_ipc}
+
+    client = _FakeKVClient({
+        "instance": expected_ipc,
+        "available": True,
+        "accepted": True,
+        "status": "accepted",
+    })
+    encoded = quote("meta-llama/Llama-3.2-1B", safe="")
+    async with (
+        _kv_frontend(kv_instances, client) as port,
+        aiohttp.ClientSession() as session,
+        session.post(
+            f"http://127.0.0.1:{port}/kv/action/{encoded}",
+            json={"priority": 7},
+        ) as resp,
+    ):
+        assert resp.status == 200
+        assert client.calls == [(expected_ipc, {"priority": 7})]
+
+
+async def test_kv_action_ignores_reset_env_ipc_name():
+    inst = {
+        "name": "worker1",
+        "model": "meta-llama/Llama-3.2-1B",
+        "kvcached_env": ["KVCACHED_IPC_NAME=old", "KVCACHED_IPC_NAME="],
+    }
+    assert collect_env_mods(inst)["KVCACHED_IPC_NAME"] == ""
+    kv_instances = extract_kv_instances({"instances": [inst]})
+    assert kv_instances == {}
+
+    client = _FakeKVClient({"instance": "old", "available": True, "accepted": True})
+    encoded = quote("meta-llama/Llama-3.2-1B", safe="")
+    async with (
+        _kv_frontend(kv_instances, client) as port,
+        aiohttp.ClientSession() as session,
+        session.post(
+            f"http://127.0.0.1:{port}/kv/action/{encoded}",
+            json={"priority": 7},
+        ) as resp,
+    ):
+        assert resp.status == 404
+        assert client.calls == []

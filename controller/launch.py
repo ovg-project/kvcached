@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import yaml
-from utils import collect_env_mods, ensure_tmux_session, extract_kv_instances, launch_in_tmux
+from utils import (
+    collect_env_mods,
+    ensure_tmux_session,
+    extract_global_kvcached_env,
+    extract_kv_instances,
+    launch_in_tmux,
+)
 
 from kvcached.utils import get_kvcached_logger
 
@@ -181,7 +187,11 @@ def _launch_instances(instances_cfg: List[Dict[str, Any]],
             continue
 
         cmd = _build_command(inst)
-        env_mod = {**global_env, **collect_env_mods(inst)}
+        env_mod = {
+            **global_env,
+            **collect_env_mods(
+                inst, global_ipc_name=global_env.get("KVCACHED_IPC_NAME")),
+        }
         try:
             launch_in_tmux(session_name, inst["name"], cmd, env_mod, inst)
             logger.info(
@@ -260,11 +270,7 @@ def main() -> None:
         raw_cfg = yaml.safe_load(f)
 
     # Extract global env and router configuration
-    global_env_cfg: Dict[str, Any] = raw_cfg.get("kvcached", {}) or {}
-    global_kvcached_env = {
-        str(k).upper(): str(v)
-        for k, v in global_env_cfg.items()
-    }
+    global_kvcached_env = extract_global_kvcached_env(raw_cfg)
     router_cfg: Dict[str, Any] = raw_cfg.get("router", {}) or {}
 
     try:

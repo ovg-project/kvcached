@@ -8,7 +8,12 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from kv_control import check_unique_ipc_names, resolve_ipc_name
+from kv_control import (
+    check_unique_ipc_names,
+    extract_env_ipc_name,
+    parse_instance_env,
+    resolve_ipc_name,
+)
 
 from kvcached.utils import get_kvcached_logger
 
@@ -80,20 +85,46 @@ def extract_models_mapping(
     return models_mapping
 
 
+def extract_global_kvcached_env(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Extract upper-cased global ``kvcached`` env vars, skipping null values."""
+    global_cfg = raw_cfg.get("kvcached") or {}
+    if not isinstance(global_cfg, dict):
+        return {}
+    return {
+        str(key).upper(): str(value)
+        for key, value in global_cfg.items()
+        if value is not None
+    }
+
+
 def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
     """Map model name to its kvcached ledger IPC name for configured instances.
 
-    Includes instances that define ``kvcached_control`` or set
-    ``KVCACHED_IPC_NAME`` in ``kvcached_env``, and rejects collisions.
+    Includes instances that define ``kvcached_control`` or have an effective
+    ``KVCACHED_IPC_NAME`` in ``engine_env`` / ``kvcached_env`` / global
+    ``kvcached``, rejects ambiguous duplicate ``model`` entries when any
+    instance opts in, and rejects IPC name collisions.
     """
+    global_ipc = extract_global_kvcached_env(raw_cfg).get(
+        "KVCACHED_IPC_NAME") or None
+    raw_instances = list(raw_cfg.get("instances", []))
+
+    model_counts: Dict[str, int] = {}
+    for inst in raw_instances:
+        model = inst["model"]
+        model_counts[model] = model_counts.get(model, 0) + 1
+
     instances: Dict[str, str] = {}
-    for inst in raw_cfg.get("instances", []):
-        has_ipc_env = any(
-            str(entry).partition("=")[0].strip() == "KVCACHED_IPC_NAME"
-            and str(entry).partition("=")[2].strip()
-            for entry in (inst.get("kvcached_env") or []))
-        if inst.get("kvcached_control") is not None or has_ipc_env:
-            instances[inst["model"]] = resolve_ipc_name(inst)
+    for inst in raw_instances:
+        env_ipc = extract_env_ipc_name(inst, global_ipc_name=global_ipc)
+        if inst.get("kvcached_control") is not None or env_ipc is not None:
+            model = inst["model"]
+            if model_counts[model] > 1:
+                raise ValueError(
+                    f"ambiguous model {model!r}: multiple instances share "
+                    "this model name")
+            instances[model] = resolve_ipc_name(inst,
+                                                global_ipc_name=global_ipc)
     check_unique_ipc_names(instances)
     return instances
 
@@ -166,19 +197,15 @@ def ensure_tmux_session(session: str) -> bool:
     return True
 
 
-def collect_env_mods(inst: Dict[str, Any]) -> Dict[str, str]:
+def collect_env_mods(inst: Dict[str, Any],
+                     *,
+                     global_ipc_name: Optional[str] = None) -> Dict[str, str]:
     """Collect environment overrides from an *instance* configuration dict."""
-
-    env: Dict[str, str] = {}
-
-    for kv in inst.get("engine_env", []) + inst.get("kvcached_env", []):
-        if "=" not in kv:
-            raise ValueError(f"Invalid env entry (expected KEY=VALUE): {kv}")
-        key, value = kv.split("=", 1)
-        env[key] = value
+    env = parse_instance_env(inst)
 
     if inst.get("kvcached_control") is not None:
-        env["KVCACHED_IPC_NAME"] = resolve_ipc_name(inst)
+        env["KVCACHED_IPC_NAME"] = resolve_ipc_name(
+            inst, global_ipc_name=global_ipc_name)
 
     return env
 
