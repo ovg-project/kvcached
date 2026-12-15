@@ -4,6 +4,8 @@
 import ast
 import functools
 import operator
+import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from itertools import combinations
@@ -14,7 +16,29 @@ from typing import Any
 
 import pytest
 
+from kvcached import cross_page
 from kvcached.cross_page import CrossPageLayout, _PageFrontier, block_pages
+
+
+@pytest.fixture(scope="module", autouse=True)
+def native_planner(tmp_path_factory):
+    """Run the C++ planner in a CPU process in builds without the GPU module."""
+    root = Path(__file__).resolve().parents[1]
+    binary = tmp_path_factory.mktemp("cross-page") / "planner"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2",
+                    "-I", str(root / "csrc/inc"), str(root / "tests/cpp/cross_page_driver.cpp"),
+                    "-o", str(binary)], check=True)
+    with subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as proc, pytest.MonkeyPatch.context() as patch:
+        def plan(gains, joins, order, budget, need, count_only):
+            assert proc.stdin and proc.stdout
+            print(len(gains), budget, need, int(count_only), *gains, *joins, *order,
+                  file=proc.stdin, flush=True)
+            score, size, *values = map(int, proc.stdout.readline().split())
+            return values[size:], score, values[:size]
+
+        patch.setattr(cross_page, "_plan_pages", plan)
+        yield
 
 
 class UnsafeMapping(RuntimeError):
@@ -526,23 +550,56 @@ def test_tied_placement_recovers_all_blocks_with_nine_grants():
     assert len(claimed) == 9 and len(set(ids)) == 18
 
 
-def test_tied_pairs_use_the_native_head_and_bound_reachability():
+def test_tied_pairs_use_the_native_head_and_cache_exact_counts(monkeypatch):
     pages = list(range(80))
     layout = _PageFrontier(pages, [1] * len(pages), [0, 1] * 40)
     assert layout.placement(2, None, count_only=True) == ([], 3)
-    assert layout._reachable is not None
-    assert layout._reachable[0].bit_length() <= 3
+    assert layout._counts == [0, 1, 3]
     assert layout.placement(2, None) == ([0, 1], 3)
     assert layout.placement(4, None) == ([0, 1, 2, 3], 6)
     caps = set()
     for pages_used in range(6, 55, 2):
         assert layout.placement(pages_used, None, count_only=True)[1] == pages_used * 3 // 2
-        caps.add(layout._reachable[4])
+        caps.add(len(layout._counts))
     assert len(caps) <= 5
-    counts = layout._reachable
-    layout._ties(layout.band, 2, trace=True)
-    assert layout._trace is not None and layout._trace[4] == 2
-    assert layout._reachable is counts
+    monkeypatch.setattr(cross_page, "_plan_pages", lambda *args: pytest.fail("repeated capacity search"))
+    assert layout.placement(2, None, count_only=True) == ([], 3)
+    assert layout.placement(54, 82) == ([], 81)
+
+
+def test_fragmented_demand_reuses_one_exact_capacity_row(monkeypatch):
+    manager = make_manager()
+    manager.full_pages = dict.fromkeys(range(0, 1200, 6))
+    free = [p for p in range(1200) if p not in manager.full_pages]
+    manager.page_allocator.allocatable_page_ids = free_page_snapshot(free)
+    manager.page_allocator.get_num_free_pages = lambda: len(free)
+    geometry = (425, 2048, 1200 * 2048 // 425)
+    need = CrossPageLayout(*geometry).growth_capacity(manager, 600)
+    plan = cross_page._plan_pages
+    probes = []
+
+    def track(gains, joins, order, budget, target, count_only):
+        probes.append((budget, count_only))
+        return plan(gains, joins, order, budget, target, count_only)
+
+    monkeypatch.setattr(cross_page, "_plan_pages", track)
+    assert CrossPageLayout(*geometry).demand(manager, need, 0) == 600
+    assert sum(count_only for _, count_only in probes) == 1
+    assert len(probes) <= 3
+
+
+def test_greedy_success_cannot_cap_the_next_request():
+    # 425 KiB blocks on 2 MiB pages. With 0, 5 and 8 held, a greedy
+    # placement uses pages 1 and 2. Only pages 6 and 7 unlock eleven.
+    manager = make_manager()
+    manager.full_pages = dict.fromkeys([0, 5, 8])
+    manager.page_allocator.allocatable_page_ids = free_page_snapshot([1, 2, 3, 4, 6, 7])
+    layout = CrossPageLayout(425, 2048, 9 * 2048 // 425)
+    assert len(layout.choose(manager, 10, 2)) == 10
+    assert layout.growth_capacity(manager, 2) == 11
+    assert sorted(layout.choose(manager, 11, 2)) == list(range(28, 39))
+    assert layout.demand(manager, 11, 0) == 2
+    assert layout.choose(manager, 12, 2) is None
 
 
 def test_cross_page_reserve_and_whole_slot_are_used_first():

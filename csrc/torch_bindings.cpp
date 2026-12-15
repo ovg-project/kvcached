@@ -29,6 +29,7 @@
 
 #include "allocator.hpp"
 #include "constants.hpp"
+#include "cross_page.hpp"
 #include "gpu_vmm.hpp"
 #include "page_allocator.hpp"
 #include "torch_utils.hpp"
@@ -635,6 +636,8 @@ STABLE_TORCH_LIBRARY_IMPL(kvcached, CompositeExplicitAutograd, m) {
 // are registered via the dispatcher above.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "kvcached VMM plugin";
+  m.def("plan_cross_page", &kvcached::cross_page::plan,
+        py::call_guard<py::gil_scoped_release>());
   auto errors = py::module_::import("kvcached.errors");
   py::register_exception<kvcached::MapQuarantinedError>(
       m, "MapQuarantinedError", errors.attr("MapQuarantinedError").ptr());

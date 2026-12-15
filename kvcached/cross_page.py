@@ -5,8 +5,7 @@
 from bisect import bisect_left
 from collections.abc import Iterable
 from itertools import combinations, islice
-from math import comb, gcd, isqrt
-from typing import NamedTuple
+from math import comb
 
 
 def block_pages(block_id: int, block_bytes: int, page_bytes: int) -> range:
@@ -14,196 +13,49 @@ def block_pages(block_id: int, block_bytes: int, page_bytes: int) -> range:
                  ((block_id + 1) * block_bytes - 1) // page_bytes + 1)
 
 
-class _PriceBand(NamedTuple):
-    minimum: int
-    maximum: int
-    price: int
-    denominator: int
-    net: int
-    choices: bytearray
-    low_ends_taken: bool
-    high_ends_taken: bool
+def _plan_pages(gains, joins, order, budget, need, count_only):
+    from kvcached import _C  # type: ignore[attr-defined]
+
+    return _C.plan_cross_page(gains, joins, order, budget, need, count_only)
 
 
 class _PageFrontier:
-    """Maximum covered blocks for a fixed number of pages on a path."""
+    """One candidate snapshot, indexed by address and ranked by native order."""
 
     def __init__(self, pages, gains, joins, native_order=None):
         self.pages, self.gains, self.joins = pages, gains, joins
         positions = {p: i for i, p in enumerate(pages)}
         self.native_order = [positions[p] for p in (pages if native_order is None else native_order)]
-        self.band: _PriceBand | None = None
-        self._reachable: tuple | None = None
-        self._trace: tuple | None = None
-
-    def _price(self, price, den, *, trace=False):
-        # Price a page in block units. Carry the net value and the smallest
-        # and largest optimal page counts ending with a skipped/taken page.
-        skip = take = low_skip = low_take = high_skip = high_take = 0
-        transitions = bytearray()
-        for gain, join in zip(self.gains, self.joins):
-            joined = take + den * join
-            if trace:
-                # Bits 0/1 allow a taken predecessor for skip/take. Bits
-                # 2/3 allow a skipped predecessor for those same states.
-                transitions.append((take >= skip) | ((joined >= skip) << 1)
-                                   | ((skip >= take) << 2) | ((skip >= joined) << 3))
-            low_skip, low_take = (low_take if take > skip else low_skip,
-                                  1 + (low_take if joined > skip else low_skip))
-            high_skip, high_take = (high_take if take >= skip else high_skip,
-                                    1 + (high_take if joined >= skip else high_skip))
-            skip, take = max(skip, take), max(skip, joined) + den * gain - price
-        low = low_take if take > skip else low_skip
-        high = high_take if take >= skip else high_skip
-        return max(skip, take), low, high, transitions, take > skip, take >= skip
-
-    def _locate(self, budget: int) -> _PriceBand:
-        n = len(self.pages)
-        lo, lo_value = 0, 0
-        hi, hi_value = n, sum(self.gains) + sum(self.joins)
-        # Hull chords usually find the price in a few passes. After eight
-        # probes use bisection: distinct slopes have denominators <= n and
-        # differ by at least 1/n虏, so adjacent grid points isolate one slope.
-        grid = 2 * n * n
-        left, right = 0, (max(self.gains) + 3) * grid
-        probes = 0
-        while True:
-            if probes < 8 or right - left <= 1:
-                price, den = hi_value - lo_value, hi - lo
-            else:
-                price, den = (left + right) // 2, grid
-            common = gcd(price, den)
-            price, den = price // common, den // common
-            value, low, high, _, _, _ = self._price(price, den)
-            if low <= budget <= high:
-                break
-            if budget < low:
-                hi, hi_value = low, (value + price * low) // den
-                left = max(left, price * grid // den)
-            else:
-                lo, lo_value = high, (value + price * high) // den
-                right = min(right, -(-price * grid // den))
-            probes += 1
-        _, _, _, transitions, low_end, high_end = self._price(price, den, trace=True)
-        band = _PriceBand(low, high, price, den, value, transitions, low_end, high_end)
-        self.band = band
-        self._reachable = None
-        self._trace = None
-        return band
-
-    @staticmethod
-    def _step(skip, take, choices, mask):
-        # Bit k means that an optimal prefix uses exactly k pages.
-        return (((take if choices & 1 else 0) | (skip if choices & 4 else 0)),
-                (((take if choices & 2 else 0) | (skip if choices & 8 else 0)) << 1) & mask)
-
-    def _ties(self, band, budget, *, trace=False):
-        cached = self._trace if trace else self._reachable
-        if cached is None or cached[4] < budget:
-            # A larger query reuses prior work at geometrically spaced caps.
-            # A cold two-page query only needs bits zero through two.
-            if cached is not None:
-                budget = min(band.maximum, max(budget, 2 * cached[4]))
-            mask = (1 << (budget + 1)) - 1
-            choices = band.choices
-            stride = max(1, isqrt(len(choices)))
-            checkpoints = []
-            skip = take = 1
-            for i, choice in enumerate(choices):
-                if trace and i % stride == 0:
-                    checkpoints.append((skip, take))
-                skip, take = self._step(skip, take, choice, mask)
-            valid = (take if band.high_ends_taken else 0) | (skip if not band.low_ends_taken else 0)
-            cached = (valid, skip, checkpoints, stride, budget)
-            if trace:
-                self._trace = cached
-            if self._reachable is None or self._reachable[4] < budget:
-                self._reachable = cached
-        return cached
-
-    def _tied_pages(self, band, budget):
-        choices = band.choices
-        _, skip, checkpoints, stride, _ = self._ties(band, budget, trace=True)
-        mask = (1 << (budget + 1)) - 1
-        taken = band.low_ends_taken or not ((skip >> budget) & 1)
-        selected = set()
-        for chunk in range(len(checkpoints) - 1, -1, -1):
-            if not budget:
-                break
-            start = chunk * stride
-            rows = []
-            skip, take = checkpoints[chunk]
-            skip &= mask
-            take &= mask
-            for choice in choices[start:start + stride]:
-                rows.append(skip)
-                skip, take = self._step(skip, take, choice, mask)
-            for j in range(len(rows) - 1, -1, -1):
-                if not budget:
-                    break
-                i = start + j
-                can_skip = choices[i] & (8 if taken else 4)
-                if taken:
-                    selected.add(i)
-                    budget -= 1
-                taken = not (can_skip and (rows[j] >> budget) & 1)
-        return [self.pages[i] for i in self.native_order if i in selected]
+        self._counts: list[int] = []
+        self._capacity: dict[int, int] = {}
 
     def placement(self, budget, need, *, count_only=False):
-        band = self.band
-        if band is None or not band.minimum <= budget <= band.maximum:
-            band = self._locate(budget)
-        low, high, price, den, net, choices, low_end, high_end = band
+        known = self._counts[budget] if budget < len(self._counts) else self._capacity.get(budget)
+        if known is not None and (count_only or (need is not None and known < need)):
+            return [], known
+        probe = budget
+        if count_only and self._counts:
+            limit = len(self.pages) - len(self.pages) // 4
+            probe = max(budget, min(limit, 2 * (len(self._counts) - 1)))
+        indices, score, counts = _plan_pages(self.gains, self.joins, self.native_order, probe,
+                                             need or 0, count_only)
+        if counts:
+            self._counts = counts
+            return [], counts[budget]
+        # A successful greedy placement proves feasibility only.
+        if count_only or need is None or score < need:
+            self._capacity[budget] = score
+        return [self.pages[i] for i in indices], score
 
-        def capacity(k):
-            score, fraction = divmod(net + k * price, den)
-            if not fraction and low < k < high:
-                score -= not ((self._ties(band, k)[0] >> k) & 1)
-            return score
-
-        score = capacity(budget)
-        if count_only or (need is not None and score < need):
-            return [], score
-        if need is not None:
-            left = low
-            while left < budget:
-                mid = (left + budget) // 2
-                if capacity(mid) >= need:
-                    budget = mid
-                else:
-                    left = mid + 1
-            score = capacity(budget)
-
-        # Extremal optimal paths are nested (selecting an adjacent page
-        # only increases its neighbor's gain). Fill the optional pages in
-        # address order. The cut loses at most the single crossing block,
-        # hence rounds the priced upper bound down, or misses it by one
-        # when an exactly priced solution needs a different combination.
-        take_low, take_high = low_end, high_end
-        required, optional = set(), set()
-        for i in range(len(choices) - 1, -1, -1):
-            if take_low:
-                required.add(i)
-            elif take_high:
-                optional.add(i)
-            c = choices[i]
-            take_low = not bool(c & (8 if take_low else 4))
-            take_high = bool(c & (2 if take_high else 1))
-
-        # Native order starts with already-backed reserves. Try it first so
-        # equivalent plans can reuse an already mapped page.
-        # A physical prefix of the optional pages then gives the one-cut bound.
-        selected = required.union(islice((i for i in self.native_order if i in optional), budget - low))
-        gained = sum(self.gains[i] + (self.joins[i] if i - 1 in selected else 0) for i in selected)
-        if gained == score or (need is not None and gained >= need):
-            return [self.pages[i] for i in self.native_order if i in selected], gained
-        selected = required.union(islice(sorted(optional), budget - low))
-        gained = sum(self.gains[i] + (self.joins[i] if i - 1 in selected else 0) for i in selected)
-        if gained == score or (need is not None and gained >= need):
-            return [self.pages[i] for i in self.native_order if i in selected], gained
-        return self._tied_pages(band, budget), score
-
-
+    def minimum(self, budget, need):
+        """Find the first feasible count from one exact row, if available."""
+        if budget > len(self.pages) - len(self.pages) // 4:
+            return None
+        if budget >= len(self._counts):
+            self.placement(budget, None, count_only=True)
+        if budget >= len(self._counts):
+            return None
+        return bisect_left(self._counts, need, 0, budget + 1)
 
 
 class CrossPageLayout:
@@ -434,7 +286,18 @@ class CrossPageLayout:
         hi = len(pages)
         while lo < hi:
             mid = (lo + hi) // 2
-            smaller, got = self._best(held, fetch, mid, need)
+            probe = self._probe(held, fetch, mid, need)
+            if isinstance(probe, _PageFrontier):
+                # A fragmented pool needs a full candidate snapshot. Reuse
+                # one capacity row rather than solving every binary probe.
+                minimum = probe.minimum(hi - 1, need)
+                if minimum is not None:
+                    if minimum == hi:
+                        break
+                    return probe.placement(minimum, need)
+                smaller, got = probe.placement(mid, need)
+            else:
+                smaller, got = probe
             if got >= need:
                 pages, count, hi = smaller, got, len(smaller)
             else:
@@ -442,6 +305,12 @@ class CrossPageLayout:
         return pages, count
 
     def _best(self, held, fetch, budget, need, *, count_only=False):
+        probe = self._probe(held, fetch, budget, need)
+        if isinstance(probe, _PageFrontier):
+            return probe.placement(budget, need, count_only=count_only)
+        return probe
+
+    def _probe(self, held, fetch, budget, need):
         def prefix(pages):
             active = set(held)
             selected = []
@@ -514,7 +383,7 @@ class CrossPageLayout:
             joins = [int(i > 0 and p == order[i - 1] + 1 and self.boundary(p) is not None)
                      for i, p in enumerate(order)]
             self._last_search = geometry, _PageFrontier(order, gains, joins, candidates)
-        return self._last_search[1].placement(budget, need, count_only=count_only)
+        return self._last_search[1]
 
     def growth_capacity(self, manager, budget):
         return self._plan(manager, budget, None, count_only=True)[1]
