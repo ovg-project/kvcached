@@ -29,6 +29,7 @@
 
 #include "allocator.hpp"
 #include "constants.hpp"
+#include "cross_page.hpp"
 #include "gpu_vmm.hpp"
 #include "page_allocator.hpp"
 #include "torch_utils.hpp"
@@ -635,6 +636,10 @@ STABLE_TORCH_LIBRARY_IMPL(kvcached, CompositeExplicitAutograd, m) {
 // are registered via the dispatcher above.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "kvcached VMM plugin";
+  m.def("plan_cross_page", &kvcached::cross_page::plan, py::arg("gain"),
+        py::arg("join"), py::arg("order"), py::arg("budget"), py::arg("need"),
+        py::arg("count_only"), py::arg("reserved") = 0,
+        py::call_guard<py::gil_scoped_release>());
   auto errors = py::module_::import("kvcached.errors");
   py::register_exception<kvcached::MapQuarantinedError>(
       m, "MapQuarantinedError", errors.attr("MapQuarantinedError").ptr());
@@ -788,6 +793,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("reset_free_page_order",
            &kvcached::page_allocator_reset_free_page_order)
       .def("get_num_free_pages", &kvcached::page_allocator_get_num_free_pages)
+      .def("allocatable_page_ids",
+           &kvcached::PageAllocator::allocatable_page_ids,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{})
+      .def("allocatable_page_snapshot",
+           &kvcached::PageAllocator::allocatable_page_snapshot,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{},
+           py::call_guard<py::gil_scoped_release>())
+      .def("request_preallocation",
+           &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",
            &kvcached::PageAllocator::get_allocatable_block_capacity,
            py::arg("block_mem_size"), py::arg("new_page_limit"),
