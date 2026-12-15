@@ -696,3 +696,30 @@ def test_sglang_legacy_decode_context_restored_after_error(monkeypatch):
     with pytest.raises(RuntimeError, match="native gate failed"):
         Batch().check_decode_mem([1])
     assert patches._SGLANG_DEMAND.decode_requests is previous
+
+
+@pytest.mark.parametrize("has_ask", [True, False])
+def test_sglang_swa_decode_gate_reduces_on_every_rank(monkeypatch, has_ask):
+    from kvcached.integration.sglang import patches
+
+    manager = types.SimpleNamespace(occupied_pages=lambda: 10)
+    monkeypatch.setattr(patches._SGLANG_DEMAND, "preempt", (manager, 9) if has_ask else None,
+                        raising=False)
+    calls = []
+    monkeypatch.setattr(patches, "_sglang_group_capacity_miss",
+                        lambda miss: calls.append(miss) or miss)
+
+    class SWATokenToKVPoolAllocator:
+        full_attn_allocator = swa_attn_allocator = types.SimpleNamespace(kvcached_allocator=manager)
+
+        def check_decode_capacity(self, **kwargs):
+            return True
+
+    module = types.ModuleType("fake_swa")
+    module.SWATokenToKVPoolAllocator = SWATokenToKVPoolAllocator
+    patches.ElasticSWAAllocatorPatch().patch_swa_composite_misses(module)
+    requests = [types.SimpleNamespace(beam_group=None) for _ in range(2)]
+    result = SWATokenToKVPoolAllocator().check_decode_capacity(
+        num_tokens=2, tree_cache=None, requests=requests)
+    assert calls == [has_ask]
+    assert result is (not has_ask)

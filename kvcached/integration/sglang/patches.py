@@ -1869,10 +1869,16 @@ class ElasticSWAAllocatorPatch(VersionAwarePatch, BasePatch):
                 requests = kwargs.get("requests")
                 # The composite inherits the native gate; it never calls its
                 # elastic sub-allocators' check_decode_capacity methods.
+                # Every rank joins the group reduce, so the ranks take the
+                # same branch whichever of them holds a pending ask.
+                local_priority = False
                 for name in ("full_attn_allocator", "swa_attn_allocator"):
                     manager = getattr(getattr(self, name, None), "kvcached_allocator", None)
                     if manager is not None and _sglang_priority_decode_miss(manager, requests):
-                        return not _sglang_group_capacity_miss(True)
+                        local_priority = True
+                        break
+                if _sglang_group_capacity_miss(local_priority):
+                    return False
                 return check_decode(self, *args, **kwargs)
 
             composite.check_decode_capacity = _check_decode
