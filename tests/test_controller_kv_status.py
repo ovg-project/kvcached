@@ -111,6 +111,19 @@ def test_extract_kv_instances_and_env_agreement():
     assert "KVCACHED_IPC_NAME" not in env3
 
 
+def test_launch_env_matches_status_lookup_when_control_overrides_env():
+    inst = {
+        "name": "inst1",
+        "model": "meta-llama/Llama-3.2-1B",
+        "kvcached_env": ["KVCACHED_IPC_NAME=old"],
+        "kvcached_control": {"ipc_name": "new", "max": "8G"},
+    }
+    cfg = {"instances": [inst]}
+
+    assert extract_kv_instances(cfg) == {"meta-llama/Llama-3.2-1B": "new"}
+    assert collect_env_mods(inst)["KVCACHED_IPC_NAME"] == "new"
+
+
 def test_check_unique_ipc_names_rejects_collision():
     with pytest.raises(ValueError, match="share ledger name"):
         check_unique_ipc_names({"model-a": "shared", "model-b": "shared"})
