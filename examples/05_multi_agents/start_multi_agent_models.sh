@@ -56,8 +56,8 @@ Examples:
 
   # Mixed engines with custom venv paths
   $0 --research-engine vllm --writing-engine sglang \
-     --venv-vllm-path ../../engine_integration/vllm-v0.9.2/.venv \
-     --venv-sgl-path ../../engine_integration/sglang-v0.4.9/.venv
+     --venv-vllm-path ../../engine_integration/vllm-pip-venv \
+     --venv-sgl-path ../../engine_integration/sglang-pip-venv
 
 After starting the models, run the multi-agent system with LangChain:
   # First, activate the LangChain environment
@@ -180,8 +180,6 @@ run_vllm() {
     export ENABLE_KVCACHED=true
     export KVCACHED_AUTOPATCH=1
     export KVCACHED_IPC_NAME="$ipc_name"
-    export VLLM_USE_V1=1
-    export VLLM_ATTENTION_BACKEND=FLASH_ATTN
 
     vllm serve "$model" \
       --no-enable-prefix-caching \

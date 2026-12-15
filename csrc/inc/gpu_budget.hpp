@@ -47,6 +47,7 @@ struct InstanceControl {
   uint64_t min_bytes = 0;
   int64_t priority = 0;
   uint64_t headroom_bytes = 0;
+  bool allow_running_reclaim = true;
   // The part of the instance's posted demand its headroom does not cover,
   // and the free bytes higher priorities keep from it on this GPU.
   uint64_t shortfall_bytes = 0;
@@ -111,6 +112,7 @@ struct ControlUpdate {
   std::optional<int64_t> priority;
   std::optional<uint64_t> headroom_bytes;
   std::optional<int64_t> retention_tokens = {};
+  std::optional<bool> allow_running_reclaim = {};
 };
 
 struct BudgetSnapshot {

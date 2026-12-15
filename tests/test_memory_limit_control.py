@@ -154,7 +154,8 @@ class NativeControlFake:
                       revision=0, limit_revision=0, published=False, pool_slot=0, pool_owner=123,
                       pool_target_bytes=16 * bundle, pool_capacity_bytes=16 * bundle,
                       page_bundle_bytes=bundle, can_shrink=True, ready=True,
-                      expected_participants=2, registered_participants=1)
+                      expected_participants=2, registered_participants=1,
+                      allow_running_reclaim=True)
             for gpu in ("gpu-a", "gpu-b")
         }
         self.acks = []
@@ -275,6 +276,30 @@ def test_partial_gpu_failure_can_be_repaired_by_caller(controls):
     repair = control.set_instance_memory_limit(123, gpu_ids=["gpu-b"])
     assert repair["accepted"]
     assert native.states["gpu-a"]["revision"] == native.states["gpu-b"]["revision"] == 1
+
+
+def test_running_reclaim_policy_round_trips_per_gpu(controls):
+    _, _, control = controls
+    result = control.set_instance_controls(
+        gpu_ids=["gpu-a"], allow_running_reclaim=False)
+    assert result["accepted"]
+    assert result["gpus"][0]["allow_running_reclaim"] is False
+
+    assert control.set_instance_controls(priority=1)["accepted"]
+    state = control.get_instance_memory_limit()
+    assert [gpu["allow_running_reclaim"] for gpu in state["gpus"]] == [False, True]
+
+    assert control.set_instance_controls(allow_running_reclaim=True)["accepted"]
+    state = control.get_instance_memory_limit()
+    assert all(gpu["allow_running_reclaim"] is True for gpu in state["gpus"])
+
+
+@pytest.mark.parametrize("invalid", [0, 1, "false"])
+def test_running_reclaim_policy_requires_a_boolean(controls, invalid):
+    _, native, control = controls
+    with pytest.raises(ValueError, match="allow_running_reclaim must be a bool"):
+        control.set_instance_controls(priority=1, allow_running_reclaim=invalid)
+    assert all(gpu["revision"] == 0 for gpu in native.states.values())
 
 
 def test_missing_rank_does_not_report_complete_or_publish(controls):
@@ -479,6 +504,145 @@ def test_listing_groups_uses_one_physical_instance_row(monkeypatch, capsys):
     assert rows[0]["limit_bytes"] == 200
 
 
+@pytest.mark.parametrize("second_gpu_status", ["pending", "converged", "failed"])
+def test_cli_lists_one_detail_row_per_tp_gpu(controls, monkeypatch, capsys, second_gpu_status):
+    from kvcached.cli import kvctl
+
+    _, native, control = controls
+    gib = 1024**3
+    for key, bus, status, target in (
+        ("gpu-a", "65", "converged", 6 * gib),
+        ("gpu-b", "66", second_gpu_status, 5 * gib),
+    ):
+        ledger = f"/dev/shm/kvcached-physical-growth-0000_{bus}_00_0.lock.budget-v2"
+        native.states[ledger] = dict(
+            native.states.pop(key), status=status, convergence=status,
+            published=True, limit_bytes=6 * gib, effective_limit_bytes=target,
+            charged_bytes=3 * gib, failure_reason=(
+                "quarantined_pages_prevent_resize" if status == "failed" else ""),
+        )
+
+    monkeypatch.setattr(kvctl.control_segment, "active", lambda path: True)
+    monkeypatch.setattr(kvctl, "get_kv_cache_limit", lambda name: object())
+    monkeypatch.setattr(sys, "argv", ["kvctl", "list", "--details", "model"])
+    kvctl.main()
+
+    heading, first, second = capsys.readouterr().out.splitlines()
+    assert heading.split() == [
+        "IPC", "GPU", "Requested", "Effective", "Target", "Used", "Convergence",
+    ]
+    assert first.split() == [
+        "model", "0000:65:00.0", "6.00", "GB", "6.00", "GB", "3.00", "GB", "converged",
+    ]
+    assert second.split()[:9] == [
+        "model", "0000:66:00.0", "6.00", "GB", "5.00", "GB", "3.00", "GB", second_gpu_status,
+    ]
+    assert ("quarantined_pages_prevent_resize" in second) is (second_gpu_status == "failed")
+    instance_status = control.get_instance_memory_limit("model")
+    assert instance_status["converged"] is (second_gpu_status == "converged")
+
+
+def test_cli_list_details_reports_inactive_segments_without_gpu_data(monkeypatch, capsys):
+    from kvcached.cli import kvctl
+    from kvcached.cli.utils import MemInfoStruct
+
+    monkeypatch.setattr(kvctl.control_segment, "active", lambda path: False)
+    monkeypatch.setattr(kvctl, "get_kv_cache_limit", lambda name: MemInfoStruct(999, 10, 5))
+    monkeypatch.setattr(sys, "argv", ["kvctl", "list", "--details", "--all", "idle"])
+    kvctl.main()
+
+    row = capsys.readouterr().out.splitlines()[1]
+    assert row.split() == ["idle", "-", "-", "-", "-", "unavailable"]
+
+
+def test_cli_list_details_reports_incomplete_tp_membership(controls, monkeypatch, capsys):
+    from kvcached.cli import kvctl
+
+    _, native, _ = controls
+    native.states.pop("gpu-b")
+    native.states["gpu-a"].update(
+        convergence="converged", published=True, limit_bytes=100,
+        effective_limit_bytes=100, charged_bytes=50,
+    )
+    monkeypatch.setattr(kvctl.control_segment, "active", lambda path: True)
+    monkeypatch.setattr(kvctl, "get_kv_cache_limit", lambda name: object())
+    monkeypatch.setattr(sys, "argv", ["kvctl", "list", "--details", "model"])
+    kvctl.main()
+
+    output = capsys.readouterr().out
+    assert output.splitlines()[1].endswith("converged")
+    assert "model: instance convergence unavailable (incomplete GPU membership)" in output
+
+
+@pytest.mark.parametrize("tokens", [4096, 0, -1])
+def test_cli_prefix_retention_publishes_on_each_gpu(controls, monkeypatch, capsys, tokens):
+    import json
+
+    from kvcached.cli import kvctl
+
+    _, native, _ = controls
+    monkeypatch.setattr(sys, "argv", ["kvctl", "prefix-retention", "model", str(tokens)])
+    kvctl.main()
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["instance"] == "model"
+    assert result["limit_tokens"] == tokens
+    assert result["status"] == "accepted"
+    assert all(state["retention_tokens"] == tokens for state in native.states.values())
+    assert all(state["limit_revision"] == 0 for state in native.states.values())
+
+
+def test_cli_prefix_retention_reports_partial_publication(controls, monkeypatch, capsys):
+    import json
+
+    from kvcached.cli import kvctl
+
+    _, native, _ = controls
+    publish = native.publish_instance_controls
+
+    def fail_on_second_gpu(path, instance, generation, revision, **fields):
+        if path == "gpu-b":
+            raise RuntimeError("injected publication failure")
+        return publish(path, instance, generation, revision, **fields)
+
+    monkeypatch.setattr(native, "publish_instance_controls", fail_on_second_gpu)
+    monkeypatch.setattr(sys, "argv", ["kvctl", "prefix-retention", "model", "4096"])
+    with pytest.raises(SystemExit) as error:
+        kvctl.main()
+
+    assert error.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "partial"
+    assert result["gpus"][1]["error"] == "injected publication failure"
+
+
+def test_cli_prefix_retention_rejects_invalid_token_limit(controls, monkeypatch, capsys):
+    from kvcached.cli import kvctl
+
+    _, native, _ = controls
+    monkeypatch.setattr(sys, "argv", ["kvctl", "prefix-retention", "model", "-2"])
+    with pytest.raises(SystemExit) as error:
+        kvctl.main()
+
+    assert error.value.code == 2
+    assert "must be -1 or a non-negative int64 integer" in capsys.readouterr().err
+    assert all(state["revision"] == 0 for state in native.states.values())
+
+
+def test_interactive_prefix_retention_reports_missing_tokens(monkeypatch, capsys):
+    from kvcached.cli import kvctl
+
+    commands = iter(["prefix-retention model", "exit"])
+    shell_calls: list[str] = []
+    monkeypatch.setattr(kvctl, "READLINE_AVAILABLE", False)
+    monkeypatch.setattr("builtins.input", lambda prompt: next(commands))
+    monkeypatch.setattr(kvctl.os, "system", shell_calls.append)
+    kvctl.interactive_shell()
+
+    assert shell_calls == []
+    assert "prefix-retention <ipc> <tokens>" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("deferred", [False, True])
 def test_quarantine_failure_is_queryable_without_retry(controls, monkeypatch, deferred):
     from kvcached.errors import QuarantinedResizeError
@@ -625,7 +789,10 @@ def test_exact_page_floor_with_nondivisible_blocks(controls, reserve_null, defer
 
 
 @pytest.mark.parametrize("phase", ["unpublished", "converged", "pending", "failed"])
-@pytest.mark.parametrize("policy", [{"min_bytes": 123}, {"priority": 7}, {"headroom_bytes": 456}])
+@pytest.mark.parametrize("policy", [
+    {"min_bytes": 123}, {"priority": 7}, {"headroom_bytes": 456},
+    {"allow_running_reclaim": False},
+])
 def test_policy_does_not_execute_resize(controls, monkeypatch, phase, policy):
     """Run the real RuntimeControl and manager, with constructed native boundaries."""
     from kvcached.errors import QuarantinedResizeError
