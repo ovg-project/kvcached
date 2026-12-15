@@ -166,13 +166,28 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     assert config.rank_coordination_fallback_reason()
 
 
-@pytest.mark.parametrize("version,enabled", [
-    ("0.0.0.dev0", False), ("0.5.17", False), ("0.5.20rc1", False),
-    ("0.5.20", True), ("0.5.20.0", True), ("0.5.21", True),
-    ("1.0.0", True), ("1.0.1", False),
+@pytest.mark.parametrize("version,metrics_enabled,rank_enabled", [
+    ("0.0.0.dev0", False, False),
+    ("0.5.12.post1", False, False),
+    ("0.5.13", True, False),
+    ("0.5.17", True, False),
+    ("0.5.20rc1", False, False),
+    ("0.5.20", True, True),
+    ("0.5.20.0", True, True),
+    ("0.5.21", True, True),
+    ("0.5.22", True, True),
+    ("0.5.23", True, True),
+    ("0.5.24", False, False),
+    ("1.0.0rc1", False, False),
+    ("1.0.0", True, True),
+    ("1.0.0+cu130", True, True),
+    ("1.0.1.dev0", False, False),
+    ("1.0.1", False, False),
 ])
-def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, version, enabled):
-    from kvcached.integration.sglang import autopatch
+def test_source_install_defers_metrics_and_rank_hooks(
+    monkeypatch, version, metrics_enabled, rank_enabled
+):
+    from kvcached.integration.sglang import autopatch, metrics
     from kvcached.integration.sglang.scheduler import rank_coordination
     from kvcached.integration.version_utils import VersionManager
 
@@ -185,13 +200,23 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
     monkeypatch.setenv("ENABLE_KVCACHED", "1")
     monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
     monkeypatch.setattr(autopatch.PatchManager, "apply_all_patches", lambda self: {})
-    register, install = Mock(), Mock()
-    monkeypatch.setattr(autopatch, "when_imported", register)
+    register, install, metrics_hook = Mock(), Mock(), Mock()
+
+    def register_hook(module):
+        if module == "sglang.srt.observability.metrics_collector":
+            return metrics_hook
+        return register(module)
+
+    monkeypatch.setattr(autopatch, "when_imported", register_hook)
     monkeypatch.setattr(rank_coordination, "patch_rank_coordination", install)
     autopatch._patch_sglang(engine)
     metadata.assert_not_called()
     install.assert_not_called()
-    if enabled:
+    if metrics_enabled:
+        metrics_hook.assert_called_once_with(metrics.patch_scheduler_metrics)
+    else:
+        metrics_hook.assert_not_called()
+    if rank_enabled:
         register.assert_called_once_with("sglang.srt.managers.scheduler")
         register.return_value.assert_called_once_with(install)
     else:
