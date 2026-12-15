@@ -194,6 +194,77 @@ class FakeElasticBlockPool:
         self.kwargs = kwargs
 
 
+@pytest.mark.parametrize("version,tp,pp,peer,expected", [
+    ("0.33.0", 2, 1, "full", False),
+    ("0.34.0", 2, 1, "full", True),
+    ("0.34.0", 1, 2, "full", True),
+    ("0.35.0", 4, 1, "full", True),
+    ("0.35.0", 2, 2, "full", True),
+    ("0.35.0", 2, 2, "missing", False),
+    ("0.35.0", 2, 2, "special", False),
+    ("0.34.0", 1, 2, "different_tokens", False),
+])
+def test_native_mha_requires_all_worker_plans(monkeypatch, vllm_modules, version, tp, pp, peer, expected):
+    from kvcached.integration.vllm import model_runner_v2 as adapter
+
+    interfaces, patches = vllm_modules
+    ns = types.SimpleNamespace
+    monkeypatch.setenv("KVCACHED_PP_SIZE", str(pp))
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(interfaces, "get_world_size", lambda: tp)
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    monkeypatch.setitem(sys.modules, "vllm.v1.core", ns(kv_cache_planning=ns()))
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.block_pool", ns(
+        ElasticBlockPool=FakeElasticBlockPool,
+        BlockPool=ns(touch=object(), free_blocks=object()),
+    ))
+    monkeypatch.setattr(adapter, "is_full_attention_group", lambda group: group.full)
+    monkeypatch.setattr(adapter, "cache_geometry", lambda cfg: cfg.geometry)
+
+    def worker(pools):
+        group = ns(full=True, prefix_cacheable=True)
+        if version == "0.35.0":
+            group.manager_config = object()
+        geometry = adapter.CacheGeometry(16, 96, pools, 256)
+        return ns(kv_cache_groups=[group], num_blocks=16, geometry=geometry)
+
+    plans = [worker(3 - stage) for stage in range(pp) for _ in range(tp)]
+    if peer == "missing":
+        plans.pop()
+    elif peer == "special":
+        plans[-1].kv_cache_groups[0].full = False
+    elif peer == "different_tokens":
+        plans[-1].geometry = adapter.CacheGeometry(8, 96, 2, 256)
+
+    engine = ns(EngineCore=type("EngineCore", (), {}),
+                generate_scheduler_kv_cache_config=lambda configs: ns(**vars(configs[0])))
+    engine_patch = patches.EngineCorePatch()
+    engine_patch.detected_version = version
+    assert engine_patch.patch_engine_init(engine)
+    if peer == "different_tokens":
+        with pytest.raises(patches.KVCachedConfigError, match="different physical pages"):
+            engine.generate_scheduler_kv_cache_config(plans)
+        return
+    config = engine.generate_scheduler_kv_cache_config(plans)
+
+    class Coordinator:
+        def __init__(self):
+            self.kv_cache_config = config
+            self.block_pool = ns(hash_block_size=16)
+            self.single_type_managers = [ns()]
+
+    patch = patches.KVCacheCoordinatorPatch()
+    patch.detected_version = version
+    assert patch.patch_coordinator(ns(KVCacheCoordinator=Coordinator))
+    coordinator = Coordinator()
+    assert isinstance(coordinator.block_pool, FakeElasticBlockPool)
+    assert hasattr(coordinator.block_pool, "free_block_queue") is expected
+    assert coordinator.single_type_managers[0].block_pool is coordinator.block_pool
+    assert initialize.call_args.kwargs["world_size"] == tp
+    assert initialize.call_args.kwargs["pp_rank"] == (-1 if pp > 1 else 0)
+
+
 def test_coordinator_uses_recorded_world_size(monkeypatch, vllm_modules):
     interfaces, patches = vllm_modules
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
