@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "controller"))
 import frontend as frontend_module
 from kv_control import KVControlClient, parse_kv_action, parse_size_bytes
 from sleep_manager import SleepConfig
+from utils import collect_env_mods, extract_kv_instances
 
 
 class _FakeKVClient:
@@ -160,6 +161,34 @@ def test_kv_control_client_lazy_load_failure(monkeypatch):
     res = client.apply("inst1", limit_bytes=1024)
     assert res["available"] is False
     assert res["registered"] is False
+
+
+async def test_kv_action_targets_launched_worker_ipc_name():
+    model = "meta-llama/Llama-3.2-1B"
+    inst = {
+        "name": "inst1",
+        "model": model,
+        "kvcached_env": ["KVCACHED_IPC_NAME=old"],
+        "kvcached_control": {"ipc_name": "new", "max": "8G"},
+    }
+    kv_instances = extract_kv_instances({"instances": [inst]})
+    launched_name = collect_env_mods(inst)["KVCACHED_IPC_NAME"]
+    assert launched_name == kv_instances[model] == "new"
+
+    client = _FakeKVClient({
+        "instance": launched_name,
+        "available": True,
+        "accepted": True,
+        "status": "accepted",
+    })
+    encoded = quote(model, safe="")
+    async with _kv_frontend(kv_instances, client) as port, aiohttp.ClientSession() as session:
+        async with session.post(
+            f"http://127.0.0.1:{port}/kv/action/{encoded}",
+            json={"priority": 1},
+        ) as resp:
+            assert resp.status == 200
+    assert client.calls == [(launched_name, {"priority": 1})]
 
 
 async def test_kv_action_endpoint_responses():
