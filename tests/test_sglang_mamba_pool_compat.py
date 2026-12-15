@@ -220,22 +220,24 @@ def test_mamba_pool_cls_untouched_before_0516(monkeypatch):
 def test_mamba_pool_uses_native_storage_for_pd(monkeypatch, version, mode):
     _install_fake_torch(monkeypatch)
     _install_fake_sglang_distributed(monkeypatch)
-    record = {}
+    record: dict[str, Any] = {}
     _install_fake_interfaces(monkeypatch, record)
     module = _make_memory_pool_module()
 
-    class NativeMambaPool(module.MambaPool):
+    class NativeMambaPool:
+        State = module.MambaPool.State
+
         def __init__(self, **kwargs):
             record["native_init"] = kwargs
 
     module.MambaPool = NativeMambaPool
     module.HybridReqToTokenPool.mamba_pool_cls = NativeMambaPool
     if version == "0.5.20":
-        context = types.ModuleType("sglang.srt.runtime_context")
+        context: Any = types.ModuleType("sglang.srt.runtime_context")
         context.get_disagg = lambda: types.SimpleNamespace(disaggregation_mode=mode)
         monkeypatch.setitem(sys.modules, context.__name__, context)
     else:
-        config = types.ModuleType("sglang.srt.server_args")
+        config: Any = types.ModuleType("sglang.srt.server_args")
         config.get_global_server_args = lambda: types.SimpleNamespace(
             disaggregation_mode=mode)
         monkeypatch.delitem(sys.modules, "sglang.srt.runtime_context", raising=False)

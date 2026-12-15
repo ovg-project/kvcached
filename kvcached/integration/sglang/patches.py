@@ -2581,6 +2581,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 "skipping ElasticMambaPool injection")
             return True
 
+        native_mamba_pool = cast(Callable[..., Any], MambaPool)
         try:
             import torch
 
@@ -2680,7 +2681,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     # and let SGLang manage its slots in both PD workers.
                     if _sglang_pd_mamba_uses_native_storage():
                         logger.info("Using native Mamba state storage for SGLang PD transfer")
-                        return MambaPool(**kwargs)
+                        return native_mamba_pool(**kwargs)
                     return super().__new__(cls)
 
                 def __init__(
