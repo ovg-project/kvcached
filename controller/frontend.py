@@ -840,22 +840,6 @@ class MultiLLMFrontend:
 
         try:
             fields = parse_kv_action(body)
-            if (("limit_bytes" in fields) != ("min_bytes" in fields)):
-                ledger = await asyncio.to_thread(self.kv_client.status, ipc_name)
-                if not ledger.get("available"):
-                    return _json_error(
-                        503, "ServiceUnavailableError",
-                        f"kvcached control API unavailable: {ledger.get('reason')}")
-                if ledger.get("registered"):
-                    effective_max = fields.get("limit_bytes",
-                                               ledger.get("limit_bytes"))
-                    effective_min = fields.get("min_bytes",
-                                               ledger.get("min_bytes"))
-                    if (effective_max is not None and effective_min is not None
-                            and effective_min > effective_max):
-                        raise ValueError(
-                            f"min ({effective_min} bytes) cannot exceed max "
-                            f"({effective_max} bytes)")
             result = await asyncio.to_thread(
                 lambda: self.kv_client.apply(ipc_name, **fields))
         except (ValueError, TypeError, OverflowError) as error:

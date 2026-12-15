@@ -98,8 +98,10 @@ def test_parse_size_bytes_and_kv_action():
         parse_kv_action({"bogus": 1})
     with pytest.raises(ValueError, match="nothing to update"):
         parse_kv_action({})
-    with pytest.raises(ValueError, match="cannot exceed max"):
-        parse_kv_action({"max": "2G", "min": "4G"})
+    assert parse_kv_action({"max": "2G", "min": "4G"}) == {
+        "limit_bytes": 2 * 1024**3,
+        "min_bytes": 4 * 1024**3,
+    }
     with pytest.raises(ValueError, match="allow_running_reclaim"):
         parse_kv_action({"allow_running_reclaim": "yes"})
     with pytest.raises((ValueError, TypeError), match="prefix_cache_retention"):
@@ -259,18 +261,18 @@ async def test_kv_action_endpoint_responses():
         ) as resp:
             assert resp.status == 400
 
+        # min is the reclaim floor and may exceed limit; native clamps it.
         async with session.post(
             f"http://127.0.0.1:{port}/kv/action/{encoded}",
             json={"max": "2G", "min": "4G"},
         ) as resp:
-            assert resp.status == 400
+            assert resp.status == 200
 
-        # Cross-request floor > cap against registered max=12G.
         async with session.post(
             f"http://127.0.0.1:{port}/kv/action/{encoded}",
             json={"min": "20G"},
         ) as resp:
-            assert resp.status == 400
+            assert resp.status == 200
 
         client.raise_on_apply = ValueError("bad native arg")
         async with session.post(

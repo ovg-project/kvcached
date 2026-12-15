@@ -105,12 +105,6 @@ def parse_kv_action(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"nothing to update; pass at least one of {', '.join(KV_ACTION_KEYS)}")
 
-    if ("limit_bytes" in parsed and "min_bytes" in parsed
-            and parsed["min_bytes"] > parsed["limit_bytes"]):
-        raise ValueError(
-            f"min ({parsed['min_bytes']} bytes) cannot exceed max "
-            f"({parsed['limit_bytes']} bytes)")
-
     return parsed
 
 
