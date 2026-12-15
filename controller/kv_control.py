@@ -319,8 +319,13 @@ class KVControlClient:
                 return self._unavailable(ipc_name,
                                          f"{type(error).__name__}: {error}")
             result["controls"] = ctrl_res
+            ctrl_status = str(ctrl_res.get("status", "rejected"))
+            if ctrl_status == "unavailable":
+                result["accepted"] = False
+                result["status"] = "unavailable"
+                return result
             outcomes.append(bool(ctrl_res.get("accepted")))
-            statuses.append(str(ctrl_res.get("status", "rejected")))
+            statuses.append(ctrl_status)
 
         if retention_tokens is not None:
             try:

@@ -152,6 +152,23 @@ def test_kv_control_client_apply_combines_controls_and_partial_errors():
     assert partial["controls"]["accepted"] is True
     assert partial["prefix_cache_retention"]["status"] == "error"
 
+    retention_called = False
+
+    def fail_if_called(limit_tokens, *, instance_name=None):
+        nonlocal retention_called
+        retention_called = True
+        return {"status": "accepted", "accepted": True}
+
+    client._module.set_instance_controls = (
+        lambda **kwargs: {"status": "unavailable", "accepted": False}
+    )
+    client._module.set_prefix_cache_retention_limit = fail_if_called
+    unavail = client.apply("inst1", limit_bytes=1024, prefix_cache_retention=0)
+    assert unavail["available"] is True
+    assert unavail["accepted"] is False
+    assert unavail["status"] == "unavailable"
+    assert retention_called is False
+
 
 def test_kv_control_client_lazy_load_failure(monkeypatch):
     import kvcached
