@@ -6,6 +6,7 @@
 import copy
 import dataclasses
 import importlib.metadata
+import importlib.util
 import inspect
 import logging
 import sys
@@ -491,8 +492,16 @@ def _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count):
 
     layout = KVCacheLayout[layout_name]
     native = native_allocate(config, torch.device("cpu"), layout, [2, 2])
-    kwargs = {"native_allocate": native_allocate} if importlib.metadata.version("vllm").startswith("0.34.") else {}
-    owners = adapter.allocate_kv_cache(config, torch.device("cpu"), layout, [2, 2], **kwargs)
+    if layout_name.startswith("B") and importlib.metadata.version("vllm").startswith("0.34."):
+        with pytest.raises(adapter.KVCachedConfigError, match="allocation size"):
+            adapter._allocate_packed_buffer(config, torch.device("cpu"), layout, [2, 2], backing[0].size + 1)
+        assert not captured
+        owners = native_allocate(
+            config, torch.device("cpu"), layout, [2, 2],
+            allocate=lambda size: adapter._allocate_packed_buffer(config, torch.device("cpu"), layout, [2, 2], size),
+        )
+    else:
+        owners = adapter.allocate_kv_cache(config, torch.device("cpu"), layout, [2, 2])
     assert set(owners) == {layer for tensor in backing for layer in tensor.layers}
     assert captured == [(512, 1, "cpu", 2, {"num_kv_buffers": 1, "unified_pool": True, "page_size": 64})]
     for name, cache in owners.items():
