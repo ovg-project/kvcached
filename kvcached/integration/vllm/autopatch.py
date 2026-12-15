@@ -11,7 +11,11 @@ from kvcached.integration.patch_base import (
     is_integration_version_supported,
     log_patch_results,
 )
-from kvcached.integration.vllm.model_runner_v2 import KVLayoutV2Patch, ModelRunnerV2Patch
+from kvcached.integration.vllm.model_runner_v2 import (
+    ExtensibleKVConfigPatch,
+    KVLayoutV2Patch,
+    ModelRunnerV2Patch,
+)
 from kvcached.integration.vllm.model_runner_v2_028 import (
     VLLM_028_MRV2_RANGE,
     GPUModelRunnerV2Patch,
@@ -19,6 +23,7 @@ from kvcached.integration.vllm.model_runner_v2_028 import (
 from kvcached.integration.vllm.nixl_compat import NixlConnectorPatch
 from kvcached.integration.vllm.patches import (
     VLLM_ALL_RANGE,
+    VLLM_EXTENSIBLE_KV_RANGE,
     VLLM_MRV2_RANGE,
     CoreEngineProcManagerPatch,
     ElasticBlockPoolPatch,
@@ -56,6 +61,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
 
     patch_manager.register_patches_with_versions(
         [
+            (ExtensibleKVConfigPatch(), VLLM_EXTENSIBLE_KV_RANGE),
             (NixlConnectorPatch(), VLLM_ALL_RANGE),
             (ElasticBlockPoolPatch(), VLLM_ALL_RANGE),
             (EngineCorePatch(), VLLM_ALL_RANGE),
@@ -70,7 +76,7 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
             (KVCacheCoordinatorPatch(), VLLM_ALL_RANGE),
             (KVCacheManagerAllocateSlotsPatch(), VLLM_ALL_RANGE),
             (SchedulerDemandPatch(), VLLM_ALL_RANGE),
-            (MambaPartialTailPatch(), ">=0.28.0,<0.31.0"),
+            (MambaPartialTailPatch(), MambaPartialTailPatch.supported_versions),
             (TritonAttentionPatch(), ">=0.20.0,<0.29.0"),
         ]
     )
