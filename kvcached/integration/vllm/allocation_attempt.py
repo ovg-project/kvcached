@@ -9,7 +9,7 @@ from typing import Any
 _MISSING = object()
 _REQUEST_MAPS = (
     "num_cached_block", "_partial_hit_reqs", "last_state_block_idx",
-    "_producer_partial_tail_reqs", "_num_checkpoint_blocks",
+    "_producer_partial_tail_reqs", "_num_checkpoint_blocks", "_req_hit",
 )
 _APPEND_LISTS = (
     "new_block_ids", "_pending_cow_copies", "_pending_partial_tail_offloads",

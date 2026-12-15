@@ -74,6 +74,7 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
     "regions, so PD transfer cannot register it. Use the per-layer layout "
     "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
     "(ENABLE_KVCACHED=false) for disaggregation.")
+_INTERLEAVED_KV_COPY_MAX_LOCS = 64
 
 # Version ranges for SGLang support
 # All supported versions. Autopatch leaves any other SGLang unpatched, so
@@ -172,7 +173,9 @@ def _sglang_prefill_requests(requests):
 
 
 @contextlib.contextmanager
-def _sglang_batch_allocation_zone(requests=()):
+def _sglang_batch_allocation_zone(
+    *, requests=(), session_handoffs: Optional[List[Callable[[], None]]] = None,
+):
     """Mark the window in which an allocation miss is fatal to SGLang.
 
     SGLang's allocators report a miss by returning None, and every caller
@@ -193,15 +196,18 @@ def _sglang_batch_allocation_zone(requests=()):
     """
     previous = getattr(_SGLANG_BATCH_ALLOCATION, "active", False)
     previous_journal = getattr(_SGLANG_BATCH_ALLOCATION, "journal", None)
+    previous_handoffs = getattr(_SGLANG_BATCH_ALLOCATION, "session_handoffs", None)
     journal: List[Tuple[Any, List[int]]] = []
     _SGLANG_BATCH_ALLOCATION.active = True
     _SGLANG_BATCH_ALLOCATION.journal = journal
+    _SGLANG_BATCH_ALLOCATION.session_handoffs = session_handoffs
     try:
         with _sglang_prefill_requests(requests):
             yield journal
     finally:
         _SGLANG_BATCH_ALLOCATION.active = previous
         _SGLANG_BATCH_ALLOCATION.journal = previous_journal
+        _SGLANG_BATCH_ALLOCATION.session_handoffs = previous_handoffs
 
 
 def _sglang_journal_blocks(manager: Any, block_ids: Any) -> None:
@@ -489,6 +495,7 @@ def _sglang_demand_round(scheduler: Any):
         elif _SGLANG_DEMAND.prefill_tried or not getattr(scheduler, "waiting_queue", None):
             scheduler._kvcached_prefill_miss = None
             scheduler._kvcached_prefill_demand = None
+            scheduler._kvcached_prefill_retry_budget = None
         elif need is None:
             need = getattr(scheduler, "_kvcached_prefill_demand",
                            getattr(scheduler, "_kvcached_prefill_miss", None))
@@ -624,6 +631,8 @@ def _sglang_prefill_miss_is_backed(scheduler: Any, manager: Any, miss: int) -> b
             # the old rounded threshold. Let native admission decide once;
             # another rejection records the new reservation and capacity.
             return True
+    if callable(budget):
+        return budget()
     allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
     cache = getattr(scheduler, "tree_cache", None)
     for available_name, evictable_name, previous in budget:
@@ -649,6 +658,26 @@ def _sglang_prefill_miss_is_backed(scheduler: Any, manager: Any, miss: int) -> b
 
 def _sglang_prefill_retry_budgets(adder: Any) -> Any:
     """Snapshot native resource budgets before a candidate temporarily pins cache."""
+    memory = getattr(adder, "memory_budget", None)
+    if memory is not None:
+        # 0.5.21 moved the counters into the budget. Let its implementation
+        # select the right cache, window and CP units before and after a miss.
+        window = "remaining_window_tokens" if hasattr(type(memory), "remaining_window_tokens") else "remaining_swa"
+        has_window = adder.is_hybrid_swa
+        has_slots = getattr(adder, "rem_mamba_slots", None) is not None
+        has_state_cache = adder.is_hybrid_ssm_cache
+
+        def capacities():
+            values = [memory.remaining_total + memory.total_offset]
+            if has_window:
+                values.append(getattr(memory, window) + memory.swa_offset)
+            if has_slots:
+                free = memory.allocator.mamba_allocator.schedulable_available_size()
+                values.append(free + (memory.tree_cache.mamba_evictable_size() if has_state_cache else 0))
+            return values
+
+        before = capacities()
+        return lambda: any(now > old for now, old in zip(capacities(), before))
     remaining = getattr(adder, "rem_total_tokens", None)
     if remaining is None:
         return None  # Legacy adapters retain their block-manager retry.
@@ -785,8 +814,9 @@ def _sglang_prefill_input_blocks(adder: Any, page_size: int) -> int:
     """New input blocks already included in this adder's total-token offset."""
     blocks = 0
     for req in getattr(adder, "can_run_list", ()):
-        extend_range = getattr(req, "extend_range", None)
-        if extend_range is not None:
+        if getattr(req, "extend_end", None) is not None:  # 0.5.22+
+            start, end = req.prefix_len, req.extend_end
+        elif (extend_range := getattr(req, "extend_range", None)) is not None:
             start, end = extend_range.start, extend_range.end
         else:
             start = len(getattr(req, "prefix_indices", ()))
@@ -802,7 +832,10 @@ def _sglang_request_need_tokens(req: Any) -> int:
     fill = getattr(req, "full_untruncated_fill_ids", None)
     if fill is None:
         fill = getattr(req, "fill_ids", None) or getattr(req, "origin_input_ids", ()) or ()
-    prefix = getattr(req, "prefix_indices", None)
+    prefix_len = getattr(req, "prefix_len", None)
+    if prefix_len is None:
+        prefix = getattr(req, "prefix_indices", None)
+        prefix_len = len(prefix) if prefix is not None else 0
     params = getattr(req, "sampling_params", None)
     max_new = max(0, int(getattr(params, "max_new_tokens", 0) or 0)
                   - len(getattr(req, "output_ids", ()) or ()))
@@ -810,8 +843,22 @@ def _sglang_request_need_tokens(req: Any) -> int:
         from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
     except Exception:
         CLIP_MAX_NEW_TOKENS = 4096
-    return max(0, len(fill) - (len(prefix) if prefix is not None else 0)) + min(
+    return max(0, len(fill) - prefix_len) + min(
         max_new, int(CLIP_MAX_NEW_TOKENS))
+
+
+def _sglang_prefill_token_charge(adder: Any, req: Any, page_size: int) -> int:
+    if hasattr(adder, "_prefill_charge"):
+        # 1.0 prices beam decode and request rows in tokens, state slots separately.
+        tokens, _ = adder._prefill_charge(req)
+        return tokens
+    tokens = _sglang_request_need_tokens(req) + getattr(adder, "per_req_token_overhead", page_size)
+    if hasattr(adder, "_request_slot_reserve_for_req"):
+        # 0.5.22/23 include the state loaded with the host prefix.
+        return (tokens + adder._request_slot_reserve_for_req(req)
+                + adder._mamba_gap_budget_for_req(req, include_host_hit=True))
+    gap = getattr(adder, "_mamba_gap_budget_for_req", None)
+    return tokens + (max(0, int(gap(req))) if gap else 0)
 
 
 def _sglang_capacity_miss(owner: Any, need_size: Any, unit: str,
@@ -928,6 +975,8 @@ def _release_prefill_allocations(
                 and mamba_allocator is not None):
             mamba_allocator.free(buffer[buffer != -1])
             kv.mamba_ping_pong_track_buffer = None
+            if hasattr(kv, "mamba_ping_pong_empty"):
+                kv.mamba_ping_pong_empty = None
             kv.mamba_next_track_idx = None
             kv.mamba_last_track_idx = None
         if not had_mamba and kv.holds_mamba and mamba_allocator is not None:
@@ -959,19 +1008,26 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
         counter.events[consumer].finish_event.synchronize()
     tree_cache = scheduler.tree_cache
     mamba_allocator = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
-    chunked_after = scheduler.chunked_req
     requeue: List[Any] = []
     for req in batch.reqs:
         if req is chunked_before:
-            prefix_len = len(req.prefix_indices)
-            req.set_extend_range(prefix_len, prefix_len)
+            if hasattr(req, "extend_end"):
+                req.extend_end = req.prefix_len
+            else:
+                prefix_len = len(req.prefix_indices)
+                req.set_extend_range(prefix_len, prefix_len)
             continue
-        receipt = getattr(req, "lock_receipt", None)
-        if receipt is None:
-            tree_cache.dec_lock_ref(req.last_node)
+        if hasattr(req, "lock"):
+            # 0.5.22+ binds the locked node and component receipts together.
+            tree_cache.unlock(req.lock)
+            req.lock = None
         else:
-            tree_cache.dec_lock_ref(req.last_node, receipt)
-            req.lock_receipt = type(receipt)()
+            receipt = getattr(req, "lock_receipt", None)
+            if receipt is None:
+                tree_cache.dec_lock_ref(req.last_node)
+            else:
+                tree_cache.dec_lock_ref(req.last_node, receipt)
+                req.lock_receipt = type(receipt)()
         kv = req.kv
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
@@ -980,10 +1036,20 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
             mamba_allocator.free(kv.mamba_pool_idx.unsqueeze(-1))
             kv.mamba_pool_idx = None
         requeue.append(req)
-    if chunked_after is not None:
-        chunked_after.inflight_middle_chunks -= 1
-    scheduler.chunked_req = chunked_before
-    scheduler.waiting_queue[0:0] = requeue
+    if hasattr(scheduler, "chunked_reqs"):
+        from sglang.srt.managers.scheduler_components.request_list import move
+
+        # Since 1.0.0, each request has one owner (waiting, launched or
+        # chunked). Move it through the same lists native admission used.
+        move(requeue, scheduler.waiting_queue, at=0)
+        if chunked_before is not None and chunked_before not in scheduler.chunked_reqs:
+            move([chunked_before], scheduler.chunked_reqs)
+    else:
+        chunked_after = scheduler.chunked_req
+        if chunked_after is not None:
+            chunked_after.inflight_middle_chunks -= 1
+        scheduler.chunked_req = chunked_before
+        scheduler.waiting_queue[0:0] = requeue
     if running_batch is not None:
         running_batch.batch_is_full = False
     return requeue
@@ -1432,8 +1498,16 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
             kernels = _import_sglang_allocator_kernels()
             alloc_extend_kernel = kernels.alloc_extend_kernel
             alloc_decode_kernel = kernels.alloc_decode_kernel
+            # Fixed-width scans in newer SGLang kernels no longer take bs_upper.
+            extend_needs_bs = "bs_upper" in getattr(alloc_extend_kernel, "arg_names", ("bs_upper",))
+            decode_needs_bs = "bs_upper" in getattr(alloc_decode_kernel, "arg_names", ("bs_upper",))
 
-            from sglang.srt.utils import get_num_new_pages, next_power_of_2
+            from sglang.srt.utils import next_power_of_2
+
+            try:
+                from sglang.srt.mem_cache.utils import get_num_new_pages
+            except ImportError:
+                from sglang.srt.utils import get_num_new_pages
 
             class ElasticPagedTokenToKVPoolAllocator(
                 BaseTokenToKVPoolAllocator,  # type: ignore[misc, valid-type]
@@ -1570,8 +1644,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         last_loc_ptr=last_loc,
                         free_page_ptr=free_pages,
                         out_indices=out_indices,
-                        bs_upper=next_power_of_2(bs),
                         page_size=self.page_size,
+                        **({"bs_upper": next_power_of_2(bs)} if extend_needs_bs else {}),
                     )
                     return out_indices
 
@@ -1608,8 +1682,8 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         last_loc,
                         free_pages,
                         out_indices,
-                        next_power_of_2(bs),
-                        self.page_size,
+                        page_size=self.page_size,
+                        **({"bs_upper": next_power_of_2(bs)} if decode_needs_bs else {}),
                     )
                     return out_indices
 
@@ -2082,17 +2156,20 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     raise NotImplementedError(
                         _INTERLEAVED_PD_LAYOUT_ERROR)
 
-                def _init_kv_copy_and_warmup(self):
-                    # The tiled kernel uses one scalar per buffer as both
-                    # the token pitch and the byte count of a row.
-                    if not self._kv_buffers_independently_contiguous():
-                        self._kv_copy_config = None
-                        return
-
-                    legacy_copy = not has_buffer_seam and self.layer_num > 0
-                    if legacy_copy:
-                        # The legacy allocation normally builds these tables
-                        # inline. Build them here only when copy is enabled.
+                def _init_data_ptrs_and_strides(self):
+                    # The Triton copy kernel uses one scalar per buffer as
+                    # both the token pitch and the bytes to copy. In the
+                    # contiguous layout a token's K/V for every layer is one
+                    # dense (layers, 2, heads, dim) row, so the whole pool is
+                    # a single buffer under that contract and one launch
+                    # moves all layers. k/v_data_ptrs stay unset there:
+                    # HiCache reads them as per-layer regions. 0.5.16+ calls
+                    # this from _create_buffers(); before that the tables
+                    # were built inline, so _init_kv_copy_and_warmup calls it.
+                    if self._kv_buffers_independently_contiguous():
+                        if has_buffer_seam:
+                            super()._init_data_ptrs_and_strides()
+                            return
                         self.k_data_ptrs = torch.tensor(
                             [buf.data_ptr() for buf in self.k_buffer],
                             dtype=torch.uint64, device=self.device,
@@ -2107,45 +2184,67 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                              for buf in (*self.k_buffer, *self.v_buffer)],
                             dtype=torch.int64, device=self.device,
                         )
-                    super()._init_kv_copy_and_warmup()
-                    if legacy_copy:
-                        # The manager can remap slot zero as soon as it starts.
-                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
-
-                def _move_interleaved_kv_cache(self, tgt_loc, src_loc):
-                    # Advanced indexing walks the real strides, mirroring
-                    # SGLang's move_kv_cache_native for NHD buffers.
-                    if tgt_loc.numel() == 0:
                         return
-                    tgt = tgt_loc.view(-1).long()
-                    src = src_loc.view(-1).long()
-                    for k_cache, v_cache in zip(self.k_buffer, self.v_buffer):
-                        k_cache[tgt] = k_cache[src]
-                        v_cache[tgt] = v_cache[src]
+                    views = [buf for pair in zip(self.k_buffer, self.v_buffer)
+                             for buf in pair]
+                    base = views[0].data_ptr()
+                    item_bytes = views[0].element_size()
+                    slot_elems = views[0][0].numel()
+                    row_elems = len(views) * slot_elems
+                    if all(view.stride(0) == row_elems
+                           and view[0].is_contiguous()
+                           and view.data_ptr() == base + i * slot_elems * item_bytes
+                           for i, view in enumerate(views)):
+                        self.data_ptrs = torch.tensor(
+                            [base], dtype=torch.uint64, device=self.device)
+                        self.data_strides = torch.tensor(
+                            [row_elems * item_bytes], dtype=torch.int64,
+                            device=self.device)
 
-                if hasattr(MHATokenToKVPool, "_move_kv_cache_impl"):
-                    # 0.5.15+: the native entry point does the OOB checks.
-                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
-                        if self._kv_buffers_independently_contiguous():
-                            return super()._move_kv_cache_impl(tgt_loc, src_loc)
-                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
-                else:
-                    def move_kv_cache(self, tgt_loc, src_loc):
-                        if self._kv_buffers_independently_contiguous():
-                            return super().move_kv_cache(tgt_loc, src_loc)
-                        size_limit = self.size + self.page_size
-                        mem_pool_mod.maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
-                        mem_pool_mod.maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
-                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+                def _init_kv_copy_and_warmup(self):
+                    legacy_copy = not has_buffer_seam and self.layer_num > 0
+                    if legacy_copy:
+                        self._init_data_ptrs_and_strides()
+                    if self.layer_num > 0 and not hasattr(self, "data_ptrs"):
+                        raise NotImplementedError(
+                            "ElasticMHATokenToKVPool cannot copy KV for "
+                            "speculative decoding: the K/V views are neither "
+                            "per-layer dense nor one dense row per token.")
+                    if self._kv_buffers_independently_contiguous():
+                        super()._init_kv_copy_and_warmup()
+                    else:
+                        # The native warmup would launch the 512-byte x
+                        # 128-location tile, which spills registers for this
+                        # wide row (one 64-bit pointer per tile byte per
+                        # location); 0.5.22+ also asserts per-layer dense
+                        # views. Use the native tiling with the location tile
+                        # capped, and warm it up through the runtime move.
+                        stride_bytes = int(self.data_strides[0].item())
+                        tile = (512 if stride_bytes >= 8192 else
+                                256 if stride_bytes >= 4096 else 128)
+                        self._kv_copy_config = {
+                            "bytes_per_tile": tile,
+                            "byte_tiles": -(-stride_bytes // tile),
+                            "num_warps": 8 if tile == 512 else 4,
+                            "num_locs_upper": _INTERLEAVED_KV_COPY_MAX_LOCS,
+                        }
+                        dummy_loc = torch.zeros(
+                            _INTERLEAVED_KV_COPY_MAX_LOCS,
+                            dtype=torch.int64, device=self.device)
+                        self.move_kv_cache(dummy_loc, dummy_loc)
+                    if self.layer_num > 0:
+                        # The warmup copies slot zero, which the manager's
+                        # background initializer can remap as soon as it
+                        # starts.
+                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
 
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
                     # dq_k/dq_v_buffer to None before dispatching here, and
-                    # its tail builds _kv_buffer_descs from the elastic
-                    # buffers. The pointer-table part of the tail is
-                    # guarded below: it is only valid when every K/V view
-                    # is independently contiguous.
+                    # its tail builds _kv_buffer_descs and the pointer
+                    # tables (see _init_data_ptrs_and_strides above) from
+                    # the elastic buffers.
                     def _create_buffers_normal(self):
                         self._create_buffers_elastic()
 
@@ -2161,21 +2260,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "quantized KV cache recipes (quant_method). "
                             "Disable kvcached (ENABLE_KVCACHED=false) to "
                             "use a quantized KV cache.")
-
-                    def _init_data_ptrs_and_strides(self):
-                        # The native tables store one scalar per buffer,
-                        # prod(shape[1:]) * itemsize, and every consumer
-                        # (the Triton copy kernel in
-                        # kernels/ops/kvcache/cache_move.py) uses that
-                        # scalar both as the token-address pitch and as
-                        # the bytes to copy. That only holds when rows are
-                        # independently contiguous; publishing the tables
-                        # for interleaved views would make the kernel walk
-                        # and overwrite unrelated bytes. Leave them unset
-                        # instead so an unexpected consumer fails with
-                        # AttributeError.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._init_data_ptrs_and_strides()
                 else:
                     # Before 0.5.16 _create_buffers() is a single stage.
                     def _create_buffers(self):
@@ -2589,6 +2673,8 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     envelope_layout: bool = False,
                     enable_gdn_replayssm_spec: bool = False,
                     enable_linear_replayssm_spec: bool = False,
+                    replayssm_request_ring: bool = False,
+                    allocate_intermediate_ssm: bool = True,
                 ) -> None:
                     import kvcached.integration.sglang.interfaces as kvi
 
@@ -2648,9 +2734,12 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     self.size = size
                     self.device = device
                     self.enable_linear_replayssm = False
+                    # The native pool enables the request ring only with ReplaySSM.
+                    self.replayssm_request_ring = False
                     self.linear_replayssm_cache_len = linear_replayssm_cache_len
                     self.replayssm_is_kda = False
                     self.replayssm_write_pos = None
+                    self.replayssm_spec_write_pos = None
                     # The native init leaves the spec-verify ring as None when
                     # the feature is off, and HybridReqToTokenPool.alloc on
                     # 0.5.16-0.5.19 reads it for every new request.
@@ -2716,18 +2805,14 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         if speculative_num_draft_tokens is not None:
                             conv_state_shape = cache_params.shape.conv
                             temporal_state_shape = cache_params.shape.temporal
-                            intermediate_ssm_state_cache = torch.zeros(
-                                size=(
-                                    num_mamba_layers,
-                                    spec_state_size + 1,
-                                    speculative_num_draft_tokens,
-                                    temporal_state_shape[0],
-                                    temporal_state_shape[1],
-                                    temporal_state_shape[2],
-                                ),
-                                dtype=cache_params.dtype.temporal,
-                                device="cuda",
-                            )
+                            intermediate_ssm_state_cache = None
+                            if allocate_intermediate_ssm:
+                                intermediate_ssm_state_cache = torch.zeros(
+                                    (num_mamba_layers, spec_state_size + 1,
+                                     speculative_num_draft_tokens, *temporal_state_shape),
+                                    dtype=cache_params.dtype.temporal,
+                                    device=device,
+                                )
                             intermediate_conv_window_cache = [
                                 torch.zeros(
                                     size=(
@@ -2738,7 +2823,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                                         conv_shape[1],
                                     ),
                                     dtype=cache_params.dtype.conv,
-                                    device="cuda",
+                                    device=device,
                                 )
                                 for conv_shape in conv_state_shape
                             ]
@@ -3118,6 +3203,13 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
             def schedulable_available_size(self) -> int:
                 return self.available_size()
 
+            def slots_fit(self, count: int) -> bool:
+                return self.schedulable_available_size() >= count
+
+            def translate(self, slot_ids):
+                # The elastic pool maps backing at these logical slot IDs.
+                return slot_ids
+
             def _do_alloc(self, need_size: int):
                 slots = self.mamba_pool.alloc(need_size)
                 if slots is None:
@@ -3137,7 +3229,8 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     _sglang_budget_move(self._budget_manager, -need_size)
                 return slots
 
-            def free(self, free_index) -> None:
+            def free(self, free_index, *, owned: bool = False) -> None:
+                # ``owned`` only spares a deferred free a copy; this one frees at once.
                 if free_index.numel() == 0:
                     return
                 block_ids = free_index.tolist()
@@ -4155,7 +4248,33 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
             return False
         if self.patch_alloc_for_extend not in self.applicable_methods:
             return True
+        if self.defer_session_handoff in self.applicable_methods:
+            from wrapt.importer import when_imported
+
+            when_imported("sglang.srt.session.streaming_session")(self.defer_session_handoff)
         return self.patch_alloc_for_extend(batch_mod)
+
+    @version_range(">=0.5.22")
+    def defer_session_handoff(self, session_mod: types.ModuleType) -> None:
+        session = session_mod.StreamingSession
+        original = session.take
+        marker = "__kvcached_defer_session_take__"
+        if self._is_already_patched(original, marker):
+            return
+
+        @functools.wraps(original)
+        def take(owner, req):
+            pending = getattr(_SGLANG_BATCH_ALLOCATION, "session_handoffs", None)
+            if pending is None or not getattr(getattr(req, "session", None), "streaming", False):
+                return original(owner, req)
+            # A successful peer can still have its row rolled back. Keep the
+            # lock with this request until all ranks can publish the batch.
+            # On 1.0.0 a later turn unparks the session row here instead,
+            # which must wait for the same verdict.
+            pending.append(functools.partial(original, owner, req))
+
+        self._mark_as_patched(take, marker)
+        session.take = take
 
     @version_range(">=0.5.20")
     def patch_alloc_for_extend(self, batch_mod: types.ModuleType) -> bool:
@@ -4184,7 +4303,10 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
             held = [_prefill_entry_state(req) for req in batch.reqs]
             local_miss: Optional[KVCachePoolExhausted] = None
             result = None
-            with _sglang_batch_allocation_zone(batch.reqs) as journal:
+            handoffs: List[Callable[[], None]] = []
+            with _sglang_batch_allocation_zone(
+                requests=batch.reqs, session_handoffs=handoffs,
+            ) as journal:
                 try:
                     result = original(batch)
                 except KVCachePoolExhausted as miss:
@@ -4199,6 +4321,8 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
                         _sglang_return_journaled_blocks(journal)
                         _release_prefill_allocations(pool, held)
                     raise SGLangPrefillCapacityMiss(batch, local_miss) from local_miss
+            for handoff in handoffs:
+                handoff()
             return result
 
         self._mark_as_patched(_patched_alloc_for_extend, marker)
@@ -4383,26 +4507,29 @@ class PrefillAdderDemandPatch(VersionAwarePatch, BasePatch):
         def note_demand(self, req: Any, *args: Any, **kwargs: Any) -> Any:
             from kvcached.integration.sglang.scheduler.rank_coordination import active
 
-            if active() is not None:
+            memory = getattr(self, "memory_budget", None)
+            # SGLang's unified-memory allocator prices a joint demand and
+            # deliberately raises on scalar capacity reads. It is native-owned.
+            if active() is not None or getattr(memory, "prices_by_demand", False):
                 return original(self, req, *args, **kwargs)
             enabled = enable_kvcached()
             if enabled:
-                page_size = max(1, int(getattr(self, "page_size", 1) or 1))
+                # With sharded CP, one page on each rank backs a logical group.
+                width = getattr(self, "logical_page_size", None) or getattr(self, "page_size", 1)
+                page_size = max(1, int(width or 1))
                 # Capture before admission can load a prefix, bind a Mamba slot,
                 # or debit the running/accepted requests' output reservation.
-                raw_offset = getattr(self, "rem_total_token_offset", 0) or 0
+                raw_offset = (memory.total_offset if memory is not None
+                              else getattr(self, "rem_total_token_offset", 0)) or 0
                 offset = max(0, int(raw_offset))
-                tokens = _sglang_request_need_tokens(req) + offset
                 ignore_eos = (getattr(getattr(req, "sampling_params", None), "ignore_eos", False)
                               and getattr(getattr(self, "tree_cache", None), "disable", True))
                 retry_budgets = None if ignore_eos else _sglang_prefill_retry_budgets(self)
-                if not ignore_eos:
-                    mamba_budget = getattr(self, "_mamba_gap_budget_for_req", None)
-                    mamba_reserve = int(mamba_budget(req)) if callable(mamba_budget) else 0
-                    # Normal admission rejects at >= and reserves a whole page
-                    # of alignment slack. ignore_eos uses different gates; keep
-                    # its existing estimate rather than applying this boundary.
-                    tokens += page_size + max(0, mamba_reserve) + 1
+                if ignore_eos:
+                    tokens = _sglang_request_need_tokens(req) + offset
+                else:
+                    # An equal remaining budget can still fail the strict admission gate.
+                    tokens = _sglang_prefill_token_charge(self, req, page_size) + offset + 1
                 blocks = -(-tokens // page_size)
             result = original(self, req, *args, **kwargs)
             if enabled:
@@ -4649,7 +4776,12 @@ def _frees_are_deferred(allocator: Any) -> bool:
 
 def _evict_shrink_tokens(cache: Any, tokens: int, *, swa: bool) -> None:
     params = _sglang_evict_params_cls()
-    if swa:
+    if swa and hasattr(cache, "window_evictable_size"):
+        from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+
+        window = window_sub_pool_of(cache.token_to_kv_pool_allocator)
+        evict_prefix_cache(cache, params(window_num_tokens={window: tokens}))
+    elif swa:
         evict_prefix_cache(cache, params(num_tokens=0, swa_num_tokens=tokens))
     else:
         evict_prefix_cache(cache, params(num_tokens=tokens))
@@ -4700,8 +4832,14 @@ class _PrefixCacheShrinkReclaimer:
 
     def _cache(self) -> Tuple[Any, Any, int]:
         cache = getattr(self._scheduler(), "tree_cache", None)
+        evictable: Optional[Callable[[], int]]
         if self.dsa:
             evictable = getattr(cache, "evictable_size", None)
+        elif self.swa and cache is not None and hasattr(cache, "window_evictable_size"):
+            from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+
+            window = window_sub_pool_of(cache.token_to_kv_pool_allocator)
+            evictable = functools.partial(cache.window_evictable_size, window)
         elif self.swa:
             evictable = getattr(cache, "swa_evictable_size", None)
         else:
@@ -5247,10 +5385,16 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
+def _prefix_cache_completion_name(cache_cls: Any) -> str:
+    # From 0.5.21 release_kv_cache invokes on_release after unpinning KV.
+    return "on_release" if hasattr(cache_cls, "on_release") else "cache_finished_req"
+
+
 def _wrap_prefix_cache_completion(
     patch: BasePatch,
     cache_cls: Any,
     original_cache_finished: Callable[..., Any],
+    completion_name: str = "cache_finished_req",
 ) -> None:
     @functools.wraps(original_cache_finished)
     def wrapped_cache_finished(cache: Any, *args: Any, **kwargs: Any) -> Any:
@@ -5260,7 +5404,7 @@ def _wrap_prefix_cache_completion(
         return result
 
     patch._mark_as_patched(wrapped_cache_finished)
-    cache_cls.cache_finished_req = wrapped_cache_finished
+    setattr(cache_cls, completion_name, wrapped_cache_finished)
 
 
 def _install_prefix_cache_retention_hooks(
@@ -5270,8 +5414,32 @@ def _install_prefix_cache_retention_hooks(
     enforce: Callable[[Any, int], None],
 ) -> None:
     """Install the common runtime retention hooks on one cache adapter."""
-    cache_cls._enforce_prefix_cache_retention = enforce
-    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished)
+    name = _prefix_cache_completion_name(cache_cls)
+
+    def is_builtin_cache(cache: Any) -> bool:
+        if type(cache) is cache_cls:
+            return True
+        # PureSWA uses the ordinary RadixCache release and eviction hooks.
+        pure_swa = sys.modules.get("sglang.srt.mem_cache.pure_swa_radix_cache")
+        return type(cache) is getattr(pure_swa, "PureSWARadixCache", None)
+
+    if name == "on_release":
+        def enforce_device_cache(cache: Any, limit: int) -> None:
+            # Host-tier stores can hold different locks on different ranks.
+            # Controllers and external linkers can be attached after construction.
+            if (is_builtin_cache(cache) and getattr(cache, "cache_controller", None) is None
+                    and getattr(cache, "_storage_attachment", None) is None
+                    and getattr(cache, "linker", None) is None):
+                enforce(cache, limit)
+
+        cache_cls._enforce_prefix_cache_retention = enforce_device_cache
+        for close in ("release_session", "release_radix_session"):
+            original_close = vars(cache_cls).get(close)
+            if original_close is not None:
+                _wrap_prefix_cache_completion(patch, cache_cls, original_close, close)
+    else:
+        cache_cls._enforce_prefix_cache_retention = enforce
+    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished, name)
     original_init = cache_cls.__init__
     marker = "__kvcached_retention_registration__"
     if patch._is_already_patched(original_init, marker):
@@ -5280,7 +5448,8 @@ def _install_prefix_cache_retention_hooks(
     @functools.wraps(original_init)
     def wrapped_init(cache: Any, *args: Any, **kwargs: Any) -> None:
         original_init(cache, *args, **kwargs)
-        prefix_cache_retention._policy.register(cache)
+        if name != "on_release" or is_builtin_cache(cache):
+            prefix_cache_retention._policy.register(cache)
 
     patch._mark_as_patched(wrapped_init, marker)
     cache_cls.__init__ = wrapped_init
@@ -5317,13 +5486,13 @@ class RadixCacheLimitPatch(VersionAwarePatch, BasePatch):
         if RadixCache is None:
             return False
 
-        original_cache_finished = getattr(RadixCache, "cache_finished_req", None)
+        original_cache_finished = getattr(RadixCache, _prefix_cache_completion_name(RadixCache), None)
         if original_cache_finished is None:
-            self.logger.warning("RadixCache.cache_finished_req not found")
+            self.logger.warning("RadixCache request completion hook not found")
             return False
 
         if self._is_already_patched(original_cache_finished):
-            self.logger.debug("RadixCache.cache_finished_req already patched")
+            self.logger.debug("RadixCache request completion already patched")
             return True
 
         EvictParams = radix_cache_mod.EvictParams
@@ -5395,9 +5564,9 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
         if cache_cls is None:
             return False
 
-        original_cache_finished = getattr(cache_cls, "cache_finished_req", None)
+        original_cache_finished = getattr(cache_cls, _prefix_cache_completion_name(cache_cls), None)
         if original_cache_finished is None:
-            self.logger.warning("%s.cache_finished_req not found", self.target_class)
+            self.logger.warning("%s request completion hook not found", self.target_class)
             return False
 
         if self._is_already_patched(original_cache_finished):
