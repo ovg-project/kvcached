@@ -2517,6 +2517,23 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
             return False
 
 
+def _sglang_pd_mamba_uses_native_storage() -> bool:
+    # SGLang publishes the serving mode before constructing the worker pools.
+    runtime_context = sys.modules.get("sglang.srt.runtime_context")
+    get_config = getattr(runtime_context, "get_disagg", None)
+    if get_config is None:
+        server_args = sys.modules.get("sglang.srt.server_args")
+        get_config = getattr(server_args, "get_global_server_args", None)
+    if get_config is None:
+        return False
+    try:
+        config = get_config()
+    except ValueError:
+        # Standalone pool construction can run before serving config is set.
+        return False
+    return config.disaggregation_mode in ("prefill", "decode")
+
+
 class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
     """Inject ElasticMambaPool with kvcached-backed conv+temporal state.
 
@@ -2656,6 +2673,15 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 # easier to read; the C++ allocator lazily constructs a
                 # fresh FTensorAllocator per group_id on first access.
                 _next_group_id = 1000
+
+                def __new__(cls, **kwargs: Any) -> Any:
+                    # PD uses the payload size as the slot stride. Elastic
+                    # rows share padded cells, so keep native dense state
+                    # and let SGLang manage its slots in both PD workers.
+                    if _sglang_pd_mamba_uses_native_storage():
+                        logger.info("Using native Mamba state storage for SGLang PD transfer")
+                        return MambaPool(**kwargs)
+                    return super().__new__(cls)
 
                 def __init__(
                     self,
@@ -3333,16 +3359,14 @@ class ElasticHybridLinearKVPoolPatch(VersionAwarePatch, BasePatch):
                 """Hybrid linear-attention KV pool backed by kvcached for
                 the full-attention layers.
 
-                Both sub-pools are kvcached-backed via class aliasing done
-                earlier in this patch module: ``MHATokenToKVPool`` /
+                The attention pool is kvcached-backed via class aliasing:
+                ``MHATokenToKVPool`` /
                 ``MLATokenToKVPool`` are aliased to their elastic variants, so
                 the inner ``full_kv_pool`` constructed by
                 ``HybridLinearKVPool.__init__`` is an elastic attention pool;
                 ``MambaPool`` is aliased to ``ElasticMambaPool`` (see
-                ``ElasticMambaPoolPatch``), so the inner mamba pool allocates
-                conv + temporal state through kvcached as well. Each sub-pool
-                gets its own ``group_id`` so their IPC mem-info segments don't
-                collide.
+                ``ElasticMambaPoolPatch``), which uses native state storage
+                for PD transfer and elastic storage for colocated serving.
                 """
 
                 @property

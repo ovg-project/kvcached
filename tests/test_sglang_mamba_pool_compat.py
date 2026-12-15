@@ -215,6 +215,47 @@ def test_mamba_pool_cls_untouched_before_0516(monkeypatch):
     assert module.HybridReqToTokenPool.mamba_pool_cls is native_pool_cls
 
 
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.20"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "null"])
+def test_mamba_pool_uses_native_storage_for_pd(monkeypatch, version, mode):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_distributed(monkeypatch)
+    record = {}
+    _install_fake_interfaces(monkeypatch, record)
+    module = _make_memory_pool_module()
+
+    class NativeMambaPool(module.MambaPool):
+        def __init__(self, **kwargs):
+            record["native_init"] = kwargs
+
+    module.MambaPool = NativeMambaPool
+    module.HybridReqToTokenPool.mamba_pool_cls = NativeMambaPool
+    if version == "0.5.20":
+        context = types.ModuleType("sglang.srt.runtime_context")
+        context.get_disagg = lambda: types.SimpleNamespace(disaggregation_mode=mode)
+        monkeypatch.setitem(sys.modules, context.__name__, context)
+    else:
+        config = types.ModuleType("sglang.srt.server_args")
+        config.get_global_server_args = lambda: types.SimpleNamespace(
+            disaggregation_mode=mode)
+        monkeypatch.delitem(sys.modules, "sglang.srt.runtime_context", raising=False)
+        monkeypatch.setitem(sys.modules, config.__name__, config)
+
+    _apply_patch(monkeypatch, module, version)
+    factory = (module.HybridReqToTokenPool.mamba_pool_cls
+               if version == "0.5.20" else module.MambaPool)
+    kwargs = _mamba_pool_kwargs()
+    pool = factory(**kwargs)
+
+    if mode == "null":
+        assert type(pool) is module.ElasticMambaPool
+        assert "alloc_mamba_states" in record
+        assert "native_init" not in record
+    else:
+        assert type(pool) is NativeMambaPool
+        assert record == {"native_init": kwargs}
+
+
 @pytest.fixture
 def elastic_mamba_pool_cls(monkeypatch):
     _install_fake_torch(monkeypatch)
