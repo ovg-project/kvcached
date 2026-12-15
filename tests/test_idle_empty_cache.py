@@ -145,6 +145,11 @@ def test_invalid_idle_empty_cache_seconds(seconds):
         SleepConfig(idle_empty_cache_seconds=seconds)
 
 
+def test_quoted_false_does_not_enable_idle_empty_cache():
+    with pytest.raises(ValueError, match="idle_empty_cache_enabled"):
+        _extract_sleep_config({"sleep_manager": {"idle_empty_cache_enabled": "false"}})
+
+
 def test_config_from_yaml():
     config = _extract_sleep_config({
         "sleep_manager": {

@@ -49,6 +49,8 @@ class SleepConfig:
         if (not math.isfinite(self.vllm_sleep_timeout_seconds)
                 or self.vllm_sleep_timeout_seconds <= 0):
             raise ValueError("vllm_sleep_timeout_seconds must be finite and positive")
+        if not isinstance(self.idle_empty_cache_enabled, bool):
+            raise ValueError("idle_empty_cache_enabled must be a boolean")
         if (not math.isfinite(self.idle_empty_cache_seconds)
                 or self.idle_empty_cache_seconds <= 0):
             raise ValueError("idle_empty_cache_seconds must be finite and positive")
