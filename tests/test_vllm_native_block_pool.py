@@ -72,7 +72,8 @@ def native_pool_factory(monkeypatch):
     package = importlib.import_module("kvcached.integration.vllm")
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
-    def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0, geometry=None):
+    def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0,
+             geometry=None, mha=False):
         if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.")):
             pytest.skip("Elastic KV event checks target vLLM 0.30–0.35")
         physical = PhysicalPool(size)
@@ -84,6 +85,13 @@ def native_pool_factory(monkeypatch):
         assert ElasticBlockPoolPatch().apply(target)
         cls = target.ElasticBlockPool
         assert issubclass(cls, NativeBlockPoolMixin)
+        if mha:
+            from kvcached.integration.vllm.native_block_pool import native_mha_pool
+            from kvcached.integration.vllm.patches import VLLM_NATIVE_LIFETIME_RANGE, VersionRange
+
+            if not VersionRange(VLLM_NATIVE_LIFETIME_RANGE).contains(installed_version):
+                pytest.skip("Native block ownership requires vLLM 0.34+")
+            cls = native_mha_pool(cls, native.BlockPool)
         pool = cls(
             num_gpu_blocks=size,
             block_size=16,
@@ -580,3 +588,64 @@ def test_native_event_allocation_failure_keeps_real_evictions(native_pool_factor
     assert physical.allocated == {live.block_id} and live.ref_cnt == 1
     assert all(pool.get_cached_block(b"d", [group]) is None for group in range(3))
     pool.free_blocks([live])
+
+
+@pytest.mark.parametrize("caching", [True, False])
+def test_mha_native_lifetimes(native_pool_factory, caching):
+    first, memory = native_pool_factory(size=4, enable_caching=caching, mha=True)
+    from vllm.v1.core.block_pool import BlockPool
+
+    second, other = native_pool_factory(size=4, enable_caching=caching, mha=True)
+    assert type(first).free_blocks is BlockPool.free_blocks
+    assert type(first).touch is BlockPool.touch
+    live, cached, partial = first.get_new_blocks(3)
+    foreign, = second.get_new_blocks(1)
+    assert foreign.block_id == live.block_id
+    if caching:
+        cache_full(first, cached)
+    first.touch([live, first.null_block])
+    first.free_blocks(iter([live, first.null_block, foreign, cached, partial]))
+    assert not other.allocated and live.ref_cnt == 1
+    assert memory.allocated == ({live.block_id, cached.block_id} if caching else {live.block_id})
+    if caching:
+        assert first.get_cached_block(b"d", [0]) == [cached]
+        first.touch([cached])
+        assert cached.ref_cnt == 1 and not first._evictable_blocks
+        first.free_blocks([cached], evict_first=True)
+        assert list(first._early_evictions) == [cached.block_id]
+        reused = first.get_new_blocks(2)
+        assert cached in reused and first.get_cached_block(b"d", [0]) is None
+        first.free_blocks(reused)
+    first.free_blocks([live])
+    assert first.reset_prefix_cache() and not memory.allocated
+
+
+def test_mha_capacity_miss_preserves_held_prefix(native_pool_factory, monkeypatch):
+    from kvcached.utils import KVCachePoolExhausted
+
+    pool, physical = native_pool_factory(size=3, mha=True)
+    held, = pool.get_new_blocks(1)
+    cache_full(pool, held)
+    with pytest.raises(KVCachePoolExhausted):
+        pool.get_new_blocks(2)
+
+    allocate = physical.alloc
+    monkeypatch.setattr(physical, "alloc", lambda count: None)
+    with pytest.raises(KVCachePoolExhausted):
+        pool.get_new_blocks(1)
+    assert held.ref_cnt == 1 and pool.get_cached_block(b"d", [0]) == [held]
+    assert physical.allocated == {held.block_id}
+
+    def broken_allocator(count):
+        raise ValueError("allocator invariant")
+
+    monkeypatch.setattr(physical, "alloc", broken_allocator)
+    with pytest.raises(ValueError, match="allocator invariant") as error:
+        pool.get_new_blocks(1)
+    assert type(error.value) is ValueError
+
+    monkeypatch.setattr(physical, "alloc", allocate)
+    new, = pool.get_new_blocks(1)
+    assert new is not held and new.ref_cnt == 1
+    pool.free_blocks([held, new])
+    assert pool.reset_prefix_cache() and not physical.allocated
