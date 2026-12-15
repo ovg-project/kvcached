@@ -21,6 +21,8 @@ sleep_manager: # sleep configuration
                                      # (unset = min_sleep_duration); /action/wakeup ignores it
   vllm_sleep_mode: abort             # abort (default) or wait; wait requires vLLM >= 0.17.0
   vllm_sleep_timeout_seconds: 30     # Controller HTTP timeout, including drain and offload
+  idle_empty_cache_enabled: false    # Return an idle vLLM model's PyTorch cache to the GPU
+  idle_empty_cache_seconds: 30       # Idle time before that, once per idle period
 
 instances: # instances configuration
   - name: instance1
@@ -56,5 +58,6 @@ instances: # instances configuration
       - "--host=localhost"
       - "--port=30000"
       - "--enable-memory-saver"
+      - "--enable-weights-cpu-backup" # Resume from CPU without reloading weights from disk
     kvcached_control:
       ipc_name: instance2
