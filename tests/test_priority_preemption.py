@@ -700,7 +700,16 @@ def test_sglang_legacy_decode_context_restored_after_error(monkeypatch):
 
 @pytest.mark.parametrize("has_ask", [True, False])
 def test_sglang_swa_decode_gate_reduces_on_every_rank(monkeypatch, has_ask):
-    from kvcached.integration.sglang import patches
+    torch = mock.MagicMock()
+    torch.__version__ = "2.6.0"
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch.cuda", torch.cuda)
+    monkeypatch.setitem(sys.modules, "torch.utils", torch.utils)
+    monkeypatch.setitem(sys.modules, "torch.utils.cpp_extension", torch.utils.cpp_extension)
+    monkeypatch.setitem(sys.modules, "posix_ipc", mock.MagicMock())
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())
+    monkeypatch.delitem(sys.modules, "kvcached.integration.sglang.patches", raising=False)
+    patches = importlib.import_module("kvcached.integration.sglang.patches")
 
     manager = types.SimpleNamespace(occupied_pages=lambda: 10)
     monkeypatch.setattr(patches._SGLANG_DEMAND, "preempt", (manager, 9) if has_ask else None,
