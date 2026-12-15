@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -170,13 +171,7 @@ bool abort_prepared_map(const std::string &transaction_id,
       transaction_id);
 }
 
-py::dict physical_budget_state(int64_t group_id = 0) {
-  BudgetSnapshot state;
-  {
-    py::gil_scoped_release release;
-    state =
-        FTensorAllocator::global_allocator(group_id)->physical_budget_state();
-  }
+static py::dict budget_dict(const BudgetSnapshot &state) {
   py::dict result;
   result["budget_bytes"] = state.budget_bytes;
   result["charged_bytes"] = state.charged_bytes;
@@ -189,6 +184,31 @@ py::dict physical_budget_state(int64_t group_id = 0) {
   result["sync_dead_owner_recoveries"] = state.sync_dead_owner_recoveries;
   result["watermark_bytes"] = state.watermark_bytes;
   return result;
+}
+
+py::dict physical_budget_state(int64_t group_id = 0) {
+  BudgetSnapshot state;
+  {
+    py::gil_scoped_release release;
+    state =
+        FTensorAllocator::global_allocator(group_id)->physical_budget_state();
+  }
+  return budget_dict(state);
+}
+
+py::object startup_physical_budget_state(int64_t group_id = 0) {
+  std::optional<BudgetSnapshot> state;
+  {
+    py::gil_scoped_release release;
+    state = FTensorAllocator::global_allocator(group_id)
+                ->startup_physical_budget_state();
+  }
+  if (state) {
+    auto result = budget_dict(*state);
+    result["unreflected_bytes"] = state->unreflected_bytes;
+    return result;
+  }
+  return py::none();
 }
 
 void set_kv_demand(uint64_t bytes, int64_t group_id = 0) {
@@ -446,6 +466,7 @@ py::dict control_dict(const InstanceControl &state) {
   result["min_bytes"] = state.min_bytes;
   result["priority"] = state.priority;
   result["headroom_bytes"] = state.headroom_bytes;
+  result["allow_running_reclaim"] = state.allow_running_reclaim;
   result["shortfall_bytes"] = state.shortfall_bytes;
   result["watermark_bytes"] = state.watermark_bytes;
   result["empty_bytes"] = state.empty_bytes;
@@ -462,7 +483,8 @@ py::dict control_dict(const InstanceControl &state) {
 
 py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
                                 uint64_t expected_participants,
-                                uint64_t startup_pages, bool reserve_null) {
+                                uint64_t startup_pages, bool reserve_null,
+                                uint64_t minimum_pages) {
   InstanceControl state;
   std::string path, name;
   {
@@ -470,7 +492,7 @@ py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
     auto allocator = FTensorAllocator::global_allocator(group_id);
     state = configure ? allocator->configure_instance_control(
                             *configure, expected_participants, startup_pages,
-                            reserve_null)
+                            std::max<uint64_t>(reserve_null, minimum_pages))
                       : allocator->instance_control_state();
     path = allocator->instance_control_path();
     name = FTensorAllocator::instance_control_name();
@@ -551,14 +573,15 @@ py::dict publish_instance_controls(const std::string &path,
                                    std::optional<uint64_t> min_bytes,
                                    std::optional<int64_t> priority,
                                    std::optional<uint64_t> headroom_bytes,
-                                   std::optional<int64_t> retention_tokens) {
+                                   std::optional<int64_t> retention_tokens,
+                                   std::optional<bool> allow_running_reclaim) {
   InstanceControl state;
   {
     py::gil_scoped_release release;
     state = GpuBudget::open_control(path)->publish_control(
         name,
         ControlUpdate{limit_bytes, min_bytes, priority, headroom_bytes,
-                      retention_tokens},
+                      retention_tokens, allow_running_reclaim},
         generation, revision);
   }
   return control_dict(state);
@@ -576,6 +599,12 @@ bool acknowledge_instance_control(int64_t group_id, uint64_t revision) {
   py::gil_scoped_release release;
   return FTensorAllocator::global_allocator(group_id)
       ->acknowledge_instance_control(revision);
+}
+
+bool set_instance_control_can_shrink(int64_t group_id, bool can_shrink) {
+  py::gil_scoped_release release;
+  return FTensorAllocator::global_allocator(group_id)
+      ->set_instance_control_can_shrink(can_shrink);
 }
 
 } // namespace kvcached
@@ -617,7 +646,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("local_instance_control", &kvcached::local_instance_control,
         py::arg("group_id") = 0, py::arg("configure") = py::none(),
         py::arg("expected_participants") = 0, py::arg("startup_pages") = 0,
-        py::arg("reserve_null") = false);
+        py::arg("reserve_null") = false, py::arg("minimum_pages") = 0);
   m.def("query_instance_control", &kvcached::query_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot") = SIZE_MAX);
   m.def("observe_instance_control", &kvcached::observe_instance_control,
@@ -636,12 +665,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("revision") = py::none(), py::arg("limit_bytes") = py::none(),
         py::arg("min_bytes") = py::none(), py::arg("priority") = py::none(),
         py::arg("headroom_bytes") = py::none(),
-        py::arg("retention_tokens") = py::none());
+        py::arg("retention_tokens") = py::none(),
+        py::arg("allow_running_reclaim") = py::none());
   m.def("fail_instance_control", &kvcached::fail_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot"), py::arg("owner"),
         py::arg("generation"), py::arg("revision"));
   m.def("acknowledge_instance_control", &kvcached::acknowledge_instance_control,
         py::arg("group_id"), py::arg("revision"));
+  m.def("set_instance_control_can_shrink",
+        &kvcached::set_instance_control_can_shrink, py::arg("group_id"),
+        py::arg("can_shrink"));
   // Torch-free transactional ops (the six core ops are on the stable
   // dispatcher; see STABLE_TORCH_LIBRARY above).
   m.def("map_to_kv_tensors_with_result",
@@ -650,6 +683,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("group_id") = 0);
   m.def("physical_budget_state", &kvcached::physical_budget_state,
         py::arg("group_id") = 0);
+  m.def("startup_physical_budget_state",
+        &kvcached::startup_physical_budget_state, py::arg("group_id") = 0);
   m.def("kv_mapping_page_size", &kvcached::kv_mapping_page_size,
         py::arg("group_id") = 0);
   m.def("set_instance_budget_limit", &kvcached::set_instance_budget_limit,
@@ -737,6 +772,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("alloc_page", &kvcached::page_allocator_alloc_page,
            py::call_guard<py::gil_scoped_release>())
+      .def("try_alloc_page_at", &kvcached::PageAllocator::try_alloc_page_at,
+           py::call_guard<py::gil_scoped_release>())
       .def("free_page", &kvcached::page_allocator_free_page,
            py::call_guard<py::gil_scoped_release>())
       .def("free_pages", &kvcached::page_allocator_free_pages,
@@ -762,6 +799,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_page_state", &kvcached::page_allocator_get_page_state)
       .def("get_avail_physical_pages",
            &kvcached::page_allocator_get_avail_physical_pages)
+      .def("get_avail_physical_bytes",
+           &kvcached::PageAllocator::get_avail_physical_bytes)
+      .def("exact_recovery_quote",
+           &kvcached::PageAllocator::exact_recovery_quote)
+      .def("trim_selected", &kvcached::PageAllocator::trim_selected,
+           py::call_guard<py::gil_scoped_release>())
       .def("check_and_get_resize_target",
            &kvcached::page_allocator_check_and_get_resize_target)
       .def("get_resize_target", &kvcached::page_allocator_get_resize_target)
@@ -784,6 +827,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("init", &kvcached::InternalPage::init, py::arg("block_mem_size"),
            py::arg("max_block_id") = -1)
       .def("alloc", &kvcached::InternalPage::alloc)
+      .def("alloc_exact", &kvcached::InternalPage::alloc_exact)
       .def("free", &kvcached::InternalPage::free)
       .def("free_batch", &kvcached::InternalPage::free_batch)
       .def("empty", &kvcached::InternalPage::empty)

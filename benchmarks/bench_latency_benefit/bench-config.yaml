@@ -25,15 +25,14 @@ instances: # instances configuration
     model: meta-llama/Llama-3.1-8B-Instruct
     engine: vllm
     using_venv: true
-    venv_path:  ../engine_integration/vllm-v0.9.2/.venv
+    venv_path:  ../engine_integration/vllm-pip-venv
     kvcached_env: # kvcached environment variables for this instance
       - "ENABLE_KVCACHED=true"
       - "KVCACHED_AUTOPATCH=1"
     engine_env:
-      - "VLLM_USE_V1=1"
-      - "VLLM_ATTENTION_BACKEND=FLASH_ATTN"
       - "VLLM_SERVER_DEV_MODE=1" # To enable model sleep
     engine_args:
+      - "--attention-backend=FLASH_ATTN"
       - "--no-enable-prefix-caching"
       - "--host=localhost"
       - "--port=12346"
@@ -45,15 +44,14 @@ instances: # instances configuration
     model: meta-llama/Llama-3.1-8B-Instruct
     engine: vllm
     using_venv: true
-    venv_path:  ../engine_integration/vllm-v0.9.2/.venv
+    venv_path:  ../engine_integration/vllm-pip-venv
     kvcached_env: # kvcached environment variables for this instance
       - "ENABLE_KVCACHED=true"
       - "KVCACHED_AUTOPATCH=1"
     engine_env:
-      - "VLLM_USE_V1=1"
-      - "VLLM_ATTENTION_BACKEND=FLASH_ATTN"
       - "VLLM_SERVER_DEV_MODE=1" # To enable model sleep
     engine_args:
+      - "--attention-backend=FLASH_ATTN"
       - "--no-enable-prefix-caching"
       - "--host=localhost"
       - "--port=30000"
@@ -65,15 +63,14 @@ instances: # instances configuration
     model: meta-llama/Llama-3.1-8B-Instruct
     engine: vllm
     using_venv: true
-    venv_path:  ../engine_integration/vllm-v0.9.2/.venv
+    venv_path:  ../engine_integration/vllm-pip-venv
     kvcached_env: # kvcached environment variables for this instance
       - "ENABLE_KVCACHED=true"
       - "KVCACHED_AUTOPATCH=1"
     engine_env:
-      - "VLLM_USE_V1=1"
-      - "VLLM_ATTENTION_BACKEND=FLASH_ATTN"
       - "VLLM_SERVER_DEV_MODE=1" # To enable model sleep
     engine_args:
+      - "--attention-backend=FLASH_ATTN"
       - "--no-enable-prefix-caching"
       - "--host=localhost"
       - "--port=40000"

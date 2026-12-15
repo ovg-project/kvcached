@@ -34,7 +34,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install the Daytona SDK
-        run: python -m pip install daytona
+        run: python -m pip install "daytona<2"
 
       - name: Run in an H100 sandbox
         env:

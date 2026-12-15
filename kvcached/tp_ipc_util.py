@@ -6,6 +6,7 @@ import atexit
 import os
 import pickle
 import socket
+import stat
 import threading
 import uuid
 from typing import Any, Dict, Optional, Tuple, cast
@@ -295,6 +296,32 @@ def stop_worker_listener_threads(
         return all_stopped
 
 
+def _ensure_private_socket_dir(path: str) -> None:
+    """Create *path* as a 0700 directory, or accept an existing one only if it
+    is a real directory owned by this user that no one else can write to.
+
+    The directory lives under /tmp with a predictable name, and the engine
+    trusts the worker sockets inside it, so it must not be shared with another
+    user. The parent is not created: if it has gone, this fails.
+    """
+    try:
+        os.mkdir(path, 0o700)
+        return
+    except FileExistsError:
+        pass
+    _check_private_socket_dir(path)
+
+
+def _check_private_socket_dir(path: str) -> None:
+    info = os.lstat(path)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022):
+        raise RuntimeError(
+            f"Refusing to use {path} for TP worker sockets: it must be a "
+            f"directory owned by uid {os.geteuid()} that is not writable by "
+            "group or others")
+
+
 def start_worker_listener_thread(
     rank: int,
     pp_rank: int = 0,
@@ -332,7 +359,13 @@ def _start_worker_listener_thread(
 
     root_dir = SOCKET_DIR
     socket_dir = os.path.join(root_dir, f"pp{pp_rank}") if pp_rank > 0 else root_dir
-    os.makedirs(socket_dir, exist_ok=True)
+    _ensure_private_socket_dir(root_dir)
+    if socket_dir != root_dir:
+        _ensure_private_socket_dir(socket_dir)
+        # Another worker's stop() can remove the empty root between the two
+        # calls. The stage directory now keeps the root from being removed,
+        # so check that it is still ours.
+        _check_private_socket_dir(root_dir)
     socket_path = get_worker_socket_path(rank, pp_rank)
 
     if os.path.exists(socket_path):
@@ -426,7 +459,9 @@ def _start_worker_listener_thread(
                     state = _C.local_instance_control(group_id, msg.get("configure"),
                                                       msg.get("expected_participants", 0),
                                                       msg.get("startup_pages", 0),
-                                                      msg.get("reserve_null", False))
+                                                      msg.get("reserve_null", False),
+                                                      **({"minimum_pages": msg["minimum_pages"]}
+                                                         if msg.get("minimum_pages") else {}))
                     send_msg(conn, {"status": "success", "control": state})
                 elif msg["cmd"] == "ack_instance_control":
                     from kvcached import _C  # type: ignore[attr-defined]
@@ -786,7 +821,8 @@ def broadcast_kv_tensors_created(tp_size: int, pp_rank: int = 0, group_id: int =
 
 
 async def _control_workers(tp_size: int, pp_rank: int, group_id: int,
-                           configure=None, acknowledgements=None, expected_participants=0, startup_pages=0, reserve_null=False):
+                           configure=None, acknowledgements=None, expected_participants=0, startup_pages=0, reserve_null=False,
+                           minimum_pages=0):
     targets = [(stage, rank) for stage in _target_pp_ranks(pp_rank)
                for rank in range(tp_size)]
     messages = []
@@ -794,7 +830,8 @@ async def _control_workers(tp_size: int, pp_rank: int, group_id: int,
         if acknowledgements is None:
             messages.append({"cmd": "instance_control", "group_id": group_id,
                              "configure": configure, "expected_participants": expected_participants,
-                             "startup_pages": startup_pages, "reserve_null": reserve_null})
+                             "startup_pages": startup_pages, "reserve_null": reserve_null,
+                             "minimum_pages": minimum_pages})
         else:
             messages.append({"cmd": "ack_instance_control", "group_id": group_id,
                              "generation": acknowledgements[(stage, rank)][0],
@@ -817,6 +854,8 @@ async def _control_workers(tp_size: int, pp_rank: int, group_id: int,
 
 
 def control_workers(tp_size: int, pp_rank: int, group_id: int,
-                    configure=None, acknowledgements=None, expected_participants=0, startup_pages=0, reserve_null=False):
+                    configure=None, acknowledgements=None, expected_participants=0, startup_pages=0, reserve_null=False,
+                    minimum_pages=0):
     return asyncio.run(_control_workers(tp_size, pp_rank, group_id,
-                                       configure, acknowledgements, expected_participants, startup_pages, reserve_null))
+                                       configure, acknowledgements, expected_participants, startup_pages, reserve_null,
+                                       minimum_pages))

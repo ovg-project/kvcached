@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 // SPDX-License-Identifier: Apache-2.0
 
+#include "math_utils.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -368,19 +370,25 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
       checked_transaction_bytes(page_size_, static_cast<size_t>(num_layers)),
       static_cast<size_t>(num_kv_buffers));
 
+  const size_t zero_bytes =
+      contiguous_layout_ ? physical_bytes_per_offset_ : page_size_;
+  auto allocate = [&] {
+    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, zero_bytes);
+  };
+  ensure_budget_locked_();
+  if (budget_)
+    budget_->allocate_zero_page(
+        budget_slot_, zero_bytes, [this] { return sample_budget_capacity_(); },
+        allocate);
+  else
+    allocate();
   if (contiguous_layout_) {
-    // For contiguous layout, we use compound page which groups all layers
-    // together for a single page. num_kv_buffers is 2 for MHA (K+V) and
-    // 1 for MLA (combined KV).
-    size_t compound_page_size = page_size_ * num_layers * num_kv_buffers;
-    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, compound_page_size);
     // We can use the aligned size directly for contiguous layout too because
     // both compound_page_size and aligned_size are already/will be multiplied
     // by num_layers.
     return create_kv_tensors_contiguous_(aligned_size, dtype, dev_str,
-                                         num_layers, compound_page_size);
+                                         num_layers, zero_bytes);
   } else {
-    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, page_size_);
     return create_kv_tensors_per_layer_(kv_prefix, aligned_size, dtype, dev_str,
                                         num_layers);
   }
@@ -416,24 +424,32 @@ BudgetSnapshot FTensorAllocator::physical_budget_state() {
   return budget_ ? budget_->snapshot(budget_slot_) : BudgetSnapshot{};
 }
 
-uint64_t FTensorAllocator::available_physical_bytes() {
+std::optional<BudgetSnapshot>
+FTensorAllocator::startup_physical_budget_state() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_budget_locked_();
+  BudgetSnapshot state;
+  if (budget_ &&
+      budget_->recalibrate([this] { return sample_budget_capacity_(); },
+                           budget_slot_, &state))
+    return state;
+  return std::nullopt;
+}
+
+int64_t FTensorAllocator::available_physical_bytes() {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_budget_locked_();
   if (!budget_)
-    return UINT64_MAX;
+    return INT64_MAX;
   const auto state = budget_->snapshot(
       budget_slot_, [this] { return sample_budget_capacity_(); });
   // The same bound as grants: free memory above the watermark.
   const auto usable = state.budget_bytes > state.watermark_bytes
                           ? state.budget_bytes - state.watermark_bytes
                           : 0;
-  const auto gpu_free =
-      usable > state.charged_bytes ? usable - state.charged_bytes : 0;
-  const auto instance_free =
-      state.instance_limit_bytes > state.instance_charged_bytes
-          ? state.instance_limit_bytes - state.instance_charged_bytes
-          : 0;
-  return std::min(gpu_free, instance_free);
+  return std::min(signed_headroom(usable, state.charged_bytes),
+                  signed_headroom(state.instance_limit_bytes,
+                                  state.instance_charged_bytes));
 }
 
 void FTensorAllocator::set_kv_demand(uint64_t bytes) {
@@ -468,7 +484,7 @@ std::string FTensorAllocator::set_instance_budget_limit(uint64_t bytes,
 
 InstanceControl FTensorAllocator::configure_instance_control(
     bool can_shrink, uint64_t expected_participants, uint64_t startup_pages,
-    bool reserve_null) {
+    uint64_t minimum_pages) {
   std::lock_guard<std::mutex> lock(mtx_);
   if (num_layers_ <= 0 || physical_bytes_per_offset_ == 0)
     throw std::runtime_error(
@@ -485,11 +501,12 @@ InstanceControl FTensorAllocator::configure_instance_control(
         budget_slot_,
         checked_transaction_bytes(startup_pages, physical_bytes_per_offset_),
         physical_bytes_per_offset_, can_shrink, expected_participants,
-        reserve_null);
+        minimum_pages);
     budget_->ready_control_pool(budget_slot_);
   } else if (state.can_shrink != can_shrink ||
              state.minimum_bytes !=
-                 (reserve_null ? physical_bytes_per_offset_ : 0) ||
+                 checked_transaction_bytes(minimum_pages,
+                                           physical_bytes_per_offset_) ||
              state.pool_capacity_bytes !=
                  checked_transaction_bytes(startup_pages,
                                            physical_bytes_per_offset_) ||
@@ -511,6 +528,13 @@ bool FTensorAllocator::acknowledge_instance_control(uint64_t revision) {
   if (!budget_)
     return false;
   return budget_->acknowledge_control(budget_slot_, revision);
+}
+
+bool FTensorAllocator::set_instance_control_can_shrink(bool can_shrink) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!budget_)
+    return false;
+  return budget_->set_control_can_shrink(budget_slot_, can_shrink);
 }
 
 std::string FTensorAllocator::instance_control_path() {
@@ -727,8 +751,10 @@ void FTensorAllocator::reserve_targets_(
             receipt->release();
           throw;
         }
-        if (receipt)
+        if (receipt) {
+          grant->materialized(ftensor->page_size_);
           page->attach_budget(std::move(receipt));
+        }
         reserved.push_back(ReservedMapping{ftensor, offset, std::move(page)});
       }
     }

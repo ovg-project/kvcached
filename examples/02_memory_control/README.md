@@ -15,9 +15,10 @@ Once inside the CLI, type `help` to view all supported commands:
 ```
 kvcached> help
 Available commands:
-  list [ipc ...]               List IPC segments and usage
+  list [--details] [--all] [ipc ...]  List IPC segments or show per-GPU details
   limit <ipc> <size>           Set absolute limit (e.g. 512M, 2G)
   limit-percent <ipc> <pct>    Set limit as percentage of total GPU RAM
+  prefix-retention <ipc> <tokens>  Set idle prefix retention (-1 for unlimited)
   watch [-n sec] [ipc ...]     Continuously display usage table
   kvtop [ipc ...] [--refresh r]  Launch curses kvtop UI (q to quit)
   !<shell cmd>                 Run command in system shell
@@ -33,6 +34,42 @@ until the instance fits, including while it is idle. Pages that running
 requests use are never revoked; they are released as those requests finish.
 SGLang with tensor or pipeline parallelism is not covered: its ranks would
 evict at different steps, so cached prefixes still hold a lower limit back.
+
+## Inspect per-GPU budget progress
+
+```text
+$ kvctl list --details model-a
+IPC                      GPU                 Requested Effective Target         Used  Convergence
+model-a                  0000:65:00.0          6.00 GB          6.00 GB      3.00 GB  converged
+model-a                  0000:66:00.0          6.00 GB          6.00 GB      7.00 GB  pending
+```
+
+With tensor parallelism, each GPU has a separate row under the instance's IPC
+name. `kvctl limit model-a 6G` applies the limit to each GPU. The instance
+converges when all participants are present and all GPU budgets have converged.
+`--details` reports missing participants even when the GPUs it can see have
+converged. `Effective Target` is the page-aligned budget target, and `Used` is
+the KV memory currently charged to the budget. A failed resize includes its
+failure reason when available.
+
+## Adjust idle prefix retention at runtime
+
+For an initialized instance with [prefix caching](../09_prefix_caching/README.md)
+enabled, set its idle prefix retention cap in tokens:
+
+```bash
+kvctl prefix-retention model-b 4096
+```
+
+Use `0` to evict prefixes as they become reclaimable, or `-1` for unlimited
+retention. The total KV memory limit is configured separately. For SGLang,
+runtime retention updates require `pp_size=1`. With pipeline parallelism, the
+engine keeps the previous retention policy even if publication is accepted.
+
+The command prints JSON with the publication result and per-GPU statuses.
+`accepted` means the policy was published. The engine applies it asynchronously
+and releases GPU memory as physical pages are reclaimed. The command exits with
+status 1 when publication is incomplete or unsuccessful.
 
 ## Embedding revisioned limits in a production controller
 
@@ -121,6 +158,42 @@ regrow a pool within its original reservation.
 kvcached applies the assigned budget but does not choose it. Quota policy,
 fairness, admission, and cross-instance arbitration remain the responsibility
 of the external control layer.
+
+## Protecting running requests from cross-instance reclaim
+
+Set the policy on the instance whose memory can be reclaimed:
+
+```python
+from kvcached.control import get_instance_memory_limit, set_instance_controls
+
+instance = "my-model"
+result = set_instance_controls(
+    instance_name=instance, allow_running_reclaim=False,
+)
+if not result["accepted"]:
+    raise RuntimeError(f"policy publication incomplete: {result['status']}")
+
+snapshot = get_instance_memory_limit(instance)
+if not snapshot["complete_membership"] or any(
+    gpu["allow_running_reclaim"] for gpu in snapshot["gpus"]
+):
+    raise RuntimeError("reconcile the running-reclaim policy on each GPU")
+```
+
+The instance can still give empty pages and evictable prefix cache to higher
+priorities. The setting applies to future ledger plans. Engine-local preemption
+continues to run under memory pressure. Publish and verify the setting on all
+participating GPUs for instance-wide protection. Set it to `True` to restore
+the default and reapply it after an instance restarts if it still needs
+protection. A policy publication advances `revision` and leaves any pending
+resize's `limit_revision` intact.
+
+This control changes the shared ledger protocol. Upgrade or roll back the
+kvcached processes that share each GPU together. After all old processes detach
+from the ledger, the first compatible engine initializes a new epoch at the
+same path. Reapply controller settings to the new generation.
+
+## Watching memory usage
 
 Use the `kvtop` command for real-time visualization of memory usage:
 
