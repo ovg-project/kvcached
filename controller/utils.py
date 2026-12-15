@@ -170,7 +170,7 @@ def collect_env_mods(inst: Dict[str, Any]) -> Dict[str, str]:
         key, value = kv.split("=", 1)
         env[key] = value
 
-    if inst.get("kvcached_control") is not None and "KVCACHED_IPC_NAME" not in env:
+    if inst.get("kvcached_control") is not None:
         env["KVCACHED_IPC_NAME"] = resolve_ipc_name(inst)
 
     return env
