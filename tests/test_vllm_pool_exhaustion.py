@@ -112,8 +112,18 @@ def pool_factory(vllm_patches, monkeypatch):
         setattr(interface, "get_kv_cache_manager", lambda *a, **kw: physical)
         module = types.ModuleType("test_block_pool")
         setattr(module, "BlockPool", type("BlockPool", (), {}))
-        setattr(module, "KVCacheBlock", lambda bid: types.SimpleNamespace(
-            block_id=bid, ref_cnt=0, is_null=False, block_hash=None))
+
+        class Block:
+            def __init__(self, block_id):
+                self.block_id = block_id
+                self.ref_cnt = 0
+                self.is_null = False
+                self.block_hash = None
+
+            def reset_hash(self):
+                self.block_hash = None
+
+        setattr(module, "KVCacheBlock", Block)
         assert vllm_patches.ElasticBlockPoolPatch().inject_elastic_block_pool(module)
         pool = module.ElasticBlockPool(8, 16, 32, 1, enable_caching)
         return pool, physical

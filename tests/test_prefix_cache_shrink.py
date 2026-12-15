@@ -203,6 +203,9 @@ class MockKVCacheBlock:
         self.is_null = False
         self.block_hash = None
 
+    def reset_hash(self):
+        self.block_hash = None
+
 
 @pytest.fixture(params=[False, True], ids=["immediate_release", "deferred_release"])
 def pool(request, monkeypatch):

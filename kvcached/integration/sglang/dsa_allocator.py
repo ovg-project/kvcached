@@ -11,7 +11,11 @@ from time import monotonic
 
 import torch
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
-from sglang.srt.utils import get_num_new_pages
+
+try:  # SGLang 1.0 moved the page-count helper.
+    from sglang.srt.mem_cache.utils import get_num_new_pages
+except ImportError:
+    from sglang.srt.utils import get_num_new_pages
 
 from kvcached.integration.sglang.dsv4_backing import (
     _largest_fitting_prefix,
