@@ -97,6 +97,46 @@ def extract_global_kvcached_env(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
+_LEDGER_DIR_ENV = "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"
+_DEFAULT_LEDGER_DIR = "/dev/shm"
+
+
+def resolve_kv_ledger_dir(
+        raw_cfg: Dict[str, Any],
+        *,
+        managed_models: Optional[List[str]] = None) -> Optional[str]:
+    """Return the single ledger directory required by managed workers.
+
+    Returns ``None`` when no instance is managed by the controller. Raises
+    ``ValueError`` if managed instances resolve to different directories, since
+    the frontend can only inspect one ledger directory.
+    """
+    if managed_models is None:
+        managed_models = list(extract_kv_instances(raw_cfg))
+    managed = set(managed_models)
+    if not managed:
+        return None
+
+    global_env = extract_global_kvcached_env(raw_cfg)
+    dirs: Dict[str, str] = {}
+    for inst in raw_cfg.get("instances", []):
+        model = inst["model"]
+        if model not in managed:
+            continue
+        env = {**global_env, **parse_instance_env(inst)}
+        directory = env.get(_LEDGER_DIR_ENV) or _DEFAULT_LEDGER_DIR
+        dirs.setdefault(directory, model)
+
+    if len(dirs) > 1:
+        details = ", ".join(
+            f"{_LEDGER_DIR_ENV}={directory!r} ({model})"
+            for directory, model in sorted(dirs.items()))
+        raise ValueError(
+            f"managed instances require multiple {_LEDGER_DIR_ENV} values: "
+            f"{details}")
+    return next(iter(dirs), None)
+
+
 def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
     """Map model name to its kvcached ledger IPC name for configured instances.
 
@@ -126,6 +166,7 @@ def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
             instances[model] = resolve_ipc_name(inst,
                                                 global_ipc_name=global_ipc)
     check_unique_ipc_names(instances)
+    resolve_kv_ledger_dir(raw_cfg, managed_models=list(instances))
     return instances
 
 

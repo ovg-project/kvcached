@@ -5,6 +5,7 @@
 
 import asyncio
 import builtins
+import os
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -22,7 +23,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "controller"))
 import frontend as frontend_module
 from kv_control import KVControlClient, check_unique_ipc_names, resolve_ipc_name
 from sleep_manager import SleepConfig
-from utils import collect_env_mods, extract_global_kvcached_env, extract_kv_instances
+from utils import (
+    collect_env_mods,
+    extract_global_kvcached_env,
+    extract_kv_instances,
+    resolve_kv_ledger_dir,
+)
 
 from kvcached.utils import _sanitize_segment
 
@@ -313,6 +319,161 @@ def test_duplicate_env_ipc_name_and_trailing_space_match_launcher():
     }
     assert "KVCACHED_IPC_NAME" not in extract_global_kvcached_env(cfg_global_null)
     assert extract_kv_instances(cfg_global_null) == {}
+
+
+def test_kv_ledger_dir_matches_managed_workers_and_rejects_split_dirs():
+    cfg_global = {
+        "kvcached": {"kvcached_physical_growth_lock_dir": "/tmp/kv-global"},
+        "instances": [
+            {
+                "name": "a",
+                "model": "m/one",
+                "kvcached_control": {"ipc_name": "a"},
+            },
+            {
+                "name": "b",
+                "model": "m/two",
+                "kvcached_env": [
+                    "KVCACHED_IPC_NAME=b",
+                    "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=/tmp/kv-global",
+                ],
+            },
+        ],
+    }
+    assert resolve_kv_ledger_dir(cfg_global) == "/tmp/kv-global"
+    assert extract_kv_instances(cfg_global) == {
+        "m/one": "a",
+        "m/two": "b",
+    }
+
+    cfg_instance = {
+        "instances": [{
+            "name": "a",
+            "model": "m/one",
+            "kvcached_control": {"ipc_name": "a"},
+            "engine_env": [
+                "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=/tmp/kv-instance"
+            ],
+        }],
+    }
+    assert resolve_kv_ledger_dir(cfg_instance) == "/tmp/kv-instance"
+
+    cfg_default = {
+        "instances": [{
+            "name": "a",
+            "model": "m/one",
+            "kvcached_control": {"ipc_name": "a"},
+        }],
+    }
+    assert resolve_kv_ledger_dir(cfg_default) == "/dev/shm"
+
+    cfg_empty = {
+        "instances": [{
+            "name": "a",
+            "model": "m/one",
+            "kvcached_control": {"ipc_name": "a"},
+            "kvcached_env": ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR="],
+        }],
+    }
+    assert resolve_kv_ledger_dir(cfg_empty) == "/dev/shm"
+
+    cfg_conflict = {
+        "instances": [
+            {
+                "name": "a",
+                "model": "m/one",
+                "kvcached_env": [
+                    "KVCACHED_IPC_NAME=a",
+                    "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=/tmp/kv-a",
+                ],
+            },
+            {
+                "name": "b",
+                "model": "m/two",
+                "kvcached_env": [
+                    "KVCACHED_IPC_NAME=b",
+                    "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=/tmp/kv-b",
+                ],
+            },
+        ],
+    }
+    with pytest.raises(ValueError,
+                       match="multiple KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"):
+        extract_kv_instances(cfg_conflict)
+
+
+async def test_frontend_uses_managed_worker_ledger_dir(tmp_path, monkeypatch):
+    ledger_dir = "/tmp/kv-ledger-test"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "kvcached:\n"
+        f"  kvcached_physical_growth_lock_dir: {ledger_dir}\n"
+        "instances:\n"
+        "  - name: worker1\n"
+        "    model: meta-llama/Llama-3.2-1B\n"
+        "    engine: vllm\n"
+        "    engine_args:\n"
+        "      - --port=12345\n"
+        "    kvcached_control:\n"
+        "      ipc_name: inst1\n"
+    )
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/wrong")
+    captured = {}
+
+    class FakeFrontend:
+        def __init__(self, **kwargs):
+            captured["kv_instances"] = kwargs["kv_instances"]
+            captured["ledger_dir"] = os.environ.get(
+                "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR")
+
+        async def start(self):
+            pass
+
+    real_frontend = frontend_module.MultiLLMFrontend
+    monkeypatch.setattr(frontend_module, "MultiLLMFrontend", FakeFrontend)
+    monkeypatch.setattr(sys, "argv", [
+        "frontend.py", "--config_path", str(config_path), "--port", "8080"
+    ])
+    await frontend_module.main()
+    assert captured["ledger_dir"] == ledger_dir
+    assert captured["kv_instances"] == {"meta-llama/Llama-3.2-1B": "inst1"}
+    monkeypatch.setattr(frontend_module, "MultiLLMFrontend", real_frontend)
+
+    def get_limit(ipc_name):
+        if os.environ.get("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR") != ledger_dir:
+            return {
+                "instance": ipc_name,
+                "status": "unavailable",
+                "gpus": [],
+                "complete_membership": False,
+            }
+        return {
+            "instance": ipc_name,
+            "status": "converged",
+            "converged": True,
+            "complete_membership": True,
+            "gpus": [{
+                "gpu": "gpu0",
+                "generation": 1,
+                "revision": 1,
+                "charged_bytes": 64,
+            }],
+        }
+
+    client = KVControlClient()
+    client._loaded = True
+    client._module = SimpleNamespace(get_instance_memory_limit=get_limit)
+    instances = captured["kv_instances"]
+    encoded = quote("meta-llama/Llama-3.2-1B", safe="")
+
+    async with (
+        _kv_frontend(instances, client) as port,
+        aiohttp.ClientSession() as session,
+        session.get(f"http://127.0.0.1:{port}/kv/status/{encoded}") as resp,
+    ):
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["registered"] is True
 
 
 def test_duplicate_model_rejected_when_any_instance_opts_in():
