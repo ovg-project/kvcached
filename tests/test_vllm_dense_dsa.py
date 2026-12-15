@@ -377,12 +377,9 @@ def test_eviction_counts_physical_pages_and_protects_active_neighbors():
     assert blocks.manager.pages < before
 
 
-def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypatch):
-    from kvcached.integration.vllm.patches import (
-        ElasticBlockPoolPatch,
-        KVCacheManagerAllocateSlotsPatch,
-    )
-    from kvcached.utils import KVCachePoolExhausted
+@pytest.fixture
+def dense_pool(monkeypatch):
+    from kvcached.integration.vllm.patches import ElasticBlockPoolPatch
 
     backing = make_blocks()
     manager = backing.manager
@@ -404,7 +401,28 @@ def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypat
     patch = ElasticBlockPoolPatch()
     patch.detected_version = "0.20.0"
     patch.inject_elastic_block_pool(mod)
-    pool = mod.ElasticBlockPool(32, 64, 1, 1, True, dense_layout=backing.layout)
+    return mod.ElasticBlockPool(32, 64, 1, 1, True, dense_layout=backing.layout)
+
+
+def test_dense_reuse_evicts_priority_blocks_before_ordinary_prefixes(dense_pool):
+    pool = dense_pool
+    blocks = pool.get_new_blocks(31)
+    ordinary, priority = blocks[:2]
+    keys = [b"ordinary", b"priority"]
+    pool.cache_full_blocks(SimpleNamespace(block_hashes=keys), blocks[:2], 0, 2, 64, 0)
+    pool.free_blocks([ordinary])
+    pool.free_blocks([priority], evict_first=True)
+    assert pool.get_new_blocks(1) == [priority]
+    assert pool.get_cached_block(keys[0], [0]) == [ordinary]
+    assert pool.get_cached_block(keys[1], [0]) is None
+
+
+def test_scheduler_keeps_cached_prefix_when_exact_claim_loses_headroom(monkeypatch, dense_pool):
+    from kvcached.integration.vllm.patches import KVCacheManagerAllocateSlotsPatch
+    from kvcached.utils import KVCachePoolExhausted
+
+    pool = dense_pool
+    manager = pool.kv_cache_manager
     prefix = pool.get_new_blocks(3)
     hashes = [bytes([i]) for i in range(3)]
     pool.cache_full_blocks(SimpleNamespace(block_hashes=hashes), prefix, 0, 3, 64, 0)

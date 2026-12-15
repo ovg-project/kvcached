@@ -31,10 +31,18 @@ def _sum_startup_group(group, value, phase, timeout):
 
 def scheduler_parallel(scheduler):
     parallel = getattr(scheduler, "ps", None)
-    if parallel is None and getattr(scheduler, "pp_group", None) is not None:
+    if parallel is not None:
+        return parallel
+    # Older schedulers own both sizes directly, even when they have a PP group.
+    if getattr(scheduler, "pp_group", None) is None or (
+            hasattr(scheduler, "tp_size") and hasattr(scheduler, "pp_size")):
+        return scheduler
+    try:
         from sglang.srt.runtime_context import get_parallel
+    except ImportError:
+        return scheduler
 
-        parallel = get_parallel()
+    parallel = get_parallel()
     return parallel if parallel is not None else scheduler
 
 

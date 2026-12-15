@@ -21,18 +21,29 @@ logger = get_kvcached_logger()
 class VersionRange:
     """Comma-separated constraints with optional alternatives joined by ||.
 
-    The stable constraint excludes development and pre-release builds while
-    preserving post releases and local build tags.
+    The stable constraint excludes development and pre-release builds.
+    A bare release after || also accepts local builds of that release.
+    Explicit comparisons, including ==, still compare full versions.
     """
 
     def __init__(self, range_spec: str):
         self.range_spec = range_spec
-        self.alternatives = [self._parse_range(part) for part in range_spec.split("||")]
+        bounds, *alternatives = range_spec.split("||")
+        self.alternatives = [self._parse_range(bounds)]
+        self.additional_releases: set[version.Version] = set()
+        for alternative in alternatives:
+            part = alternative.strip()
+            if "," in part or part == "stable" or part.startswith(("<", ">", "=")):
+                self.alternatives.append(self._parse_range(part))
+            else:
+                self.additional_releases.add(version.parse(part))
 
     def contains(self, ver: str) -> bool:
         """Check if version falls within this range"""
         try:
             v = version.parse(ver)
+            if self.additional_releases and version.parse(v.public) in self.additional_releases:
+                return True
             return any(all(check(v) for check in group) for group in self.alternatives)
         except Exception as e:
             logger.warning(f"Error checking version {ver} against range {self.range_spec}: {e}")

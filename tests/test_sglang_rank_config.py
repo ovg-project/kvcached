@@ -198,6 +198,37 @@ def test_source_install_defers_rank_hooks_until_scheduler_import(monkeypatch, ve
         register.assert_not_called()
 
 
+@pytest.mark.parametrize("legacy,tp,pp", [(True, 1, 1), (True, 2, 1), (False, 2, 1), (False, 2, 2)])
+def test_scheduler_controls_use_parallel_topology(monkeypatch, legacy, tp, pp):
+    from test_sglang_dsv4_kv_pool_patch import _load_modules
+
+    _, patches, _ = _load_modules(monkeypatch)
+    context = None if legacy else NS(get_parallel=lambda: NS(tp_size=tp, pp_size=pp))
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context)
+    manager = object()
+    monkeypatch.setattr(patches, "_token_kv_managers", lambda allocator: [manager])
+    monkeypatch.setattr(patches, "_sglang_lockstep_shrink_groups", lambda scheduler: [])
+    initialize = Mock(return_value=(manager,))
+    monkeypatch.setattr("kvcached.runtime_control.initialize_runtime_controls", initialize)
+
+    class Scheduler:
+        def __init__(self):
+            self.pp_group = object()
+            if legacy:
+                self.tp_size, self.pp_size = tp, pp
+
+        def on_idle(self):
+            pass
+
+    module = NS(Scheduler=Scheduler, SchedulerRequestReceiver=type("Receiver", (), {}))
+    assert patches.SchedulerIdleLimitPatch().patch_idle_hook(module)
+    Scheduler()
+    options = initialize.call_args.kwargs
+    assert options["ranks"] == tp * pp
+    assert ("count_participants" in options) == (pp > 1)
+    assert options["can_shrink"](manager) == (tp * pp == 1)
+
+
 @pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
 def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hooks, priority, uses_native):
     import torch

@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU tensors with actual vLLM 0.29/0.30 view helpers; no GPU or native VMM needed."""
+"""CPU tensors with native vLLM 0.29–0.34 view helpers; no GPU or native VMM needed."""
 
 import copy
 import dataclasses
 import importlib.metadata
+import inspect
 import logging
 import sys
 import types
@@ -14,14 +15,12 @@ import pytest
 
 pytest.importorskip("torch")
 pytest.importorskip("vllm")
-if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.")):
-    pytest.skip("requires the vLLM 0.29/0.30 view contract", allow_module_level=True)
+if not importlib.metadata.version("vllm").startswith(("0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.")):
+    pytest.skip("requires the vLLM 0.29–0.34 view contract", allow_module_level=True)
 
 import torch
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    get_kv_cache_config_from_groups,
-)
+from vllm.v1.core import kv_cache_utils
+from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.kv_cache_interface import (
     CrossAttentionSpec,
     FullAttentionSpec,
@@ -37,6 +36,11 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
 
 from kvcached.integration.vllm import model_runner_v2 as adapter
+
+if hasattr(kv_cache_utils, "get_kv_cache_configs"):
+    planning = kv_cache_utils
+else:
+    planning = importlib.import_module("vllm.v1.core.kv_cache_planning")
 
 
 def uniform_config(contiguous):
@@ -189,21 +193,19 @@ def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memor
         num_gpu_blocks_override=num_blocks,
         prefix_cache_retention_interval=None,
     ), attention_config=types.SimpleNamespace(hisparse_config=None))
-    return get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
+    return planning.get_kv_cache_config_from_groups(config, [group], available_memory=available_memory)
 
 
 @pytest.mark.parametrize(("mla_layers", "index_layers", "expected"),
                          [(4, 3, 194176), (78, 21, 3453184), (26, 7, 1154560)])
 def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected):
-    from vllm.v1.core import kv_cache_utils
-
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
-                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+    original = planning._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block",
+                        adapter.with_packed_dsa_block_bytes(original))
     monkeypatch.setenv("ENABLE_KVCACHED", "false")
     native = resident_dsa_config(index_layers, mla_layers, mla)
     packed = native.kv_cache_tensors[0].block_stride
@@ -269,18 +271,18 @@ def test_resident_dsa_contended_budget_never_uses_unfunded_driver_bytes(monkeypa
     ((10, 10), 1024, None, 1, 0), ((30, 30), 1024, None, 1, 64),
 ])
 def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budget_mib, override, min_usable, room_mib):
-    from vllm.v1.core import kv_cache_utils
-
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
+    if counts == (30, 31) and hasattr(mla, "block_stride_alignment"):
+        mla = dataclasses.replace(mla, block_stride_alignment=mla.state_content_size_bytes)
     stages = [resident_dsa_config(n, n, mla) for n in counts]
     specs = [stage.kv_cache_groups[0].kv_cache_spec.kv_cache_specs for stage in stages]
-    original = kv_cache_utils._get_kv_cache_bytes_per_block
-    monkeypatch.setattr(kv_cache_utils, "_get_kv_cache_bytes_per_block",
-                        lambda groups: adapter.packed_dsa_block_bytes(groups, original(groups)))
+    original = planning._get_kv_cache_bytes_per_block
+    monkeypatch.setattr(planning, "_get_kv_cache_bytes_per_block",
+                        adapter.with_packed_dsa_block_bytes(original))
 
     @adapter.with_pipeline_dsa_geometry
     def plan(vllm_config, kv_cache_specs, available_memory):
@@ -428,6 +430,19 @@ def test_resident_dsa_worker_geometry_before_scheduler_collapse(monkeypatch):
         engine.generate_scheduler_kv_cache_config(stages)
 
 
+def plan_three_blocks(layout_name, groups):
+    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
+        num_gpu_blocks_override=3,
+        prefix_cache_retention_interval=None,
+    ), attention_config=types.SimpleNamespace(hisparse_config=None))
+    if importlib.metadata.version("vllm").startswith(("0.33.", "0.34.")):
+        from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+
+        return DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 3)
+    return planning.get_kv_cache_config_from_groups(config, groups, available_memory=384)
+
+
 def mixed_config(layout_name):
     small = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.bfloat16)
     large = FullAttentionSpec(block_size=2, num_kv_heads=3, head_size=4, dtype=torch.bfloat16)
@@ -440,12 +455,7 @@ def mixed_config(layout_name):
         ),
         KVCacheGroupSpec(["c"], sliding),
     ]
-    config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
-        num_gpu_blocks_override=3,
-        prefix_cache_retention_interval=None,
-    ), attention_config=types.SimpleNamespace(hisparse_config=None))  # read by 0.30
-    return get_kv_cache_config_from_groups(config, groups, available_memory=384)
+    return plan_three_blocks(layout_name, groups)
 
 
 @pytest.mark.parametrize("layout_name", ["BLNHC", "BLHNC", "LBNHC", "LBHNC"])
@@ -453,14 +463,7 @@ def mixed_config(layout_name):
 def test_native_borrowers_preserve_owner_geometry(monkeypatch, layout_name, borrower_count):
     config = uniform_config(layout_name.startswith("B"))
     # Use native allocation descriptors: discovery must not mutate their layers.
-    native_config = types.SimpleNamespace(cache_config=types.SimpleNamespace(
-        get_resolved_kv_cache_layout=lambda: KVCacheLayout[layout_name],
-        num_gpu_blocks_override=3,
-        prefix_cache_retention_interval=None,
-    ), attention_config=types.SimpleNamespace(hisparse_config=None))  # read by 0.30
-    config = get_kv_cache_config_from_groups(
-        native_config, config.kv_cache_groups, available_memory=384,
-    )
+    config = plan_three_blocks(layout_name, config.kv_cache_groups)
     _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count)
 
 
@@ -488,7 +491,8 @@ def _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count):
 
     layout = KVCacheLayout[layout_name]
     native = native_allocate(config, torch.device("cpu"), layout, [2, 2])
-    owners = adapter.allocate_kv_cache(config, torch.device("cpu"), layout, [2, 2])
+    kwargs = {"native_allocate": native_allocate} if importlib.metadata.version("vllm").startswith("0.34.") else {}
+    owners = adapter.allocate_kv_cache(config, torch.device("cpu"), layout, [2, 2], **kwargs)
     assert set(owners) == {layer for tensor in backing for layer in tensor.layers}
     assert captured == [(512, 1, "cpu", 2, {"num_kv_buffers": 1, "unified_pool": True, "page_size": 64})]
     for name, cache in owners.items():
@@ -502,7 +506,7 @@ def _check_borrower_geometry(monkeypatch, config, layout_name, borrower_count):
     # Exercise native post-allocation aliasing, capturing the binding boundary
     # without requiring model Attention objects for these CPU tensor contracts.
     bound = []
-    monkeypatch.setattr(attn_utils, "allocate_kv_cache", lambda *args: owners)
+    monkeypatch.setattr(attn_utils, "allocate_kv_cache", lambda *args, **kwargs: owners)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: sharing)
     engine_config = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout),
@@ -625,6 +629,115 @@ def test_single_layer_kernel_split_uses_dense_page_size(monkeypatch, layout_name
             assert torch.all(caches["a"][block] == block + 1)
 
 
+@pytest.mark.parametrize("enabled,requested,expected", [
+    (True, None, False), (True, False, False), (True, True, "conflict"),
+    (False, None, True), (False, True, True), (False, False, False),
+])
+def test_extensible_cache_resolves_before_native_configuration(monkeypatch, enabled, requested, expected):
+    class Config:
+        kv_transfer_config = None
+
+        def __init__(self):
+            self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=requested)
+            self.kv_transfer_config = None
+
+        def _resolve_extensible_kv_cache(self):
+            if self.cache_config.enable_extensible_kv_cache is None:
+                self.cache_config.enable_extensible_kv_cache = True
+
+        def _post_init_kv_transfer_config(self):
+            pass
+
+    monkeypatch.setenv("ENABLE_KVCACHED", str(enabled).lower())
+    assert adapter.ExtensibleKVConfigPatch().apply(types.SimpleNamespace(VllmConfig=Config))
+    config = Config()
+    if expected == "conflict":
+        with pytest.raises(adapter.KVCachedConfigError, match="remove --enable-extensible-kv-cache"):
+            config._resolve_extensible_kv_cache()
+    else:
+        config._resolve_extensible_kv_cache()
+        assert config.cache_config.enable_extensible_kv_cache is expected
+
+
+@pytest.mark.skipif(not importlib.metadata.version("vllm").startswith("0.34."),
+                    reason="requires the vLLM 0.34 connector access declarations")
+@pytest.mark.parametrize("requested", [None, False])
+def test_extensible_cache_explains_native_fd_export_rejection(monkeypatch, requested):
+    from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
+
+    class Config:
+        _resolve_extensible_kv_cache = VllmConfig._resolve_extensible_kv_cache
+        _post_init_kv_transfer_config = VllmConfig._post_init_kv_transfer_config
+
+        def __init__(self):
+            self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=requested,
+                                                     _extensible_kv_cache_resolved=False,
+                                                     kv_cache_memory_bytes=None,
+                                                     num_gpu_blocks_override=None)
+            self.parallel_config = types.SimpleNamespace(enable_elastic_ep=False)
+            self.kv_transfer_config = KVTransferConfig()
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    monkeypatch.setattr(KVTransferConfig, "kv_cache_access", lambda self: KVCacheAccess.EXPORTS_FD)
+    assert adapter.ExtensibleKVConfigPatch().apply(types.SimpleNamespace(VllmConfig=Config))
+    with pytest.raises(adapter.KVCachedConfigError, match="host-staged transfer mode, or disable KVCached") as error:
+        Config()._resolve_extensible_kv_cache()
+    assert "file descriptors" in str(error.value.__cause__)
+
+
+@pytest.mark.skipif(not importlib.metadata.version("vllm").startswith("0.34."),
+                    reason="requires the vLLM 0.34 connector access declarations")
+@pytest.mark.parametrize("connector,device,extra,offload_backend,error", [
+    ("NixlConnector", "cpu", {}, None, None),
+    ("NixlConnector", "cuda", {}, None, "registers or exports"),
+    ("MooncakeConnector", "cuda", {"custom_mem_pool": "NVLINK"}, None, "connector-owned pool"),
+    (None, None, {}, "lmcache", "registers or exports"),
+    (None, None, {}, "native", None),
+])
+def test_extensible_cache_checks_connector_backing(monkeypatch, connector, device, extra, offload_backend, error):
+    from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.factory import (
+        KVConnectorBaseType,
+        KVConnectorFactory,
+    )
+
+    if offload_backend == "lmcache":
+        # Exercise vLLM's legacy IPC declaration without the optional LMCache package.
+        monkeypatch.setitem(KVConnectorFactory._registry, "LMCacheMPConnector", lambda: KVConnectorBaseType)
+
+    class Config:
+        _post_init_kv_transfer_config = VllmConfig._post_init_kv_transfer_config
+
+        def __init__(self):
+            self.cache_config = types.SimpleNamespace(enable_extensible_kv_cache=None,
+                                                      kv_offloading_size=1 if offload_backend else None,
+                                                      kv_offloading_backend=offload_backend)
+            self.kv_transfer_config = None
+            if connector:
+                self.kv_transfer_config = KVTransferConfig(
+                    kv_connector=connector, kv_role="kv_both", kv_buffer_device=device,
+                    kv_connector_extra_config=extra)
+
+        def _resolve_extensible_kv_cache(self):
+            return "native"
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    assert adapter.ExtensibleKVConfigPatch().apply(types.SimpleNamespace(VllmConfig=Config))
+    config = Config()
+    assert config._resolve_extensible_kv_cache() == "native"
+    assert config.cache_config.enable_extensible_kv_cache is False
+    if error:
+        with pytest.raises(adapter.KVCachedConfigError, match=error):
+            config._post_init_kv_transfer_config()
+    else:
+        config._post_init_kv_transfer_config()
+    if offload_backend == "lmcache":
+        assert config.kv_transfer_config is not None
+        assert config.kv_transfer_config.kv_connector == "LMCacheMPConnector"
+
+
 def test_profile_and_failed_initialization_do_not_leak_persistent_scope(monkeypatch):
     calls = []
     attn_utils = types.ModuleType("vllm.v1.worker.gpu.attn_utils")
@@ -692,13 +805,7 @@ def test_rejects_unqualified_attention_types_before_native_allocation(monkeypatc
     assert not captured
 
 
-_HAS_030_FIELDS = (
-    "host_resident" in KVCacheTensor.__dataclass_fields__
-    and "storage_block_size" in MLAAttentionSpec.__dataclass_fields__
-)
-
-
-@pytest.mark.skipif(not _HAS_030_FIELDS, reason="vLLM 0.30 KV tensor and MLA fields")
+@pytest.mark.skipif("host_resident" not in KVCacheTensor.__dataclass_fields__, reason="no host-resident tensors")
 def test_host_resident_tensor_is_rejected(monkeypatch):
     mock_native_allocator(monkeypatch, True)
     config = uniform_config(True)
@@ -707,7 +814,7 @@ def test_host_resident_tensor_is_rejected(monkeypatch):
         adapter.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2])
 
 
-@pytest.mark.skipif(not _HAS_030_FIELDS, reason="vLLM 0.30 KV tensor and MLA fields")
+@pytest.mark.skipif("storage_block_size" not in MLAAttentionSpec.__dataclass_fields__, reason="no MLA storage override")
 def test_mla_storage_block_size_overrides_kernel_block(monkeypatch):
     # Mirrors vLLM 0.30 worker/utils.allocate_kv_cache for storage-sized MLA views.
     mock_native_allocator(monkeypatch, False)
@@ -737,27 +844,36 @@ def test_mla_storage_block_size_overrides_kernel_block(monkeypatch):
 
 
 def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
-    from vllm.models.qwen4_exp.common.qsa_cache import (
-        QSACompressedKeyCache,
-        QSAKeyStateCache,
-    )
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
+    if importlib.util.find_spec("vllm.models.qwen4_exp.common.qsa_indexer"):
+        from vllm.models.qwen4_exp.common.qsa_indexer import (
+            QSACompressedKeyCache,
+            QSARawKeyCache,
+        )
+    else:
+        from vllm.models.qwen4_exp.common.qsa_cache import (
+            QSACompressedKeyCache,
+            QSAKeyStateCache as QSARawKeyCache,
+        )
+
     engine = types.SimpleNamespace(
         cache_config=types.SimpleNamespace(block_size=tokens, num_gpu_blocks_override=num_blocks,
+                                           enable_extensible_kv_cache=False,
                                            prefix_cache_retention_interval=None,
                                            get_resolved_kv_cache_layout=lambda: layout),
         model_config=types.SimpleNamespace(max_model_len=1, original_max_model_len=1),
         device_config=types.SimpleNamespace(device_type="cuda"),
-        parallel_config=types.SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        parallel_config=types.SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1,
+                                              prefill_context_parallel_size=1),
         scheduler_config=types.SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
         attention_config=types.SimpleNamespace(hisparse_config=None),
         speculative_config=None,
         num_speculative_tokens=draft_tokens,
+        num_prefill_lookahead_tokens=draft_tokens,
     )
     kwargs = dict(head_size=128, dtype=torch.bfloat16, compress_ratio=4,
                   cache_config=engine.cache_config, vllm_config=engine)
-    ring = QSAKeyStateCache(prefix="ring", cache_rope_positions=True, **kwargs)
+    ring = QSARawKeyCache(prefix="ring", cache_rope_positions=True, **kwargs)
     index = QSACompressedKeyCache(prefix="index", **kwargs)
     specs = {
         "ring": ring.get_kv_cache_spec(engine),
@@ -765,8 +881,8 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
                                   dtype=torch.bfloat16),
         "index": index.get_kv_cache_spec(engine),
     }
-    groups = get_kv_cache_groups(engine, specs)
-    config = get_kv_cache_config_from_groups(engine, groups, available_memory=16 * 1024**2)
+    groups = planning.get_kv_cache_groups(engine, specs)
+    config = planning.get_kv_cache_config_from_groups(engine, groups, available_memory=16 * 1024**2)
     return engine, specs, config, ring, index
 
 
@@ -775,7 +891,6 @@ def make_qsa_plan(layout, tokens, draft_tokens, num_blocks):
     (64, 0, 4, 2), (64, 2, 8, 2), (1024, 0, 4, 4), (1104, 6, 12, 4),
 ])
 def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens, ring_slots, page_mib):
-    from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
     from vllm.v1.worker.utils import allocate_kv_cache as allocate_native
 
     layout = KVCacheLayout[layout]
@@ -793,8 +908,8 @@ def test_qsa_ring_and_compressed_index(monkeypatch, layout, tokens, draft_tokens
     assert geometry.block_size == tokens
     assert geometry.physical_page_size == page_mib * 1024**2
     other_specs = {**specs, "main": dataclasses.replace(specs["main"], num_kv_heads=1)}
-    other_groups = get_kv_cache_groups(engine, other_specs)
-    other = get_kv_cache_config_from_groups(engine, other_groups, available_memory=16 * 1024**2)
+    other_groups = planning.get_kv_cache_groups(engine, other_specs)
+    other = planning.get_kv_cache_config_from_groups(engine, other_groups, available_memory=16 * 1024**2)
     with pytest.raises(adapter.KVCachedConfigError, match="different block-to-page mappings"):
         adapter.validate_qsa_cache_plan(engine, [config, other])
 
@@ -845,14 +960,12 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
     monkeypatch.setattr(adapter, "PAGE_SIZE", 2 * 1024**2)
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
-    from vllm.v1.core import kv_cache_utils
-
     from kvcached.integration.vllm import patches
 
     engine, specs, config, _, _ = make_qsa_plan(KVCacheLayout.BLNHC, 1024, 0, 128)
     hooks = types.SimpleNamespace(
         EngineCore=type("EngineCore", (), {}),
-        get_kv_cache_configs=kv_cache_utils.get_kv_cache_configs,
+        get_kv_cache_configs=planning.get_kv_cache_configs,
         update_kv_cache_capacity=kv_cache_utils.update_kv_cache_capacity,
     )
     patch = patches.EngineCorePatch()
@@ -866,8 +979,11 @@ def test_qsa_admission_and_auto_fit_use_whole_blocks(monkeypatch):
     # One null and one request-private ring leave 94 token blocks.
     limit = 94 * 1024
     engine.model_config.original_max_model_len = engine.model_config.max_model_len = limit + 1
-    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes])
-    assert kv_cache_utils.get_kv_cache_configs(*args)[0].num_blocks == 128
+    group_args = (planning.get_kv_cache_groups(engine, specs),) if (
+        "global_kv_cache_groups" in inspect.signature(planning.get_kv_cache_configs).parameters
+    ) else ()
+    args = (engine, [specs], [128 * geometry.num_pools * geometry.page_bytes], *group_args)
+    assert planning.get_kv_cache_configs(*args)[0].num_blocks == 128
     with pytest.raises(ValueError, match="max|KV cache"):
         hooks.get_kv_cache_configs(*args)
     engine.model_config.original_max_model_len = -1
