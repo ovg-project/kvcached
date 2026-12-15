@@ -139,6 +139,20 @@ sleep_manager.add_sglang_model(
 )
 ```
 
+### Returning idle PyTorch cache
+
+After a load burst, an awake vLLM model can keep many GiB in the PyTorch caching allocator. kvcached does not own this memory, and PyTorch returns it only when one of its own allocations fails, so other models on the GPU get less (#713). To return it once a model has been idle:
+
+```yaml
+sleep_manager:
+  idle_empty_cache_enabled: true
+  idle_empty_cache_seconds: 30
+```
+
+The controller then calls `torch.cuda.empty_cache()` on every worker of an awake vLLM model that has had no routed requests for `idle_empty_cache_seconds`, once per idle period. It goes through `/collective_rpc`, so the instance needs `VLLM_SERVER_DEV_MODE=1` and `KVCACHED_AUTOPATCH=1`. Requests sent to the engine directly, not through the router, do not count as activity.
+
+The next burst has to grow the cache again. If another model has taken the memory by then, that burst can fail to allocate, so this is off by default. SGLang has its own option: `--sleep-on-idle` with `SGLANG_EMPTY_CACHE_INTERVAL` set to a number of seconds.
+
 ### Note: URL Encoding for Model Names
 When using endpoints with model names containing slashes (e.g., `meta-llama/Llama-3.2-1B`), URL encode the slashes:
 * Original: `meta-llama/Llama-3.2-1B`

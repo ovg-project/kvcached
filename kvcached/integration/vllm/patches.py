@@ -2904,7 +2904,47 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
             gpuworker_mod
         )
         shutdown_patched = self.patch_worker_shutdown(gpuworker_mod)
-        return init_device_patched and memory_profile_patched and shutdown_patched
+        empty_cache_added = self.patch_worker_empty_cache(gpuworker_mod)
+        return (
+            init_device_patched
+            and memory_profile_patched
+            and shutdown_patched
+            and empty_cache_added
+        )
+
+    @version_range(VLLM_ALL_RANGE)
+    def patch_worker_empty_cache(self, gpuworker_mod: types.ModuleType) -> bool:
+        """Add Worker.kvcached_empty_cache for the controller's idle release.
+
+        PyTorch returns cached blocks to the driver only when one of its own
+        allocations fails, so an idle engine keeps its peak cache while a
+        neighbor on the same GPU runs short (issue #713). The controller calls
+        this method through vLLM's /collective_rpc once the instance is idle.
+        """
+        Worker = self._get_target_class(gpuworker_mod)
+        if Worker is None:
+            return False
+
+        if hasattr(Worker, "kvcached_empty_cache"):
+            self.logger.debug("Worker.kvcached_empty_cache already added")
+            return True
+
+        def kvcached_empty_cache(self) -> dict[str, float]:
+            import torch
+
+            reserved_before = torch.cuda.memory_reserved()
+            start = time.perf_counter()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            return {
+                "reserved_before_bytes": reserved_before,
+                "reserved_after_bytes": torch.cuda.memory_reserved(),
+                "allocated_bytes": torch.cuda.memory_allocated(),
+                "seconds": time.perf_counter() - start,
+            }
+
+        Worker.kvcached_empty_cache = kvcached_empty_cache  # type: ignore[attr-defined]
+        return True
 
     @version_range(VLLM_ALL_RANGE)
     def patch_worker_shutdown(self, gpuworker_mod: types.ModuleType) -> bool:
