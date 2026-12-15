@@ -3,7 +3,10 @@
 
 """Unit tests for controller kvcached ledger status and IPC name resolution."""
 
+import asyncio
+import builtins
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +22,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "controller"))
 import frontend as frontend_module
 from kv_control import KVControlClient, check_unique_ipc_names, resolve_ipc_name
 from sleep_manager import SleepConfig
-from utils import collect_env_mods, extract_kv_instances
+from utils import collect_env_mods, extract_global_kvcached_env, extract_kv_instances
+
+from kvcached.utils import _sanitize_segment
 
 
 class _FakeKVClient:
@@ -245,3 +250,135 @@ async def test_kv_status_endpoints():
             assert resp.status == 404
             body = await resp.json()
             assert body["error"]["type"] == "NotFoundError"
+
+
+def test_duplicate_env_ipc_name_and_trailing_space_match_launcher():
+    inst_dup = {
+        "name": "inst1",
+        "model": "m1",
+        "kvcached_env": ["KVCACHED_IPC_NAME=old", "KVCACHED_IPC_NAME=new"],
+    }
+    env_dup = collect_env_mods(inst_dup)
+    assert env_dup["KVCACHED_IPC_NAME"] == "new"
+    assert extract_kv_instances({"instances": [inst_dup]}) == {"m1": "new"}
+
+    inst_eng_and_kv = {
+        "name": "inst1",
+        "model": "m1",
+        "engine_env": ["KVCACHED_IPC_NAME=from_eng"],
+        "kvcached_env": ["KVCACHED_IPC_NAME=from_kv"],
+    }
+    assert collect_env_mods(inst_eng_and_kv)["KVCACHED_IPC_NAME"] == "from_kv"
+    assert extract_kv_instances({"instances": [inst_eng_and_kv]}) == {
+        "m1": "from_kv"
+    }
+
+    inst_space = {
+        "name": "inst1",
+        "model": "m1",
+        "kvcached_env": ["KVCACHED_IPC_NAME=foo "],
+    }
+    launched = collect_env_mods(inst_space)["KVCACHED_IPC_NAME"]
+    assert _sanitize_segment(launched) == "foo-"
+    assert extract_kv_instances({"instances": [inst_space]}) == {"m1": "foo-"}
+
+    inst_reset = {
+        "name": "inst1",
+        "model": "m1",
+        "kvcached_env": ["KVCACHED_IPC_NAME=old", "KVCACHED_IPC_NAME="],
+    }
+    assert collect_env_mods(inst_reset)["KVCACHED_IPC_NAME"] == ""
+    assert extract_kv_instances({"instances": [inst_reset]}) == {}
+
+    inst_eng_only = {
+        "name": "inst1",
+        "model": "m1",
+        "engine_env": ["KVCACHED_IPC_NAME=eng_only"],
+    }
+    assert collect_env_mods(inst_eng_only)["KVCACHED_IPC_NAME"] == "eng_only"
+    assert extract_kv_instances({"instances": [inst_eng_only]}) == {
+        "m1": "eng_only"
+    }
+
+    cfg_global = {
+        "kvcached": {"kvcached_ipc_name": "global_ipc"},
+        "instances": [{"name": "inst1", "model": "m1"}],
+    }
+    assert extract_global_kvcached_env(cfg_global)["KVCACHED_IPC_NAME"] == "global_ipc"
+    assert extract_kv_instances(cfg_global) == {"m1": "global_ipc"}
+
+    cfg_global_null = {
+        "kvcached": {"kvcached_ipc_name": None},
+        "instances": [{"name": "inst1", "model": "m1"}],
+    }
+    assert "KVCACHED_IPC_NAME" not in extract_global_kvcached_env(cfg_global_null)
+    assert extract_kv_instances(cfg_global_null) == {}
+
+
+def test_duplicate_model_rejected_when_any_instance_opts_in():
+    cfg_first_opts_in = {
+        "instances": [
+            {"name": "a", "model": "dup/model", "kvcached_control": {"ipc_name": "a"}},
+            {"name": "b", "model": "dup/model"},
+        ]
+    }
+    with pytest.raises(ValueError, match="ambiguous model"):
+        extract_kv_instances(cfg_first_opts_in)
+
+    cfg_both_opt_in = {
+        "instances": [
+            {"name": "a", "model": "dup/model", "kvcached_control": {"ipc_name": "a"}},
+            {"name": "b", "model": "dup/model", "kvcached_control": {"ipc_name": "b"}},
+        ]
+    }
+    with pytest.raises(ValueError, match="ambiguous model"):
+        extract_kv_instances(cfg_both_opt_in)
+
+    cfg_neither_opts_in = {
+        "instances": [
+            {"name": "a", "model": "dup/model"},
+            {"name": "b", "model": "dup/model"},
+        ]
+    }
+    assert extract_kv_instances(cfg_neither_opts_in) == {}
+
+
+async def test_kv_control_client_concurrent_first_use_is_thread_safe(monkeypatch):
+    import kvcached
+
+    entered = threading.Event()
+    release = threading.Event()
+    fake_control = SimpleNamespace(
+        get_instance_memory_limit=lambda ipc: {
+            "instance": ipc,
+            "status": "converged",
+            "converged": True,
+            "complete_membership": True,
+            "gpus": [{"gpu": "gpu0", "generation": 1, "charged_bytes": 64}],
+        }
+    )
+
+    real_import = builtins.__import__
+
+    def slow_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "kvcached" and fromlist and "control" in fromlist:
+            entered.set()
+            assert release.wait(timeout=5)
+            return SimpleNamespace(control=fake_control)
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.delattr(kvcached, "control", raising=False)
+    monkeypatch.setitem(sys.modules, "kvcached.control", fake_control)
+    monkeypatch.setattr(builtins, "__import__", slow_import)
+
+    client = KVControlClient()
+
+    t1 = asyncio.create_task(asyncio.to_thread(client.status, "inst1"))
+    assert await asyncio.to_thread(entered.wait, 5)
+    t2 = asyncio.create_task(asyncio.to_thread(client.status, "inst2"))
+    await asyncio.sleep(0.05)
+    release.set()
+
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1["available"] is True and r1["registered"] is True
+    assert r2["available"] is True and r2["registered"] is True

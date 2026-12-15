@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -24,11 +25,41 @@ def _sanitize_ipc_name(raw_name: str, *, field: str) -> str:
     return sanitized
 
 
-def resolve_ipc_name(inst: Mapping[str, Any]) -> str:
+def parse_instance_env(inst: Mapping[str, Any]) -> dict[str, str]:
+    """Parse ``engine_env`` then ``kvcached_env`` into one env mapping.
+
+    Last entry wins and raw values are preserved without stripping so launcher
+    and lookup always agree on the effective environment.
+    """
+    env: dict[str, str] = {}
+    for env_key in ("engine_env", "kvcached_env"):
+        for kv in inst.get(env_key) or []:
+            if not isinstance(kv, str) or "=" not in kv:
+                raise ValueError(
+                    f"Invalid env entry (expected KEY=VALUE): {kv}")
+            key, value = kv.split("=", 1)
+            env[key] = value
+    return env
+
+
+def extract_env_ipc_name(inst: Mapping[str, Any],
+                         *,
+                         global_ipc_name: str | None = None) -> str | None:
+    """Return the effective ``KVCACHED_IPC_NAME`` for an instance, or ``None``."""
+    env = parse_instance_env(inst)
+    if "KVCACHED_IPC_NAME" in env:
+        return env["KVCACHED_IPC_NAME"] or None
+    return global_ipc_name or None
+
+
+def resolve_ipc_name(inst: Mapping[str, Any],
+                     *,
+                     global_ipc_name: str | None = None) -> str:
     """Resolve the kvcached ledger IPC name for a configured instance.
 
-    Precedence: ``kvcached_control.ipc_name``, ``KVCACHED_IPC_NAME`` in
-    ``kvcached_env``, ``name``, then the model basename.
+    Precedence: ``kvcached_control.ipc_name``, effective ``KVCACHED_IPC_NAME``
+    from ``engine_env`` / ``kvcached_env`` (or global ``kvcached``), ``name``,
+    then the model basename.
     """
     control = inst.get("kvcached_control")
     if control is not None:
@@ -39,11 +70,13 @@ def resolve_ipc_name(inst: Mapping[str, Any]) -> str:
             return _sanitize_ipc_name(str(explicit),
                                       field="kvcached_control.ipc_name")
 
-    for entry in inst.get("kvcached_env") or []:
-        key, sep, value = str(entry).partition("=")
-        if sep and key.strip() == "KVCACHED_IPC_NAME" and value.strip():
-            return _sanitize_ipc_name(value.strip(),
-                                      field="KVCACHED_IPC_NAME")
+    env_ipc = extract_env_ipc_name(inst, global_ipc_name=global_ipc_name)
+    if env_ipc is not None:
+        sanitized = _sanitize_segment(env_ipc)
+        if sanitized != env_ipc:
+            logger.warning("KVCACHED_IPC_NAME %r is registered by kvcached as %r",
+                           env_ipc, sanitized)
+        return sanitized
 
     if inst.get("name"):
         return _sanitize_ipc_name(str(inst["name"]), field="instance name")
@@ -76,19 +109,24 @@ class KVControlClient:
         self._module: Any = None
         self._reason: str | None = None
         self._loaded = False
+        self._lock = threading.Lock()
 
     def _control_module(self) -> Any:
-        if not self._loaded:
-            self._loaded = True
+        if self._loaded:
+            return self._module
+        with self._lock:
+            if self._loaded:
+                return self._module
             try:
                 from kvcached import control as module
             except Exception as error:  # noqa: BLE001
                 self._reason = f"{type(error).__name__}: {error}"
                 logger.warning("kvcached control API unavailable: %s",
                                self._reason)
-                return None
-            self._module = module
-        return self._module
+            else:
+                self._module = module
+            self._loaded = True
+            return self._module
 
     @property
     def available(self) -> bool:

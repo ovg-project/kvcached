@@ -797,7 +797,9 @@ class MultiLLMFrontend:
             asyncio.to_thread(self.kv_client.status, self.kv_instances[m])
             for m in models
         ))
-        available = all(s.get("available", False) for s in statuses) if statuses else self.kv_client.available
+        available = (all(s.get("available", False) for s in statuses)
+                     if statuses
+                     else await asyncio.to_thread(lambda: self.kv_client.available))
         return web.json_response({
             "available": available,
             "instances": dict(zip(models, statuses)),
