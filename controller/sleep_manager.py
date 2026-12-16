@@ -17,8 +17,6 @@ logger = get_kvcached_logger()
 # After a state probe finds the engine unreachable, requests go on without a
 # resync for this long, instead of each one waiting out a probe timeout.
 _RESYNC_RETRY_SECONDS = 5
-# Longest a /sleep call that outlived its client timeout is awaited for.
-_PENDING_SLEEP_GRACE_SECONDS = 600
 
 
 @dataclass
@@ -658,8 +656,11 @@ class SleepManager:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                         url, params=params,
-                        timeout=aiohttp.ClientTimeout(
-                            total=_PENDING_SLEEP_GRACE_SECONDS)) as response:
+                        # The configured controller timeout only bounds how
+                        # long the caller waits. It must not cancel the HTTP
+                        # request: vLLM may still be draining/offloading, and
+                        # its response is the only reliable completion signal.
+                        timeout=aiohttp.ClientTimeout(total=None, connect=30)) as response:
                     if response.status == 200:
                         logger.info(
                             f"Successfully called vLLM sleep API at {url} with level {level}"

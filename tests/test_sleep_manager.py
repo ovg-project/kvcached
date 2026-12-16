@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List
 from unittest.mock import AsyncMock, Mock
 
+import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -1006,6 +1007,35 @@ async def test_wake_before_a_timed_out_sleep_ends_is_refused(fake_vllm):
     assert await manager.wakeup_model("m") is True
     assert fake_vllm.wakes == 1 and not fake_vllm.asleep
     assert await router.route_request("m", {"model": "m"})
+
+
+async def test_long_drain_stays_pending_past_old_client_timeout_cap(
+        fake_vllm, monkeypatch):
+    # The configured caller timeout may expire, but the engine request must
+    # keep running without a total client timeout.
+    request_timeouts = []
+    original_post = aiohttp.ClientSession.post
+
+    def record_timeout(session, *args, **kwargs):
+        request_timeouts.append(kwargs["timeout"])
+        return original_post(session, *args, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", record_timeout)
+    fake_vllm.drain = 0.3
+    manager = _manager_for(fake_vllm, vllm_sleep_timeout_seconds=0.01)
+
+    assert await manager.put_model_to_sleep("m", manual=True) is False
+    assert request_timeouts[0].total is None
+    await asyncio.sleep(0.1)
+    assert fake_vllm.draining
+    assert manager.is_model_sleeping_or_transitioning("m")
+    assert await manager.wakeup_model("m") is False
+    assert fake_vllm.wakes == 0
+
+    await asyncio.sleep(0.3)
+    assert fake_vllm.asleep and manager.is_model_sleeping("m")
+    assert await manager.wakeup_model("m") is True
+    assert fake_vllm.wakes == 1 and not fake_vllm.asleep
 
 
 async def test_concurrent_requests_to_a_sleeping_engine_probe_and_wake_once(
