@@ -3284,7 +3284,12 @@ def _align_block_size_to_kvcached_page(cache_config: Any, logger: Any) -> None:
     if aligned is None or aligned == block_size:
         return
     cache_config.block_size = aligned
-    if getattr(cache_config, "mamba_cache_mode", None) in ("align", "all"):
+    # vLLM 0.35 removed mamba_cache_mode. Preserve the block sizes it
+    # coupled when enabling prefix caching, including after page alignment.
+    mode = getattr(cache_config, "mamba_cache_mode", None)
+    if mode in ("align", "all") or (
+            mode is None and getattr(cache_config, "enable_prefix_caching", False)
+            and getattr(cache_config, "mamba_block_size", None) == block_size):
         cache_config.mamba_block_size = aligned
     cache_config.mamba_page_size_padded = aligned * bytes_per_token
     logger.info(
