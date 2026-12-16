@@ -81,14 +81,14 @@ def test_explicit_page_is_preserved(monkeypatch, configured_mb):
     assert get_page_size_for_block(5 * MIB // 2, configured_mb * MIB) == configured_mb * MIB
 
 
-def test_fitting_default_page_is_not_enlarged_to_repair_invalid_geometry(monkeypatch):
+def test_fitting_default_page_supports_crossing_blocks(monkeypatch):
     from kvcached.kv_geometry import check_page_geometry
 
     monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
     block = 3 * MIB // 2
     page = get_page_size_for_block(block, 2 * MIB)
     assert page == 2 * MIB
-    assert check_page_geometry(block, page) is not None
+    assert check_page_geometry(block, page) is None
 
 
 @pytest.mark.parametrize("tokens,head_dim,attention_type,expected_mb", [
@@ -146,7 +146,7 @@ def test_manager_first_checks_the_page_size_already_in_use(iface, monkeypatch):
 @pytest.mark.parametrize("tokens,cell_bytes,explicit,expected_mb", [
     (2048, 2048, None, 4), (1056, 2048, None, 6), (2048, 2048, "2", None),
     (2048, 1280, None, 6), (2048, 1280, "2", None),
-    (2048, 1280, "4", None), (2048, 1280, "6", 6),
+    (2048, 1280, "4", 4), (2048, 1280, "6", 6),
 ])
 def test_mrv2_resolves_page_before_geometry_check_and_native_allocation(
         iface, monkeypatch, contiguous, tokens, cell_bytes, explicit, expected_mb):

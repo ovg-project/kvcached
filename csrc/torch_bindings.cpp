@@ -29,6 +29,7 @@
 
 #include "allocator.hpp"
 #include "constants.hpp"
+#include "cross_page.hpp"
 #include "gpu_vmm.hpp"
 #include "page_allocator.hpp"
 #include "torch_utils.hpp"
@@ -56,7 +57,7 @@ void shutdown_kvcached() { FTensorAllocator::shutdown(); }
 std::vector<torch::stable::Tensor>
 create_kv_tensors(int64_t size, int64_t dtype_size, std::string dev_str,
                   int64_t num_layers, int64_t num_kv_buffers, int64_t group_id,
-                  bool unified_pool, int64_t page_size) {
+                  bool unified_pool, int64_t page_size, bool per_layer) {
   if (page_size < 0) {
     throw std::invalid_argument("KV page size must not be negative");
   }
@@ -64,7 +65,7 @@ create_kv_tensors(int64_t size, int64_t dtype_size, std::string dev_str,
   auto dtype_ = torch_dtype_from_size(static_cast<size_t>(dtype_size));
   return allocator->create_kv_tensors(
       static_cast<size_t>(size), dtype_, dev_str, num_layers, num_kv_buffers,
-      unified_pool, static_cast<size_t>(page_size));
+      unified_pool, static_cast<size_t>(page_size), per_layer);
 }
 
 bool kv_tensors_created(int64_t group_id) {
@@ -614,9 +615,10 @@ STABLE_TORCH_LIBRARY(kvcached, m) {
   m.def("init_kvcached(str dev_str, int page_size=0, bool "
         "contiguous_layout=True, str instance_name='') -> ()");
   m.def("shutdown_kvcached() -> ()");
-  m.def("create_kv_tensors(int size, int dtype_size, str dev_str, int "
-        "num_layers, int num_kv_buffers=2, int group_id=0, bool "
-        "unified_pool=False, int page_size=0) -> Tensor[]");
+  m.def(
+      "create_kv_tensors(int size, int dtype_size, str dev_str, int "
+      "num_layers, int num_kv_buffers=2, int group_id=0, bool "
+      "unified_pool=False, int page_size=0, bool per_layer=False) -> Tensor[]");
   m.def("kv_tensors_created(int group_id=0) -> bool");
   m.def("map_to_kv_tensors(int[] offsets, int group_id=0) -> bool");
   m.def("unmap_from_kv_tensors(int[] offsets, int group_id=0) -> bool");
@@ -635,6 +637,10 @@ STABLE_TORCH_LIBRARY_IMPL(kvcached, CompositeExplicitAutograd, m) {
 // are registered via the dispatcher above.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "kvcached VMM plugin";
+  m.def("plan_cross_page", &kvcached::cross_page::plan, py::arg("gain"),
+        py::arg("join"), py::arg("order"), py::arg("budget"), py::arg("need"),
+        py::arg("count_only"), py::arg("reserved") = 0,
+        py::call_guard<py::gil_scoped_release>());
   auto errors = py::module_::import("kvcached.errors");
   py::register_exception<kvcached::MapQuarantinedError>(
       m, "MapQuarantinedError", errors.attr("MapQuarantinedError").ptr());
@@ -788,6 +794,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("reset_free_page_order",
            &kvcached::page_allocator_reset_free_page_order)
       .def("get_num_free_pages", &kvcached::page_allocator_get_num_free_pages)
+      .def("allocatable_page_ids",
+           &kvcached::PageAllocator::allocatable_page_ids,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{})
+      .def("allocatable_page_snapshot",
+           &kvcached::PageAllocator::allocatable_page_snapshot,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{},
+           py::call_guard<py::gil_scoped_release>())
+      .def("request_preallocation",
+           &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",
            &kvcached::PageAllocator::get_allocatable_block_capacity,
            py::arg("block_mem_size"), py::arg("new_page_limit"),

@@ -336,7 +336,7 @@ void FTensorAllocator::shutdown() {
 std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
     size_t size, torch::headeronly::ScalarType dtype,
     const std::string &dev_str, int64_t num_layers, int64_t num_kv_buffers,
-    bool unified_pool, size_t page_size) {
+    bool unified_pool, size_t page_size, bool per_layer) {
   std::lock_guard<std::mutex> lock(mtx_);
 
   const auto resolved_page_size = page_size == 0 ? page_size_ : page_size;
@@ -348,6 +348,13 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
     throw std::logic_error(
         "Cannot change page size after KV tensors are created");
   }
+  // Dense per-layer kernels cannot address the default token-interleaved
+  // compound layout. Only this group's first reservation chooses its layout.
+  const bool contiguous = g_contiguous_layout_ && !per_layer;
+  if (num_layers_ > 0 && contiguous_layout_ != contiguous) {
+    throw std::logic_error("Cannot change the layout of an allocated KV group");
+  }
+  contiguous_layout_ = contiguous;
   page_size_ = resolved_page_size;
 
   assert(num_layers_ == 0 || num_layers_ == num_layers);

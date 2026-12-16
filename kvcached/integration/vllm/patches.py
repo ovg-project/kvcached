@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
 
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
+from kvcached.cross_page import block_pages
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
@@ -1007,9 +1008,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     before = backing.unclaimed_pages
                     self._evict_block_ids(victims)
                     return backing.unclaimed_pages - before
-                evicted = len({self._page_eviction.page_id(bid) for bid in victims})
+                touched = {p for bid in victims for p in self._page_eviction.pages_for(bid)}
                 self._evict_block_ids(victims)
-                return evicted
+                return sum(n == 0 for n in self.kv_cache_manager.get_page_occupancy(list(touched)).values())
 
             def get_new_blocks(
                 self, num_blocks: int
@@ -1384,6 +1385,15 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
+                parallel_config = vllm_config.parallel_config
+                # PCP repeats TP ranks within a pipeline stage. Those workers
+                # would share an IPC endpoint and miss KV page mappings.
+                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+                    raise KVCachedConfigError(
+                        "kvcached does not support prefill context parallelism (PCP). "
+                        "Set --prefill-context-parallel-size 1 or disable kvcached."
+                    )
+
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
                 # tensors outside kvcached's VMM path (issue #267); from 0.29
                 # its copies need the pins installed below. Reject the rest.
@@ -1426,8 +1436,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 from kvcached.integration.vllm.interfaces import init_kvcached
 
-                pp_size = int(vllm_config.parallel_config.pipeline_parallel_size)
-                parallel_config = vllm_config.parallel_config
+                pp_size = int(parallel_config.pipeline_parallel_size)
                 if (
                     getattr(parallel_config, "distributed_executor_backend", None)
                     == "external_launcher"
@@ -1451,7 +1460,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 # marks coordinator operations that must reach every stage.
                 init_kvcached(
                     tp_rank=0,
-                    world_size=vllm_config.parallel_config.tensor_parallel_size,
+                    world_size=parallel_config.tensor_parallel_size,
                     pp_rank=-1 if pp_size > 1 else 0,
                     is_worker=False,
                     async_sched=_should_enable_async_sched(vllm_config),
@@ -3283,7 +3292,12 @@ def _align_block_size_to_kvcached_page(cache_config: Any, logger: Any) -> None:
     if aligned is None or aligned == block_size:
         return
     cache_config.block_size = aligned
-    if getattr(cache_config, "mamba_cache_mode", None) in ("align", "all"):
+    # vLLM 0.35 removed mamba_cache_mode. Preserve the block sizes it
+    # coupled when enabling prefix caching, including after page alignment.
+    mode = getattr(cache_config, "mamba_cache_mode", None)
+    if mode in ("align", "all") or (
+            mode is None and getattr(cache_config, "enable_prefix_caching", False)
+            and getattr(cache_config, "mamba_block_size", None) == block_size):
         cache_config.mamba_block_size = aligned
     cache_config.mamba_page_size_padded = aligned * bytes_per_token
     logger.info(
@@ -3433,7 +3447,7 @@ def _kvcached_target_pages(scheduler: Any, kv: Any, running: list) -> list:
                 if block_id <= 0:
                     continue  # the null block
                 references[block_id] = references.get(block_id, 0) + 1
-                pages = ([block_id * kv.block_mem_size // kv.page_size] if dense is None
+                pages = (block_pages(block_id, kv.block_mem_size, kv.page_size) if dense is None
                          else dense.layout.keys(block_id, block_id + 1))
                 for page in pages:
                     blocks.setdefault(page, set()).add(block_id)
