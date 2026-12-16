@@ -172,6 +172,26 @@ def test_preflight_skips_row_callback_registered_after_binding(request_module):
     assert calls == [rows]
 
 
+def test_preflight_restores_row_callback_on_error(request_module, monkeypatch):
+    pool, owner, _ = bind(request_module)
+    calls: list[Any] = []
+    hook = pool._on_alloc_rows = calls.append
+
+    def fail_preview(count):
+        assert pool._on_alloc_rows is None
+        raise RuntimeError("row preview failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, "_alloc_rows", fail_preview)
+        with pytest.raises(RuntimeError, match="row preview failed"):
+            owner.reserve(1)
+
+    assert pool._on_alloc_rows is hook
+    assert not calls
+    rows = pool.alloc_rows(1)
+    assert calls == [rows]
+
+
 def single_rank_scheduler(module, pool, queue, *, pending=0, accept=lambda req: True):
     class Scheduler:
         req_to_token_pool = pool
