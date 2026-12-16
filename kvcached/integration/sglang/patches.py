@@ -1169,6 +1169,9 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
 
             import torch
 
+            native_mamba = (
+                owner.mambaish_config is not None and _sglang_pd_mamba_uses_native_storage()
+            )
             query_error = None
             try:
                 total_memory = int(
@@ -1185,17 +1188,38 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
                     torch.cuda.memory_reserved(owner.gpu_id)
                 )
                 local_available_bytes = logical_budget - process_local_reserved
+                local_mamba_bytes = local_available_bytes
+                if native_mamba:
+                    # PD creates a dense Mamba pool up front. Size it using
+                    # driver-free memory and SGLang's startup reservations.
+                    free_memory, _ = torch.cuda.mem_get_info(owner.gpu_id)
+                    reserved_gib = pre_model_load_memory * (1 - mem_fraction_static)
+                    mm_reservation = getattr(target_module, "mm_runtime_reservation_gb", None)
+                    if mm_reservation is not None:
+                        get_mm = getattr(target_module, "get_mm", None)
+                        mm_config = get_mm() if get_mm is not None else owner.server_args
+                        reserved_gib += mm_reservation(
+                            is_multimodal=owner.model_config.is_multimodal,
+                            mm_feature_transport=mm_config.mm_feature_transport,
+                        )
+                    local_mamba_bytes = int(free_memory) - math.ceil(reserved_gib * BYTES_PER_GB)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 query_error = exc
                 total_memory = 0
                 logical_budget = 0
                 process_local_reserved = 0
                 local_available_bytes = _CAPACITY_QUERY_FAILED
+                local_mamba_bytes = _CAPACITY_QUERY_FAILED
 
             try:
                 available_bytes = _reduce_sglang_world_min_bytes(
                     torch, local_available_bytes
                 )
+                mamba_budget_bytes = available_bytes
+                if native_mamba and available_bytes != _CAPACITY_QUERY_FAILED:
+                    mamba_budget_bytes = min(
+                        available_bytes, _reduce_sglang_world_min_bytes(torch, local_mamba_bytes)
+                    )
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 logger.warning(
                     "Unable to synchronize SGLang virtual KV capacity; "
@@ -1213,10 +1237,12 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
                 return original_profile(owner, pre_model_load_memory)
 
             if owner.mambaish_config is not None:
-                available_gib = available_bytes / BYTES_PER_GB
-                available_bytes = int(
-                    self._handle_max_mamba_cache(owner, available_gib) * BYTES_PER_GB
+                remaining_bytes = int(
+                    self._handle_max_mamba_cache(owner, mamba_budget_bytes / BYTES_PER_GB)
+                    * BYTES_PER_GB
                 )
+                # Deduct the Mamba allocation from the logical attention KV budget.
+                available_bytes -= mamba_budget_bytes - remaining_bytes
 
             logger.info(
                 "Using kvcached process-local KV capacity for SGLang: "
@@ -2504,6 +2530,23 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
             return False
 
 
+def _sglang_pd_mamba_uses_native_storage() -> bool:
+    # SGLang publishes the serving mode before constructing the worker pools.
+    runtime_context = sys.modules.get("sglang.srt.runtime_context")
+    get_config = getattr(runtime_context, "get_disagg", None)
+    if get_config is None:
+        server_args = sys.modules.get("sglang.srt.server_args")
+        get_config = getattr(server_args, "get_global_server_args", None)
+    if get_config is None:
+        return False
+    try:
+        config = get_config()
+    except ValueError:
+        # Standalone pool construction can run before serving config is set.
+        return False
+    return config.disaggregation_mode in ("prefill", "decode")
+
+
 class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
     """Inject ElasticMambaPool with kvcached-backed conv+temporal state.
 
@@ -2551,6 +2594,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 "skipping ElasticMambaPool injection")
             return True
 
+        native_mamba_pool = cast(Callable[..., Any], MambaPool)
         try:
             import torch
 
@@ -2643,6 +2687,15 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                 # easier to read; the C++ allocator lazily constructs a
                 # fresh FTensorAllocator per group_id on first access.
                 _next_group_id = 1000
+
+                def __new__(cls, **kwargs: Any) -> Any:
+                    # PD uses the payload size as the slot stride. Elastic
+                    # rows share padded cells, so keep native dense state
+                    # and let SGLang manage its slots in both PD workers.
+                    if _sglang_pd_mamba_uses_native_storage():
+                        logger.info("Using native Mamba state storage for SGLang PD transfer")
+                        return native_mamba_pool(**kwargs)
+                    return super().__new__(cls)
 
                 def __init__(
                     self,
@@ -3303,16 +3356,14 @@ class ElasticHybridLinearKVPoolPatch(VersionAwarePatch, BasePatch):
                 """Hybrid linear-attention KV pool backed by kvcached for
                 the full-attention layers.
 
-                Both sub-pools are kvcached-backed via class aliasing done
-                earlier in this patch module: ``MHATokenToKVPool`` /
+                The attention pool is kvcached-backed via class aliasing:
+                ``MHATokenToKVPool`` /
                 ``MLATokenToKVPool`` are aliased to their elastic variants, so
                 the inner ``full_kv_pool`` constructed by
                 ``HybridLinearKVPool.__init__`` is an elastic attention pool;
                 ``MambaPool`` is aliased to ``ElasticMambaPool`` (see
-                ``ElasticMambaPoolPatch``), so the inner mamba pool allocates
-                conv + temporal state through kvcached as well. Each sub-pool
-                gets its own ``group_id`` so their IPC mem-info segments don't
-                collide.
+                ``ElasticMambaPoolPatch``), which uses native state storage
+                for PD transfer and elastic storage for colocated serving.
                 """
 
                 @property

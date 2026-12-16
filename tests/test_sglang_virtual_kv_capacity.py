@@ -150,6 +150,80 @@ def test_virtual_capacity_preserves_mamba_reservation(monkeypatch):
     assert configurator._profile_available_bytes(3) == expected
 
 
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.18", "0.5.20"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "null"])
+def test_native_pd_mamba_uses_physical_headroom_on_shared_gpu(monkeypatch, version, mode):
+    mib = 1024**2
+    gib = 1024 * mib
+    total, peer, reserved = 24 * gib, 12 * gib, 8 * gib
+    fraction = 0.9
+    _install_fake_torch(monkeypatch, total, reserved)
+    monkeypatch.setattr(sys.modules["torch"].cuda, "mem_get_info",
+                        lambda device: (total - peer - reserved, total), raising=False)
+
+    legacy = version == "0.5.13"
+    expected_transport = "cuda_vmm" if version == "0.5.20" else "cuda_ipc"
+    transport_reads: list[str] = []
+
+    def mm_reservation(*, is_multimodal: bool, mm_feature_transport: str) -> float:
+        assert not is_multimodal
+        transport_reads.append(mm_feature_transport)
+        return 0.0
+
+    patch: SGLangLegacyVirtualKVCapacityPatch | SGLangVirtualKVCapacityPatch
+    if legacy:
+        monkeypatch.delitem(sys.modules, "sglang.srt.runtime_context", raising=False)
+        config = types.ModuleType("sglang.srt.server_args")
+        setattr(config, "get_global_server_args",
+                lambda: types.SimpleNamespace(disaggregation_mode=mode))
+        monkeypatch.setitem(sys.modules, config.__name__, config)
+        module = _make_model_runner_module()
+        owner = module.ModelRunner()
+        owner.mem_fraction_static = fraction
+        patch = SGLangLegacyVirtualKVCapacityPatch()
+    else:
+        _install_fake_runtime_context(monkeypatch, fraction)
+        context = sys.modules["sglang.srt.runtime_context"]
+        setattr(context, "get_disagg", lambda: types.SimpleNamespace(disaggregation_mode=mode))
+        module = _make_kv_cache_configurator_module()
+        owner = module.KVCacheConfigurator()
+        module.mm_runtime_reservation_gb = mm_reservation
+        owner.model_config = types.SimpleNamespace(is_multimodal=False)
+        owner.server_args = types.SimpleNamespace(mm_feature_transport="cuda_ipc")
+        if version == "0.5.20":
+            module.get_mm = lambda: types.SimpleNamespace(mm_feature_transport="cuda_vmm")
+        patch = SGLangVirtualKVCapacityPatch()
+
+    owner.mambaish_config = object()
+    allocated_mib: list[int] = []
+
+    def size_mamba(available_gib):
+        slots = math.floor(available_gib * (gib // mib) * 0.9 / 1.9)
+        allocated_mib.append(slots)
+        return available_gib - slots * mib / gib
+
+    if legacy:
+        owner.handle_max_mamba_cache = size_mamba
+    else:
+        owner._handle_max_mamba_cache = size_mamba
+
+    if version == "0.5.18":
+        def native_profile(owner, pre_model_load_memory: int) -> int:
+            physical_gib = (total - peer - reserved) / gib
+            headroom_gib = physical_gib - pre_model_load_memory * (1 - fraction)
+            return int(size_mamba(headroom_gib) * gib)
+
+        module.KVCacheConfigurator._profile_available_bytes = native_profile
+
+    assert patch.patch_profile_available_bytes(module)
+    attention_bytes = owner._profile_available_bytes(12)
+
+    expected_mamba_mib = 6596 if mode == "null" else 1358
+    assert allocated_mib == [expected_mamba_mib]
+    assert attention_bytes == math.ceil(total * fraction) - reserved - expected_mamba_mib * mib
+    assert transport_reads == ([expected_transport] if not legacy and mode != "null" else [])
+
+
 def test_virtual_capacity_rejects_post_capture_sizing(monkeypatch):
     total_memory = 80 * 1024**3
     reserved_memory = 10 * 1024**3
