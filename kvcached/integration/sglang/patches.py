@@ -1197,9 +1197,11 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
                     reserved_gib = pre_model_load_memory * (1 - mem_fraction_static)
                     mm_reservation = getattr(target_module, "mm_runtime_reservation_gb", None)
                     if mm_reservation is not None:
+                        get_mm = getattr(target_module, "get_mm", None)
+                        mm_config = get_mm() if get_mm is not None else owner.server_args
                         reserved_gib += mm_reservation(
                             is_multimodal=owner.model_config.is_multimodal,
-                            mm_feature_transport=target_module.get_mm().mm_feature_transport,
+                            mm_feature_transport=mm_config.mm_feature_transport,
                         )
                     local_mamba_bytes = int(free_memory) - math.ceil(reserved_gib * BYTES_PER_GB)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
