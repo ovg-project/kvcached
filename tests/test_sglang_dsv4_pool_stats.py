@@ -126,13 +126,15 @@ def test_hisparse_full_stats_preserve_device_limit(monkeypatch, managed, full_he
 
 
 @pytest.mark.parametrize("managed", [False, True])
-def test_hisparse_full_check_counts_logical_slots_without_changing_report(monkeypatch, managed):
+@pytest.mark.parametrize("windowed", [False, True])
+def test_hisparse_full_check_counts_logical_slots_without_changing_report(monkeypatch, managed, windowed):
     @dataclass
     class Stats:
         full_available_size: int
 
     class Checker:
-        full_tokens_per_layer = 1000
+        if not windowed:
+            full_tokens_per_layer = 1000
         token_to_kv_pool_allocator = SimpleNamespace(
             logical_attn_allocator=SimpleNamespace(
                 _kvcached_dsv4_backing=object() if managed else None,
@@ -142,16 +144,51 @@ def test_hisparse_full_check_counts_logical_slots_without_changing_report(monkey
         )
 
         def _check_full_pool(self, ps, uncached=0):
-            return ps.full_available_size + uncached != self.full_tokens_per_layer
+            return ps.full_available_size + uncached != 1000
 
     patch = DeepSeekV4FullPoolCheckPatch()
     monkeypatch.setattr(patch, "initialize_version_info", lambda: True)
     assert patch.apply(SimpleNamespace(SchedulerInvariantChecker=Checker))
-    stats = Stats(full_available_size=40)
+    stats: Any = Stats(full_available_size=40)
+    if windowed:
+        stats.full_capacity = 1000
     checker = Checker()
     assert checker._check_full_pool(stats, uncached=300) is (not managed)
     assert checker._check_full_pool(stats, uncached=299)  # One slot really is missing.
     assert stats.full_available_size == 40
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_window_stats_update_only_the_target_window(monkeypatch, managed):
+    # SGLang 1.0.0 moved capacities to the returned stats and names each window.
+    old, patch, _, _ = make_observer(monkeypatch, managed=managed, physical=5)
+    target = SimpleNamespace(capacity=100, available_size=5, evictable_size=10,
+                             num_used=85, token_usage=0.85)
+    other = SimpleNamespace(available_size=3)
+
+    class Observer:
+        token_to_kv_pool_allocator = old.token_to_kv_pool_allocator
+        enable_hisparse = False
+
+        def _get_window_token_info(self, full, windows):
+            assert windows == (other, target)
+            return SimpleNamespace(
+                full_capacity=full, full_available_size=5, full_evictable_size=100,
+                full_num_used=895, full_token_usage=0.895, windows=windows,
+                target_window_stats=lambda: target,
+            )
+
+    module = SimpleNamespace(SchedulerPoolStatsObserver=Observer,
+                             is_cp_sharded_padded=lambda: False)
+    assert patch.apply(module)
+    assert patch.apply(module)
+    stats = Observer()._get_window_token_info(1000, (other, target))
+    assert (stats.full_available_size, stats.full_num_used, stats.full_token_usage) == (
+        (700, 200, 0.2) if managed else (5, 895, 0.895))
+    assert (target.available_size, target.num_used, target.token_usage) == (
+        (80, 10, 0.1) if managed else (5, 85, 0.85))
+    assert other.available_size == 3
+    assert Observer.token_to_kv_pool_allocator.swa_available_size() == 5
 
 
 def test_conservation_error_is_not_hidden(monkeypatch):
