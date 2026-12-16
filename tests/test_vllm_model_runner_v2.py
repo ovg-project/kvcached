@@ -1009,3 +1009,23 @@ def test_qsa_admission_and_auto_fit_include_spanning_blocks(monkeypatch):
     engine.model_config.max_model_len = limit
     engine.model_config.original_max_model_len = limit
     assert hooks.get_kv_cache_configs(*args)[0].num_blocks == 128
+
+
+@pytest.mark.parametrize("tp,pcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_stage_ranks_are_unique_across_pcp(monkeypatch, tp, pcp):
+    from vllm.distributed import parallel_state
+
+    from kvcached.integration.vllm.patches import stage_rank_and_size
+
+    config = types.SimpleNamespace(prefill_context_parallel_size=pcp)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: tp)
+    ranks = []
+    for pcp_rank in range(pcp):
+        for tp_rank in range(tp):
+            monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parallel_state, "get_pcp_group",
+                                lambda: types.SimpleNamespace(rank_in_group=pcp_rank), raising=False)
+            rank, size = stage_rank_and_size(config)
+            assert size == tp * pcp
+            ranks.append(rank)
+    assert ranks == list(range(tp * pcp))

@@ -422,6 +422,31 @@ VLLM_MRV2_RANGE = f">=0.29.0,{_SUPPORTED_CEILING}"
 VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
 
 
+def stage_worker_count(parallel_config: Any) -> int:
+    """Workers in one PP stage. Prefill context parallelism (PCP) replicates
+    the TP group, so every PCP rank owns a KV cache that must be mapped too."""
+    return int(parallel_config.tensor_parallel_size) * int(
+        getattr(parallel_config, "prefill_context_parallel_size", 1))
+
+
+def stage_rank_and_size(parallel_config: Any) -> tuple[int, int]:
+    """This worker's rank within its PP stage, and the stage's worker count."""
+    from vllm.distributed.parallel_state import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+
+    rank = get_tensor_model_parallel_rank()
+    tp_size = get_tensor_model_parallel_world_size()
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    if pcp_size > 1:
+        from vllm.distributed.parallel_state import get_pcp_group
+
+        # TP ranks repeat in every PCP rank.
+        rank += get_pcp_group().rank_in_group * tp_size
+    return rank, tp_size * pcp_size
+
+
 def _uses_packed_attention_kv() -> bool:
     """Whether vLLM's Triton/CUDA backends use the 0.26+ packed attention API."""
     version = VersionManager.get_instance().detect_version("vllm")
@@ -1386,12 +1411,17 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
                 parallel_config = vllm_config.parallel_config
-                # PCP repeats TP ranks within a pipeline stage. Those workers
-                # would share an IPC endpoint and miss KV page mappings.
-                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+                pp_size = int(parallel_config.pipeline_parallel_size)
+                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1 and (
+                        pp_size > 1
+                        or (detected_version
+                            and VersionRange("<0.28.0").contains(detected_version))):
+                    # vLLM implements PCP only in Model Runner V2, which
+                    # kvcached adapts from 0.28. PCP with PP is not validated.
                     raise KVCachedConfigError(
-                        "kvcached does not support prefill context parallelism (PCP). "
-                        "Set --prefill-context-parallel-size 1 or disable kvcached."
+                        "kvcached supports prefill context parallelism only on vLLM 0.28 or "
+                        "newer and without pipeline parallelism; set "
+                        "--prefill-context-parallel-size 1 or disable kvcached"
                     )
 
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
@@ -1436,14 +1466,13 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 from kvcached.integration.vllm.interfaces import init_kvcached
 
-                pp_size = int(parallel_config.pipeline_parallel_size)
                 if (
                     getattr(parallel_config, "distributed_executor_backend", None)
                     == "external_launcher"
                     and (
                         pp_size > 1
                         or (
-                            int(parallel_config.tensor_parallel_size) > 1
+                            stage_worker_count(parallel_config) > 1
                             and _should_enable_async_sched(vllm_config)
                         )
                     )
@@ -1456,11 +1485,11 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 os.environ["KVCACHED_PP_SIZE"] = str(pp_size)
 
-                # Keep TP ranks local to each PP stage. A negative PP rank
+                # Keep worker ranks local to each PP stage. A negative PP rank
                 # marks coordinator operations that must reach every stage.
                 init_kvcached(
                     tp_rank=0,
-                    world_size=parallel_config.tensor_parallel_size,
+                    world_size=stage_worker_count(parallel_config),
                     pp_rank=-1 if pp_size > 1 else 0,
                     is_worker=False,
                     async_sched=_should_enable_async_sched(vllm_config),
@@ -1504,7 +1533,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 )
 
             parallel_config = self.vllm_config.parallel_config
-            configured_workers = int(parallel_config.tensor_parallel_size) * int(
+            configured_workers = stage_worker_count(parallel_config) * int(
                 parallel_config.pipeline_parallel_size
             )
             expected_workers = int(
@@ -1813,13 +1842,13 @@ def _capture_engine_resources(owner: Any, processes: tuple[Any, ...],
 
 def _capture_worker_sockets(parallel_config: Any) -> Any:
     """Remember the ready deployment's worker sockets, w<rank>.sock for its
-    TP ranks in each PP stage directory; None without a parallel config."""
+    workers in each PP stage directory; None without a parallel config."""
     if parallel_config is None:
         return None
     from kvcached.utils import WorkerSocketCleanup, get_tp_socket_dir
 
     return WorkerSocketCleanup(get_tp_socket_dir(),
-                               int(parallel_config.tensor_parallel_size),
+                               stage_worker_count(parallel_config),
                                int(parallel_config.pipeline_parallel_size))
 
 
@@ -2027,7 +2056,7 @@ class CoreEngineProcManagerPatch(VersionAwarePatch, BasePatch):
                                 paths = [] if config is None else [
                                     get_tp_worker_socket_path(path, rank, pp_rank)
                                     for pp_rank in range(max(int(config.pipeline_parallel_size), 1))
-                                    for rank in range(max(int(config.tensor_parallel_size), 1))]
+                                    for rank in range(max(stage_worker_count(config), 1))]
                                 if paths and all(os.path.exists(item) for item in paths):
                                     _capture_engine_resources(
                                         self, processes, self._kvcached_parallel_config)
@@ -2195,7 +2224,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
             from kvcached.integration.vllm import interfaces as kvi
 
-            # EngineCore records tensor_parallel_size before constructing this
+            # EngineCore records the stage's worker count before constructing this
             # coordinator. parallel_state is not authoritative here: depending
             # on startup timing it can either raise or still report world size 1.
             tp_size = int(kvi.get_world_size())
@@ -2208,7 +2237,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 or "1"
             )
 
-            # Keep world_size equal to the TP width of one stage and fan
+            # Keep world_size equal to the TP x PCP width of one stage and fan
             # coordinator operations out through the PP-specific socket paths.
             kvi.init_kvcached(
                 tp_rank=0,
