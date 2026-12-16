@@ -668,20 +668,26 @@ class SeparateBudgetTests(CoordinationFixture):
         def move(requests, destination):
             for req in requests:
                 self.assertIsNot(req.owner_list, destination)
-                req.owner_list.remove(req)
+                if req.owner_list is not None:
+                    req.owner_list.remove(req)
                 req.owner_list = destination
                 destination.append(req)
 
         waiting, chunks, launched = Queue(), Queue(), Queue()
         first, second, chunk = [NS(rid=rid, last_node=rid, lock=None, extend_end=64)
                                 for rid in ("first", "second", "chunk")]
-        waiting.extend([first, second])
+        aborted = NS(rid="aborted", lock="old", extend_end=64)
+        waiting.extend([aborted, first, second])
         chunks.append(chunk)
-        first.owner_list = second.owner_list = waiting
+        aborted.owner_list = first.owner_list = second.owner_list = waiting
         chunk.owner_list = chunks
         cache = NS(unlock=mock.Mock())
         scheduler = NS(waiting_queue=waiting, chunked_reqs=chunks, chunked_req=chunk, tree_cache=cache)
         snapshot = coord.PrefillScheduleSnapshot(scheduler)
+        # The 1.0 retirer detaches an unschedulable request before prepare.
+        waiting.remove(aborted)
+        aborted.owner_list = None
+        aborted.lock, aborted.extend_end = None, 0
         move([first, chunk], launched)
         first.lock, first.extend_end = "admission", 32
         snapshot.record_admission(first)
@@ -690,6 +696,8 @@ class SeparateBudgetTests(CoordinationFixture):
             snapshot.rollback(NS(batch_is_full=True))
         self.assertIs(scheduler.waiting_queue, waiting)
         self.assertEqual(waiting, [first, second])
+        self.assertIsNone(aborted.owner_list)
+        self.assertEqual((aborted.lock, aborted.extend_end), (None, 0))
         self.assertEqual(chunks, [chunk])
         self.assertFalse(launched)
         self.assertEqual((first.lock, first.extend_end), (None, 64))

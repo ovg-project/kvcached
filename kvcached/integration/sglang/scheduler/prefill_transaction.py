@@ -164,20 +164,28 @@ class PrefillScheduleSnapshot:
                 self.scheduler.tree_cache.dec_lock_ref(node)
             else:
                 self.scheduler.tree_cache.dec_lock_ref(node, receipt)
-        if hasattr(self.scheduler, "chunked_reqs"):
+        indexed = hasattr(self.scheduler, "chunked_reqs")
+        if indexed:
             from sglang.srt.managers.scheduler_components.request_list import move
 
-            # 1.0 owns requests in indexed lists. Only move those that left
-            # the queue, then restore the original order without replacing it.
+            # In 1.0 admission moves live requests between lists. The retirer
+            # clears ownership after sending an abort, which rollback cannot undo.
             waiting = self.scheduler.waiting_queue
-            move([req for req in self.waiting if req.owner_list is not waiting], waiting)
-            waiting.reorder(self.waiting)
+            live = [req for req in self.waiting if req.owner_list is not None]
+            move([req for req in live if req.owner_list is not waiting], waiting)
+            waiting.reorder(live)
             chunks = self.scheduler.chunked_reqs
-            if self.chunk is not None and self.chunk.owner_list is not chunks:
+            if (
+                self.chunk is not None
+                and self.chunk.owner_list is not None
+                and self.chunk.owner_list is not chunks
+            ):
                 move([self.chunk], chunks)
         else:
             self.scheduler.waiting_queue = self.waiting
             self.scheduler.chunked_req = self.chunk
         for req, state in self.requests:
+            if indexed and req.owner_list is None:
+                continue
             _restore(req, state)
         running_batch.batch_is_full = False
