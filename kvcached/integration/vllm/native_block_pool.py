@@ -67,10 +67,8 @@ class NativeBlockPoolMixin:
     enable_prefix_cache: bool
     enable_kv_cache_events: bool
     kv_event_queue: list[Any]
-    _block_id_to_key: dict[int, Any]
     _evictable_blocks: OrderedDict[int, Any]
     _early_evictions: OrderedDict[int, None]
-    _cached_blocks: dict[Any, dict[int, Any]]
     _evict_blocks_from_pool: Callable[[int], int]
     _remove_evictable: Callable[[int], Any]
 
@@ -118,21 +116,6 @@ class NativeBlockPoolMixin:
                 block_size, kv_cache_group_id, block_mask,
             )
 
-    def _insert_block_hash(
-        self, block_hash_with_group_id: Any, block: Any, num_tokens: int | None
-    ) -> None:
-        self._native_block_pool._insert_block_hash(
-            self, block_hash_with_group_id, block, num_tokens
-        )
-        # The existing eviction/retention code only needs one ownership marker.
-        # Native primary + alias indexes own the complete set of lookup keys.
-        self._block_id_to_key[block.block_id] = block.block_hash
-
-    def _remove_cached_block_hashes(self, block: Any) -> list[Any]:
-        removed = self._native_block_pool._remove_cached_block_hashes(self, block)
-        self._block_id_to_key.pop(block.block_id, None)
-        return removed
-
     def _emit_block_removed_events(self, block_hashes: list[Any]) -> None:
         if not self.enable_kv_cache_events:
             return
@@ -142,14 +125,9 @@ class NativeBlockPoolMixin:
                    if self.cached_block_hash_to_block.get_one_block(key) is None]
         self._native_block_pool._emit_block_removed_events(self, unowned)
 
-    def _remove_cached_block(self, key: Any, block_id: int) -> Any:
-        # Elastic eviction calls this after removing its primary ownership marker.
-        # Evict every native alias before the physical slot can be reused.
-        block = self.blocks[block_id]
-        removed = self._remove_cached_block_hashes(block)
-        if self.enable_kv_cache_events:
-            self._emit_block_removed_events(removed)
-        return block if removed else None
+    def _evict_prefix(self, block_id: int) -> bool:
+        # vLLM owns the primary hash and every partial alias, including after a copy.
+        return self._native_block_pool._maybe_evict_cached_block(self, self.blocks[block_id])
 
     def take_events(self) -> list[Any]:
         return self._native_block_pool.take_events(self)
@@ -223,8 +201,6 @@ class NativeBlockPoolMixin:
             else:
                 self.cached_block_hash_to_block = type(self.cached_block_hash_to_block)()
             self.cached_block_hashes_by_block.clear()
-            self._block_id_to_key.clear()
-            self._cached_blocks.clear()
             for block in self.blocks:
                 block.reset_hash()
         if self.enable_kv_cache_events:

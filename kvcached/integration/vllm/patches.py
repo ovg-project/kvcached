@@ -668,6 +668,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         logger = self.logger  # Capture logger in closure
 
+        native_metadata = bool(
+            self.detected_version
+            and VersionRange(">=0.26.0,<0.36.0.dev0").contains(self.detected_version)
+        )
         native_kv_events = bool(
             self.detected_version
             and VersionRange(">=0.30.0,<0.36.0.dev0").contains(self.detected_version)
@@ -762,16 +766,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self.null_block = self.kv_block_pool[0]
                 self.null_block.is_null = True
 
-                # Prefix cache: (block_hash, group_id) -> {block_id: block}.
-                # Multiple in-flight requests can materialize the same prefix
-                # before either block becomes reusable. vLLM preserves every
-                # such block because request block tables are append-only.
-                # The key embeds group_id to support hybrid attention
-                # (multiple KV cache groups with different attention types).
-                self._cached_blocks: dict[Any, dict[int, KVCacheBlock]] = {}
-                # Reverse index: block_id -> cache key for O(1) eviction.
-                # Each block_id belongs to exactly one group.
-                self._block_id_to_key: dict[int, Any] = {}
+                if not native_metadata:
+                    # Older pools need their own prefix lookup and reverse index.
+                    self._cached_blocks: dict[Any, dict[int, KVCacheBlock]] = {}
+                    self._block_id_to_key: dict[int, Any] = {}
                 # LRU evictable pool: blocks with ref_cnt==0 retained for
                 # cross-request prefix reuse. Insertion order = LRU order.
                 self._evictable_blocks: OrderedDict[int, KVCacheBlock] = OrderedDict()
@@ -956,14 +954,19 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 return self._evict_block_ids(ordered)
 
+            def _evict_prefix(self, block_id: int) -> bool:
+                key = self._block_id_to_key.pop(block_id, None)
+                if key is None:
+                    return False
+                block = self._remove_cached_block(key, block_id)
+                if block is not None:
+                    block.reset_hash()
+                return True
+
             def _forget_prefixes(self, block_ids: list[int]) -> None:
                 for bid in block_ids:
-                    block = self._remove_evictable(bid)
-                    key = self._block_id_to_key.pop(bid, None)
-                    if key is not None:
-                        self._remove_cached_block(key, bid)
-                    if block is not None:
-                        block.reset_hash()
+                    self._remove_evictable(bid)
+                    self._evict_prefix(bid)
 
             def _evict_block_ids(self, block_ids: list[int]) -> int:
                 """Drop evictable blocks from the prefix cache, free to kvcached."""
@@ -1129,7 +1132,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         block.ref_cnt -= 1
                         if block.ref_cnt != 0:
                             continue
-                    if block.block_id in self._block_id_to_key:
+                    cached = (block.block_hash is not None if native_metadata
+                              else block.block_id in self._block_id_to_key)
+                    if cached:
                         self._evictable_blocks[block.block_id] = block
                         if evict_first:
                             priority_ids.append(block.block_id)
@@ -1160,15 +1165,11 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 removed = 0
                 ids_to_free: list[int] = []
                 for bid in block_ids:
-                    key = self._block_id_to_key.pop(bid, None)
-                    if key is not None:
-                        block = self._remove_cached_block(key, bid)
-                        if block is not None:
-                            block.reset_hash()
+                    if not 0 <= bid < self.num_gpu_blocks:
+                        continue
+                    if self._evict_prefix(bid):
                         removed += 1
-                    block = self._remove_evictable(bid)
-                    if block is not None:
-                        block.reset_hash()
+                    if self._remove_evictable(bid) is not None:
                         ids_to_free.append(bid)
 
                 if ids_to_free:
@@ -1233,7 +1234,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.36.0.dev0").contains(self.detected_version):
+        if native_metadata:
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
