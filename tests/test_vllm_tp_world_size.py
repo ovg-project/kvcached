@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import os
 import sys
 import types
 from typing import Any
@@ -448,6 +449,53 @@ def test_engine_checks_qsa_worker_plans(monkeypatch, vllm_modules, version, pp, 
     assert module.get_kv_cache_configs(engine, [], []) is configs
     planner.assert_called_once_with(engine, [], [])
     assert validate.call_args_list == ([mock.call(engine, configs)] if checked else [])
+
+
+@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled", [
+    ("0.20.0", 1, 1, 2, 1, True),
+    ("0.28.0", 2, 1, 2, 1, True),
+    ("0.35.0", 1, 1, 2, 1, True),
+    ("0.35.0", 2, 2, 2, 1, True),
+    ("0.35.0", 2, 1, 1, 2, True),
+    ("0.35.0", 1, 1, 2, 1, False),
+])
+def test_engine_core_prefill_context_parallelism(
+    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled
+):
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "7")
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    original_init = mock.Mock(return_value=None)
+
+    class EngineCore:
+        __init__ = original_init
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    config = types.SimpleNamespace(
+        use_v2_model_runner=version != "0.20.0",
+        parallel_config=types.SimpleNamespace(
+            tensor_parallel_size=tp, pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp,
+        ),
+    )
+    if enabled and pcp > 1:
+        with pytest.raises(patches.KVCachedConfigError, match="--prefill-context-parallel-size 1"):
+            EngineCore(config)
+        initialize.assert_not_called()
+        original_init.assert_not_called()
+        assert os.environ["KVCACHED_PP_SIZE"] == "7"
+    else:
+        EngineCore(config)
+        original_init.assert_called_once()
+        if enabled:
+            initialize.assert_called_once()
+            assert initialize.call_args.kwargs["world_size"] == tp
+        else:
+            initialize.assert_not_called()
 
 
 def test_engine_core_rejects_hisparse(monkeypatch, vllm_modules):

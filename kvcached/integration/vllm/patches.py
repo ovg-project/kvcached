@@ -1385,6 +1385,15 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
+                parallel_config = vllm_config.parallel_config
+                # PCP repeats TP ranks within a pipeline stage. Those workers
+                # would share an IPC endpoint and miss KV page mappings.
+                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+                    raise KVCachedConfigError(
+                        "kvcached does not support prefill context parallelism (PCP). "
+                        "Set --prefill-context-parallel-size 1 or disable kvcached."
+                    )
+
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
                 # tensors outside kvcached's VMM path (issue #267); from 0.29
                 # its copies need the pins installed below. Reject the rest.
@@ -1427,8 +1436,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 from kvcached.integration.vllm.interfaces import init_kvcached
 
-                pp_size = int(vllm_config.parallel_config.pipeline_parallel_size)
-                parallel_config = vllm_config.parallel_config
+                pp_size = int(parallel_config.pipeline_parallel_size)
                 if (
                     getattr(parallel_config, "distributed_executor_backend", None)
                     == "external_launcher"
@@ -1452,7 +1460,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 # marks coordinator operations that must reach every stage.
                 init_kvcached(
                     tp_rank=0,
-                    world_size=vllm_config.parallel_config.tensor_parallel_size,
+                    world_size=parallel_config.tensor_parallel_size,
                     pp_rank=-1 if pp_size > 1 else 0,
                     is_worker=False,
                     async_sched=_should_enable_async_sched(vllm_config),
