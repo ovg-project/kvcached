@@ -228,6 +228,29 @@ def test_dsv4_pool_patch_takes_over_only_swa_during_construction(monkeypatch):
     assert calls["manager"][1]["reserve_null_block"] is True
 
 
+def test_dsv4_pool_uses_runtime_context_without_legacy_getters(monkeypatch):
+    interfaces, patches, _ = _load_modules(monkeypatch)
+    module = _make_dsv4_module()
+    # SGLang 0.5.21+ omits the TP/PP getters from the distributed package.
+    distributed = types.ModuleType("sglang.srt.distributed")
+    monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
+    parallel = types.SimpleNamespace(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context",
+                        types.SimpleNamespace(get_parallel=lambda: parallel))
+
+    init = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", init)
+    monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache",
+                        lambda **kwargs: ([FakeTensor() for _ in range(kwargs["num_layers"])], []))
+    monkeypatch.setattr(patches, "_new_tp_scoped_kvcached_allocator", mock.Mock())
+    assert patches.DeepSeekV4KVPoolPatch().inject_dsv4_swa_pool(module)
+
+    pool = module.DeepSeekV4TokenToKVPool()
+    assert pool.swa_kv_pool._kvcached_managed is True
+    init.assert_called_once_with(tp_rank=0, world_size=1, pp_rank=0,
+                                 device="cuda:0", async_sched=True)
+
+
 def test_dsv4_pool_patch_leaves_unified_layout_runtime_owned(monkeypatch):
     _interfaces, patches, _torch_mock = _load_modules(monkeypatch)
     dsv4_module = _make_dsv4_module()

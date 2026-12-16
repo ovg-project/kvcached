@@ -137,6 +137,8 @@ class PrefillScheduleSnapshot:
                     req,
                     (
                         "extend_range",
+                        "extend_end",
+                        "lock",
                         "inflight_middle_chunks",
                         "lock_receipt",
                         "swa_uuid_for_lock",
@@ -149,16 +151,33 @@ class PrefillScheduleSnapshot:
         self.admitted = []
 
     def record_admission(self, req):
-        self.admitted.append((req.last_node, req.lock_receipt))
+        if hasattr(req, "lock"):
+            self.admitted.append((req.last_node, req.lock, True))
+        else:
+            self.admitted.append((req.last_node, req.lock_receipt, False))
 
     def rollback(self, running_batch):
-        for node, receipt in reversed(self.admitted):
-            if receipt is None:
+        for node, receipt, bound_lock in reversed(self.admitted):
+            if bound_lock:
+                self.scheduler.tree_cache.unlock(receipt)
+            elif receipt is None:
                 self.scheduler.tree_cache.dec_lock_ref(node)
             else:
                 self.scheduler.tree_cache.dec_lock_ref(node, receipt)
-        self.scheduler.waiting_queue = self.waiting
-        self.scheduler.chunked_req = self.chunk
+        if hasattr(self.scheduler, "chunked_reqs"):
+            from sglang.srt.managers.scheduler_components.request_list import move
+
+            # 1.0 owns requests in indexed lists. Only move those that left
+            # the queue, then restore the original order without replacing it.
+            waiting = self.scheduler.waiting_queue
+            move([req for req in self.waiting if req.owner_list is not waiting], waiting)
+            waiting.reorder(self.waiting)
+            chunks = self.scheduler.chunked_reqs
+            if self.chunk is not None and self.chunk.owner_list is not chunks:
+                move([self.chunk], chunks)
+        else:
+            self.scheduler.waiting_queue = self.waiting
+            self.scheduler.chunked_req = self.chunk
         for req, state in self.requests:
             _restore(req, state)
         running_batch.batch_is_full = False
