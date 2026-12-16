@@ -48,6 +48,9 @@ dependencies = [
 kvctl = "kvcached.cli.kvctl:main"
 kvtop = "kvcached.cli.kvtop:main"
 
+[project.entry-points."sglang.srt.platforms"]
+kvcached = "kvcached.integration.sglang.native_platform:activate"
+
 [project.urls]
 Homepage = "https://github.com/ovg-project/kvcached"
 Repository = "https://github.com/ovg-project/kvcached"
