@@ -338,15 +338,117 @@ def test_runner_ownership_context_restores_nested_calls_and_exceptions(monkeypat
     assert patches._dsv4_pool_context.get() == (False, None)
 
 
-@pytest.mark.parametrize("version", ["0.5.15", "0.5.19", "0.5.21"])
-def test_unaudited_version_does_not_take_over_dsv4_storage(monkeypatch, version):
+@pytest.mark.parametrize("version", ["0.5.20", "0.5.21", "1.0.0"])
+def test_dsv4_storage_uses_native_factory_capability(monkeypatch, version):
     _interfaces, patches, _torch_mock = _load_modules(monkeypatch)
     patch = patches.DeepSeekV4KVPoolPatch()
     monkeypatch.setattr(patch.version_manager, "detect_version", lambda _: version)
     module = _make_dsv4_module()
     original = module.DeepSeekV4TokenToKVPool
-    assert patch.apply(module) is False
-    assert module.DeepSeekV4TokenToKVPool is original
+    assert patch.apply(module)
+    assert module.DeepSeekV4TokenToKVPool is not original
+
+
+@pytest.mark.parametrize("mode", [
+    "v4", "v41", "request_window", "missing_geometry", "c2",
+    "window_target", "window_draft", "direct_swa_draft",
+])
+def test_dsv4_layout_geometry_matches_logical_padding(monkeypatch, mode):
+    interfaces, patches, _ = _load_modules(monkeypatch)
+    module = _make_dsv4_module()
+
+    def logical_pages(size, physical_width, logical_width):
+        return (size + logical_width + physical_width - 1) // physical_width
+
+    layout = types.SimpleNamespace(page_bytes=lambda width: width * 600)
+    module.KVLayout = types.SimpleNamespace(V4=layout)
+    if mode != "missing_geometry":
+        module._num_dsv4_physical_kv_pages = logical_pages
+    LayoutPool = module.DeepSeekV4SingleKVPool
+    native_init = LayoutPool.__init__
+
+    def init_layout(self, *args, global_page_size, kv_layout, **kwargs):
+        self.global_page_size = global_page_size
+        self.kv_layout = kv_layout
+        native_init(self, *args, **kwargs)
+
+    LayoutPool.__init__ = init_layout
+    LayoutPool.get_bytes_per_token = lambda self: 584
+    native_top = module.DeepSeekV4TokenToKVPool
+
+    def make_pool(self, *, size, page_size, dtype, layer_num, device,
+                  enable_memory_saver, global_page_size, cls=LayoutPool,
+                  kv_layout=layout):
+        return cls(size, page_size, dtype, self.qk_nope_head_dim, self.qk_rope_head_dim,
+                   layer_num, device, enable_memory_saver,
+                   global_page_size=global_page_size, kv_layout=kv_layout)
+
+    native_top._make_kv_pool = make_pool
+    allocations = []
+    manager = mock.Mock()
+    monkeypatch.setattr(interfaces, "PAGE_SIZE", 64 * 1024)
+    monkeypatch.setattr(interfaces, "init_kvcached", lambda **_: None)
+    monkeypatch.setattr(patches, "_resolve_sglang_parallel_context", lambda: (0, 1, 0))
+
+    def allocate(**kwargs):
+        allocations.append(kwargs)
+        return [FakeTensor(200)], []
+
+    monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache", allocate)
+    monkeypatch.setattr(patches, "_new_tp_scoped_kvcached_allocator", lambda *a, **kw: manager)
+    patch = patches.DeepSeekV4KVPoolPatch()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda _: "1.0.0")
+    assert patch.apply(module) is (mode != "missing_geometry")
+    if mode == "missing_geometry":
+        assert module.DeepSeekV4TokenToKVPool is native_top
+        return
+
+    top_cls = module.DeepSeekV4TokenToKVPool
+    top_cls.needs_paged_swa_allocator = mode != "request_window"
+    top_cls.compression_ratios = (0, 2, 4) if mode == "c2" else (0, 4, 128)
+    if mode in ("window_target", "window_draft", "direct_swa_draft"):
+        pool = top_cls.__new__(top_cls)
+        pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
+        pool._kvcached_dsv4_native_reason = None
+        target = types.SimpleNamespace(swa_kv_pool=None, request_window=object())
+        shared = types.SimpleNamespace(get_kvcache=lambda: target, page_size=256, size_full=8192)
+        if mode == "window_target":
+            pool.swa_kv_pool = None  # Set before the native window's state factory runs.
+        elif mode == "direct_swa_draft":
+            target.request_window = None
+            target.swa_kv_pool = types.SimpleNamespace(size=512, page_size=64)
+        ctx = (False, None) if mode == "window_target" else (True, shared)
+        token = patches._dsv4_pool_context.set(ctx)
+        try:
+            result = pool._make_kv_pool(
+                size=512, page_size=64 if mode == "direct_swa_draft" else 256,
+                global_page_size=256, dtype=object(), layer_num=1, device="cuda:0",
+                enable_memory_saver=False, kv_layout=layout,
+            )
+        finally:
+            patches._dsv4_pool_context.reset(token)
+        assert type(result) is LayoutPool
+        assert not allocations
+        return
+    pool = top_cls()
+    pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
+    compressed = pool._make_kv_pool(
+        size=2048, page_size=2, global_page_size=256, dtype=object(),
+        layer_num=1, device="cuda:0", enable_memory_saver=False,
+        kv_layout=object() if mode == "v41" else layout,
+    )
+    if mode != "v4":
+        assert not hasattr(compressed, "_kvcached_dsv4_backing")
+        return
+    # With the reserved logical page, the highest valid native row is 1151.
+    # The old calculation would reserve only 1025 physical rows.
+    assert allocations[-1]["num_pages"] == 1152
+    assert allocations[-1]["bytes_per_page"] == 1200
+    backing = compressed._kvcached_dsv4_backing
+    assert backing.acquire({1151})
+    assert backing._span(1151)[-1] < (1152 * 1200 + 65535) // 65536
+    with pytest.raises(ValueError, match="outside"):
+        backing.acquire({1152})
 
 
 def test_runner_connects_constructed_outer_allocator_to_managed_decode_gate(monkeypatch):
