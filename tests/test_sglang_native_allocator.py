@@ -1,0 +1,433 @@
+# SPDX-FileCopyrightText: Copyright contributors to the kvcached project
+# SPDX-License-Identifier: Apache-2.0
+"""SGLang 1.0.0 native page allocation over elastic backing.
+
+The fake native allocator follows SGLang 1.0.0's PagedTokenToKVPoolAllocator:
+allocations take the head of ``free_pages``, ``need_sort`` stages freed pages
+until a merge sorts them back, and every free returns through
+``_release_page_ids``. It returns page IDs instead of token indices.
+"""
+
+import sys
+import types
+from typing import Any, List, Optional
+
+import pytest
+
+from kvcached.integration.sglang import native_allocator
+from kvcached.integration.sglang.patches import _sglang_batch_allocation_zone
+from kvcached.utils import KVCachePoolExhausted
+
+PAGE = 4
+
+
+class Pages(list):
+    """Enough of a 1-D int64 tensor for the allocator."""
+
+    reads = 0  # tolist() calls, each a host sync on a real GPU tensor
+
+    def __getitem__(self, item: Any) -> Any:
+        value = super().__getitem__(item)
+        return Pages(value) if isinstance(item, slice) else value
+
+    def tolist(self) -> List[int]:
+        Pages.reads += 1
+        return list(self)
+
+    def numel(self) -> int:
+        return len(self)
+
+    def new_empty(self, size: int) -> "Pages":
+        assert size == 0
+        return Pages()
+
+
+def _new_pages(seq_lens: List[int], prefix_lens: Optional[List[int]] = None,
+               decode: bool = False) -> int:
+    if decode:
+        return sum((length - 1) % PAGE == 0 for length in seq_lens)
+    assert prefix_lens is not None
+    return sum(-(-end // PAGE) - -(-start // PAGE) for start, end in zip(prefix_lens, seq_lens))
+
+
+@pytest.fixture(autouse=True)
+def sglang_utils(monkeypatch):
+    utils: Any = types.ModuleType("sglang.srt.mem_cache.utils")
+    utils.get_num_new_pages = lambda seq_lens, page_size, prefix_lens=None, decode=False: (
+        _new_pages(seq_lens, prefix_lens, decode))
+    for name in ("sglang", "sglang.srt", "sglang.srt.mem_cache"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.utils", utils)
+    monkeypatch.setattr(native_allocator, "_page_ids_tensor", lambda ids, device: Pages(ids))
+    Pages.reads = 0
+
+
+class NativePaged:
+    free_pages: Pages
+    staged: List[int]
+
+    def __init__(self, size, page_size, dtype, device, kvcache, need_sort):
+        self.size = size
+        self.page_size = page_size
+        self.device = device
+        self.num_pages = size // page_size
+        self.need_sort = need_sort
+        self.evictions: List[int] = []
+        self.clear()
+
+    def available_size(self):
+        return (len(self.free_pages) + len(self.staged)) * self.page_size
+
+    def merge_and_sort_free(self):
+        if self.staged:
+            self.free_pages = Pages(sorted([*self.free_pages, *self.staged]))
+            self.staged = []
+
+    def _take(self, count):
+        taken, self.free_pages = self.free_pages[:count], self.free_pages[count:]
+        return list(taken)
+
+    def alloc(self, need_size):
+        count = need_size // self.page_size
+        if count > len(self.free_pages):
+            self.merge_and_sort_free()
+        if count > len(self.free_pages):
+            return None
+        return self._take(count)
+
+    def alloc_extend(self, prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu,
+                     last_loc, extend_num_tokens, num_new_pages=None):
+        bound = extend_num_tokens // self.page_size + len(prefix_lens) + 1
+        if bound > len(self.free_pages):
+            self.merge_and_sort_free()
+        if num_new_pages is None:
+            num_new_pages = _new_pages(seq_lens_cpu, prefix_lens_cpu)
+        if num_new_pages > len(self.free_pages):
+            return None
+        return self._take(num_new_pages)
+
+    def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc):
+        if len(seq_lens) > len(self.free_pages):
+            self.merge_and_sort_free()
+        count = _new_pages(seq_lens_cpu, decode=True)
+        if count > len(self.free_pages):
+            return None
+        return self._take(count)
+
+    def evict_to_free_tokens(self, tree_cache, num_tokens):
+        self.evictions.append(num_tokens)
+
+    def check_decode_capacity(self, *, num_tokens, tree_cache, requests=None, spec_algorithm=None):
+        self.evict_to_free_tokens(tree_cache, num_tokens)
+        return self.available_size() >= num_tokens
+
+    def free_page_ids(self, page_ids):
+        self._release_page_ids(Pages(page_ids))
+
+    def _release_page_ids(self, *page_ids):
+        released = [page for ids in page_ids for page in ids]
+        if self.need_sort:
+            self.staged.extend(released)
+        else:
+            self.free_pages = Pages([*released, *self.free_pages])
+
+    def clear(self):
+        self.free_pages = Pages(range(1, self.num_pages + 1))
+        self.staged = []
+
+
+class Manager:
+    """Block IDs are native page IDs; ``budget`` is the physical headroom."""
+
+    def __init__(self, budget, num_pages):
+        self.budget = budget
+        self.num_pages = num_pages
+        self.live: set = set()
+        self.clears = 0
+
+    def alloc(self, count):
+        if count > self.available_size():
+            return None
+        ids = [page for page in range(1, self.num_pages + 1) if page not in self.live][:count]
+        self.live.update(ids)
+        return ids
+
+    def free(self, ids):
+        assert set(ids) <= self.live, "page freed without backing"
+        self.live.difference_update(ids)
+
+    def available_size(self):
+        return min(self.budget, self.num_pages) - len(self.live)
+
+    def clear(self):
+        self.live.clear()
+        self.clears += 1
+
+
+
+class Pool:
+    allocation_label = None
+
+    def __init__(self, size, budget):
+        self.size = size
+        self.kvcached_allocator = Manager(budget, size // PAGE)
+
+
+class Fallback:
+    def __init__(self, *args):
+        self.args = args
+
+
+def make(budget=100, size=16 * PAGE, need_sort=False, eligible=True):
+    cls = native_allocator.build_native_paged_allocator_cls(
+        NativePaged, lambda: Fallback, lambda size, kvcache: eligible)
+    pool = Pool(size, budget)
+    return cls(size, page_size=PAGE, dtype=None, device="cuda", kvcache=pool,
+               need_sort=need_sort), pool.kvcached_allocator
+
+
+def extend(allocator, prefix_lens, seq_lens):
+    extend_tokens = sum(end - start for start, end in zip(prefix_lens, seq_lens))
+    return allocator.alloc_extend(prefix_lens, prefix_lens, seq_lens, seq_lens,
+                                  None, extend_tokens)
+
+
+def test_native_free_list_starts_empty_and_grows_by_mapped_pages():
+    allocator, manager = make()
+    assert list(allocator.free_pages) == []
+    assert manager.live == set()
+
+    assert extend(allocator, [0, 0], [5, 3]) == [1, 2, 3]
+    # kvcached supplies exactly the shortfall.
+    assert manager.live == {1, 2, 3}
+    assert list(allocator.free_pages) == []
+    assert Pages.reads == 0
+
+
+def test_freed_pages_go_back_to_kvcached():
+    allocator, manager = make()
+    assert allocator.alloc(4 * PAGE) == [1, 2, 3, 4]
+    allocator.free_page_ids([2, 1])
+    assert list(allocator.free_pages) == []
+    assert manager.live == {3, 4}
+    # kvcached chooses the IDs SGLang reuses.
+    assert allocator.alloc(2 * PAGE) == [1, 2]
+    assert manager.live == {1, 2, 3, 4}
+
+
+def test_sorted_pool_keeps_the_elastic_allocator():
+    # PD stages freed pages behind a reuse guard this slice does not keep.
+    allocator, _ = make(need_sort=True)
+    assert isinstance(allocator, Fallback)
+    assert allocator.args[-1] is True
+
+
+def test_supply_miss_leaves_the_native_free_list_untouched():
+    allocator, manager = make(budget=2)
+    assert extend(allocator, [0], [3 * PAGE]) is None
+    assert list(allocator.free_pages) == []
+    assert manager.live == set()
+
+    with _sglang_batch_allocation_zone():
+        with pytest.raises(KVCachePoolExhausted):
+            extend(allocator, [0], [3 * PAGE])
+    assert manager.live == set()
+
+
+def test_available_size_counts_native_free_pages_and_supply():
+    allocator, _ = make(budget=3)
+    assert allocator.available_size() == 3 * PAGE
+    allocator.alloc(PAGE)
+    assert allocator.available_size() == 2 * PAGE
+    allocator, _ = make(budget=100)
+    assert allocator.available_size() == 16 * PAGE
+
+
+def test_decode_gate_supplies_the_pages_decode_takes():
+    allocator, manager = make(budget=6)
+    extend(allocator, [0, 0, 0, 0], [PAGE] * 4)
+    assert manager.live == {1, 2, 3, 4}
+
+    assert allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert manager.live == {1, 2, 3, 4, 5, 6}
+    lens = [PAGE + 1] * 2
+    assert allocator.alloc_decode(lens, lens, None) == [5, 6]
+
+
+@pytest.fixture
+def demand_round():
+    from kvcached.integration.sglang import patches
+
+    patches._SGLANG_DEMAND.open = True
+    patches._SGLANG_DEMAND.need = None
+    yield patches._SGLANG_DEMAND
+    patches._SGLANG_DEMAND.open = False
+    patches._SGLANG_DEMAND.need = None
+
+
+def test_decode_gate_fails_when_supply_misses(demand_round):
+    allocator, manager = make(budget=1)
+    assert not allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert manager.live == set()
+    assert demand_round.need == 2
+
+
+def test_decode_gate_fails_when_the_budget_overstates_supply(monkeypatch, demand_round):
+    # A budget round can count pages the manager no longer has: the native
+    # gate passes and the supply itself misses.
+    allocator, manager = make(budget=1)
+    monkeypatch.setattr(native_allocator, "_sglang_budget_available", lambda manager: 100)
+    assert not allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert manager.live == set()
+    assert demand_round.need == 2
+
+
+def test_clear_returns_every_page():
+    allocator, manager = make()
+    extend(allocator, [0], [2 * PAGE])
+    allocator.clear()
+    assert manager.clears == 1
+    assert manager.live == set()
+    assert list(allocator.free_pages) == []
+    assert extend(allocator, [0], [PAGE]) == [1]
+
+
+def test_ineligible_pool_keeps_the_elastic_allocator():
+    allocator, _ = make(eligible=False)
+    assert isinstance(allocator, Fallback)
+    assert allocator.args[0] == 16 * PAGE
+
+
+class Standalone:
+    allocation_label = None
+    kvcached_allocator = object()
+    size = 64
+
+
+class Subclass(Standalone):
+    pass
+
+
+@pytest.mark.parametrize("kvcache,size,world,expected", [
+    (Standalone(), 64, 1, True),
+    (Standalone(), 64, 2, False),
+    (Standalone(), 128, 1, False),  # HiSparse widens the logical size.
+    (Subclass(), 64, 1, False),     # QSA and other specialized pools.
+    (types.SimpleNamespace(allocation_label="SWA", kvcached_allocator=object(), size=64), 64, 1, False),
+])
+def test_eligibility(kvcache, size, world, expected):
+    assert native_allocator.native_backing_eligible(size, kvcache, Standalone, world) is expected
+
+
+def test_zero_layer_pool_is_not_eligible():
+    pool = Standalone()
+    pool.kvcached_allocator = None
+    assert not native_allocator.native_backing_eligible(64, pool, Standalone, 1)
+
+
+@pytest.fixture
+def platform_module(monkeypatch):
+    cuda: Any = types.ModuleType("sglang.srt.platforms.cuda")
+    cuda.CudaSRTPlatform = type("CudaSRTPlatform", (), {})
+    rocm: Any = types.ModuleType("sglang.srt.platforms.rocm")
+    rocm.RocmSRTPlatform = type("RocmSRTPlatform", (), {})
+    sail: Any = types.ModuleType("sglang.srt.platforms.sail")
+    sail.is_sail_available = lambda: False
+    monkeypatch.setitem(sys.modules, "sglang.srt.platforms", types.ModuleType("sglang.srt.platforms"))
+    monkeypatch.setitem(sys.modules, "sglang.srt.platforms.cuda", cuda)
+    monkeypatch.setitem(sys.modules, "sglang.srt.platforms.rocm", rocm)
+    monkeypatch.setitem(sys.modules, "sglang.srt.platforms.sail", sail)
+    monkeypatch.delitem(sys.modules, "kvcached.integration.sglang.native_platform", raising=False)
+    import kvcached.integration.sglang.native_platform as module
+    from kvcached.integration.version_utils import VersionManager
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda name: "1.0.0")
+    torch: Any = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True),
+                                       version=types.SimpleNamespace(hip=None))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    monkeypatch.delenv("SGLANG_USE_CPU_ENGINE", raising=False)
+    return module
+
+
+def test_platform_activates_only_for_kvcached_on_sglang_1_0(platform_module, monkeypatch):
+    assert platform_module.activate() == (
+        "kvcached.integration.sglang.native_platform.KVCachedCudaPlatform")
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "false")
+    assert platform_module.activate() is None
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+
+    from kvcached.integration.version_utils import VersionManager
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda name: "0.5.23")
+    assert platform_module.activate() is None
+
+
+def test_platform_extends_rocm_on_hip(platform_module):
+    sys.modules["torch"].version.hip = "6.4"
+    assert platform_module.activate() == (
+        "kvcached.integration.sglang.native_platform.KVCachedRocmPlatform")
+
+
+def test_platform_serves_the_allocator_hook_on_both_gpus(platform_module, monkeypatch):
+    monkeypatch.setattr(platform_module, "native_paged_allocator_cls", lambda: "native")
+    for name, base in (("KVCachedCudaPlatform", "CudaSRTPlatform"),
+                       ("KVCachedRocmPlatform", "RocmSRTPlatform")):
+        cls = getattr(platform_module, name)
+        assert base in [klass.__name__ for klass in cls.__mro__]
+        assert cls().get_paged_allocator_cls() == "native"
+
+
+@pytest.mark.parametrize("override", ["cpu_engine", "sail"])
+def test_platform_stays_default_where_sglang_picks_another_platform(
+        platform_module, monkeypatch, override):
+    if override == "cpu_engine":
+        monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
+    else:
+        monkeypatch.setattr(sys.modules["sglang.srt.platforms.sail"], "is_sail_available", lambda: True)
+    assert platform_module.activate() is None
+
+
+def test_platform_stays_default_without_a_gpu(platform_module, monkeypatch):
+    monkeypatch.setattr(sys.modules["torch"].cuda, "is_available", lambda: False)
+    assert platform_module.activate() is None
+
+
+def test_prefill_miss_returns_the_batch_and_the_retry_runs(monkeypatch):
+    """Through the scheduler: a supply miss in alloc_for_extend sends the
+    batch back to the queue with nothing taken, and once pages are free the
+    next round runs it."""
+    from test_sglang_capacity_miss import FakeManager, FakeReq, Pipeline, _dec_calls
+
+    from kvcached.integration.sglang import patches
+
+    monkeypatch.setattr(patches, "_is_supported_gpu_device", lambda device: True)
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    cls = native_allocator.build_native_paged_allocator_cls(
+        NativePaged, lambda: Fallback, lambda size, kvcache: True)
+    manager = FakeManager(2)
+    pool = types.SimpleNamespace(kvcached_allocator=manager, size=16)
+    allocator = cls(16, page_size=1, dtype=None, device="cuda", kvcache=pool, need_sort=False)
+    pipeline = Pipeline(monkeypatch, rows=4, mamba_slots=None, tokens=0,
+                        token_allocator=(allocator, manager))
+    assert pipeline.applied == (True, True)
+    reqs = [FakeReq("a"), FakeReq("b")]
+    pipeline.enqueue(*reqs)
+    before = pipeline.free_state()
+
+    # The batch needs 4 pages and kvcached can supply 2.
+    assert pipeline.round() == (None, pipeline.running_batch)
+    assert pipeline.free_state() == before
+    assert manager.alloc_calls == [4]
+    assert list(allocator.free_pages) == []
+    assert pipeline.scheduler.waiting_queue == reqs
+    assert [call[1] for call in _dec_calls(pipeline.tree_cache)] == ["node-a", "node-b"]
+    assert pipeline.tree_cache.printed == 0
+
+    manager.free_ids = list(range(1, 17))
+    batch, _ = pipeline.round()
+    assert [req.rid for req in batch.reqs] == ["a"]
+    assert reqs[0].kv.holds_kv
+    assert pipeline.scheduler.waiting_queue == [reqs[1]]
+    assert manager.free_ids == list(range(5, 17))
+    assert list(allocator.free_pages) == []

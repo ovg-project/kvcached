@@ -432,3 +432,62 @@ def test_configure_guard_does_not_hide_runtime_context_failure(monkeypatch):
     assert SGLangVirtualKVCapacityPatch().patch_configure(module)
     with pytest.raises(RuntimeError, match="runtime context not initialized"):
         module.KVCacheConfigurator().configure(pre_model_load_memory=7)
+
+
+class _ForeignPagedAllocator:
+    pass
+
+
+def _platform(hook):
+    return type("VendorPlatform", (), {"get_paged_allocator_cls": hook})()
+
+
+def _raise_not_implemented(self):
+    raise NotImplementedError
+
+
+def _native_allocator_cls():
+    from kvcached.integration.sglang.native_allocator import (
+        build_native_paged_allocator_cls,
+    )
+
+    return build_native_paged_allocator_cls(
+        _ForeignPagedAllocator, lambda: _ForeignPagedAllocator, lambda size, kvcache: True)
+
+
+def _guarded_configure(monkeypatch, platform):
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    module = _make_kv_cache_configurator_module()
+    module.get_memory = lambda: types.SimpleNamespace(enable_unified_memory=False)
+    module.KVCacheConfigurator.configure = lambda owner, **kwargs: "configured"
+    if platform is not None:
+        module.current_platform = platform
+    assert SGLangVirtualKVCapacityPatch().patch_configure(module)
+    return module.KVCacheConfigurator()
+
+
+def test_configure_rejects_a_platform_paged_allocator(monkeypatch):
+    # SGLang would build this class instead of the elastic allocator, over a
+    # pool that maps pages on demand.
+    owner = _guarded_configure(
+        monkeypatch, _platform(lambda self: _ForeignPagedAllocator))
+    with pytest.raises(RuntimeError, match="VendorPlatform.*_ForeignPagedAllocator"):
+        owner.configure(pre_model_load_memory=7)
+
+
+@pytest.mark.parametrize("platform", [
+    None,                                          # SGLang without platforms
+    _platform(lambda self: None),                  # 1.0.0 in-tree default
+    _platform(_raise_not_implemented),             # 0.5.20 base hook
+    _platform(lambda self: _native_allocator_cls()),  # kvcached's own platform
+])
+def test_configure_accepts_allocators_kvcached_backs(monkeypatch, platform):
+    owner = _guarded_configure(monkeypatch, platform)
+    assert owner.configure(pre_model_load_memory=7) == "configured"
+
+
+def test_configure_leaves_a_platform_allocator_alone_without_kvcached(monkeypatch):
+    owner = _guarded_configure(
+        monkeypatch, _platform(lambda self: _ForeignPagedAllocator))
+    monkeypatch.setenv("ENABLE_KVCACHED", "false")
+    assert owner.configure(pre_model_load_memory=7) == "configured"

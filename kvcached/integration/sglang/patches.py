@@ -1236,6 +1236,37 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
         return True
 
 
+def _reject_foreign_paged_allocator(platform: Any) -> None:
+    """Refuse a platform's own paged allocator over kvcached pools.
+
+    SGLang builds the paged allocator from ``get_paged_allocator_cls()`` when
+    the platform returns a class, which bypasses the elastic allocator. The
+    pool still maps pages on demand, so that allocator would hand out IDs
+    with no physical page behind them. Only kvcached's native allocator may
+    come from the hook. Before 1.0.0 the base hook raises NotImplementedError.
+    """
+    getter = getattr(platform, "get_paged_allocator_cls", None)
+    if getter is None:
+        return
+    try:
+        allocator_cls = getter()
+    except NotImplementedError:
+        return
+    if allocator_cls is None:
+        return
+    from kvcached.integration.sglang.native_allocator import NativeBackedPagedAllocatorMixin
+
+    if isinstance(allocator_cls, type) and issubclass(
+            allocator_cls, NativeBackedPagedAllocatorMixin):
+        return
+    name = getattr(allocator_cls, "__qualname__", repr(allocator_cls))
+    raise RuntimeError(
+        f"SGLang platform {type(platform).__name__} supplies its own paged "
+        f"allocator ({name}), which cannot allocate from kvcached pools; "
+        "disable kvcached or use a platform that keeps SGLang's paged allocator"
+    )
+
+
 class SGLangVirtualKVCapacityPatch(_SGLangVirtualKVCapacityPatchBase):
     target_module = "sglang.srt.mem_cache.kv_cache_configurator"
     target_class = "KVCacheConfigurator"
@@ -1271,6 +1302,8 @@ class SGLangVirtualKVCapacityPatch(_SGLangVirtualKVCapacityPatchBase):
                         "SGLang unified memory is not supported with kvcached "
                         "elastic pools; disable --enable-unified-memory"
                     )
+                _reject_foreign_paged_allocator(
+                    getattr(target_module, "current_platform", None))
             return original(owner, *args, **kwargs)
 
         self._mark_as_patched(configure, "elastic_pool_modes")
