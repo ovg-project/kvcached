@@ -150,6 +150,57 @@ def test_virtual_capacity_preserves_mamba_reservation(monkeypatch):
     assert configurator._profile_available_bytes(3) == expected
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "null"])
+def test_native_pd_mamba_uses_physical_headroom_on_shared_gpu(monkeypatch, legacy, mode):
+    mib = 1024**2
+    gib = 1024 * mib
+    total, peer, reserved = 24 * gib, 12 * gib, 8 * gib
+    fraction = 0.9
+    _install_fake_torch(monkeypatch, total, reserved)
+    monkeypatch.setattr(sys.modules["torch"].cuda, "mem_get_info",
+                        lambda device: (total - peer - reserved, total), raising=False)
+
+    patch: SGLangLegacyVirtualKVCapacityPatch | SGLangVirtualKVCapacityPatch
+    if legacy:
+        monkeypatch.delitem(sys.modules, "sglang.srt.runtime_context", raising=False)
+        config = types.ModuleType("sglang.srt.server_args")
+        setattr(config, "get_global_server_args",
+                lambda: types.SimpleNamespace(disaggregation_mode=mode))
+        monkeypatch.setitem(sys.modules, config.__name__, config)
+        module = _make_model_runner_module()
+        owner = module.ModelRunner()
+        owner.mem_fraction_static = fraction
+        patch = SGLangLegacyVirtualKVCapacityPatch()
+    else:
+        _install_fake_runtime_context(monkeypatch, fraction)
+        context = sys.modules["sglang.srt.runtime_context"]
+        setattr(context, "get_disagg", lambda: types.SimpleNamespace(disaggregation_mode=mode))
+        module = _make_kv_cache_configurator_module()
+        owner = module.KVCacheConfigurator()
+        patch = SGLangVirtualKVCapacityPatch()
+
+    owner.mambaish_config = object()
+    allocated_mib: list[int] = []
+
+    def size_mamba(available_gib):
+        slots = math.floor(available_gib * (gib // mib) * 0.9 / 1.9)
+        allocated_mib.append(slots)
+        return available_gib - slots * mib / gib
+
+    if legacy:
+        owner.handle_max_mamba_cache = size_mamba
+    else:
+        owner._handle_max_mamba_cache = size_mamba
+
+    assert patch.patch_profile_available_bytes(module)
+    attention_bytes = owner._profile_available_bytes(12)
+
+    expected_mamba_mib = 6596 if mode == "null" else 1358
+    assert allocated_mib == [expected_mamba_mib]
+    assert attention_bytes == math.ceil(total * fraction) - reserved - expected_mamba_mib * mib
+
+
 def test_virtual_capacity_rejects_post_capture_sizing(monkeypatch):
     total_memory = 80 * 1024**3
     reserved_memory = 10 * 1024**3

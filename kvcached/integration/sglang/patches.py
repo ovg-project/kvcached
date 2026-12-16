@@ -1170,6 +1170,9 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
 
             import torch
 
+            native_mamba = (
+                owner.mambaish_config is not None and _sglang_pd_mamba_uses_native_storage()
+            )
             query_error = None
             try:
                 total_memory = int(
@@ -1186,17 +1189,36 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
                     torch.cuda.memory_reserved(owner.gpu_id)
                 )
                 local_available_bytes = logical_budget - process_local_reserved
+                local_mamba_bytes = local_available_bytes
+                if native_mamba:
+                    # PD creates a dense Mamba pool up front. Size it using
+                    # driver-free memory and SGLang's startup reservations.
+                    free_memory, _ = torch.cuda.mem_get_info(owner.gpu_id)
+                    reserved_gib = pre_model_load_memory * (1 - mem_fraction_static)
+                    mm_reservation = getattr(target_module, "mm_runtime_reservation_gb", None)
+                    if mm_reservation is not None:
+                        reserved_gib += mm_reservation(
+                            is_multimodal=owner.model_config.is_multimodal,
+                            mm_feature_transport=target_module.get_mm().mm_feature_transport,
+                        )
+                    local_mamba_bytes = int(free_memory) - math.ceil(reserved_gib * BYTES_PER_GB)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 query_error = exc
                 total_memory = 0
                 logical_budget = 0
                 process_local_reserved = 0
                 local_available_bytes = _CAPACITY_QUERY_FAILED
+                local_mamba_bytes = _CAPACITY_QUERY_FAILED
 
             try:
                 available_bytes = _reduce_sglang_world_min_bytes(
                     torch, local_available_bytes
                 )
+                mamba_budget_bytes = available_bytes
+                if native_mamba and available_bytes != _CAPACITY_QUERY_FAILED:
+                    mamba_budget_bytes = min(
+                        available_bytes, _reduce_sglang_world_min_bytes(torch, local_mamba_bytes)
+                    )
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 logger.warning(
                     "Unable to synchronize SGLang virtual KV capacity; "
@@ -1214,10 +1236,12 @@ class _SGLangVirtualKVCapacityPatchBase(VersionAwarePatch, BasePatch):
                 return original_profile(owner, pre_model_load_memory)
 
             if owner.mambaish_config is not None:
-                available_gib = available_bytes / BYTES_PER_GB
-                available_bytes = int(
-                    self._handle_max_mamba_cache(owner, available_gib) * BYTES_PER_GB
+                remaining_bytes = int(
+                    self._handle_max_mamba_cache(owner, mamba_budget_bytes / BYTES_PER_GB)
+                    * BYTES_PER_GB
                 )
+                # Deduct the Mamba allocation from the logical attention KV budget.
+                available_bytes -= mamba_budget_bytes - remaining_bytes
 
             logger.info(
                 "Using kvcached process-local KV capacity for SGLang: "
