@@ -3542,6 +3542,23 @@ def _resolve_sglang_parallel_context() -> tuple[int, int, int]:
     return 0, 1, 0
 
 
+def _sglang_parallel_sizes() -> tuple[int, int]:
+    """Return the TP and PP group sizes, or raise if neither source is ready."""
+    try:
+        from sglang.srt.distributed import (
+            get_pipeline_model_parallel_world_size,
+            get_tensor_model_parallel_world_size,
+        )
+
+        return int(get_tensor_model_parallel_world_size()), int(get_pipeline_model_parallel_world_size())
+    except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
+        # Since 0.5.21 the package no longer exports these deprecated getters.
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        return int(parallel.tp_size), int(parallel.pp_size)
+
+
 def _dsv4_native_backing_reason() -> Optional[str]:
     if not enable_kvcached():
         return "KVCached is disabled"
@@ -3549,13 +3566,7 @@ def _dsv4_native_backing_reason() -> Optional[str]:
         return "KVCACHED_CONTIGUOUS_LAYOUT is enabled"
 
     try:
-        from sglang.srt.distributed import (
-            get_pipeline_model_parallel_world_size,
-            get_tensor_model_parallel_world_size,
-        )
-
-        tp_size = int(get_tensor_model_parallel_world_size())
-        pp_size = int(get_pipeline_model_parallel_world_size())
+        tp_size, pp_size = _sglang_parallel_sizes()
     except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
         return "TP/PP groups are unavailable"
     if tp_size == 1 and pp_size == 1:
@@ -3769,11 +3780,9 @@ class DeepSeekV4KVPoolPatch(VersionAwarePatch, BasePatch):
 
             num_pages = pool_num_pages(self)
             tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
-            from sglang.srt.distributed import get_pipeline_model_parallel_world_size
-
             release_policy = (
                 {"defer_physical_release": True}
-                if get_pipeline_model_parallel_world_size() > 1 else {}
+                if _sglang_parallel_sizes()[1] > 1 else {}
             )
             kvi.init_kvcached(
                 tp_rank=tp_rank,

@@ -160,13 +160,16 @@ def test_backend_exception_poisoning_preserves_native_rollback(request_module):
         pool.alloc_rows(1)
 
 
-def test_new_row_callback_is_rejected_before_preflight(request_module):
+def test_preflight_skips_row_callback_registered_after_binding(request_module):
+    # SGLang 1.0.0 registers its reset hook after building every target pool.
     pool, owner, _ = bind(request_module)
     calls: list[Any] = []
     pool._on_alloc_rows = calls.append
-    with pytest.raises(RuntimeError, match="row callbacks"):
-        owner.reserve(owner.admission_rows)
+    assert owner.reserve(owner.admission_rows) == 1
     assert not calls and pool.free_slots == list(range(1, 9))
+    assert pool._on_alloc_rows == calls.append
+    rows = pool.alloc_rows(1)
+    assert calls == [rows]
 
 
 def single_rank_scheduler(module, pool, queue, *, pending=0, accept=lambda req: True):
