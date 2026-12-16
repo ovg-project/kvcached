@@ -71,6 +71,7 @@ def test_allocatable_block_capacity_uses_actual_page_ids(tmp_path):
     )
     try:
         assert allocator.allocatable_page_ids(1, [1, 0, 1, -1, 2]) == [0, 1]
+        assert allocator.allocatable_page_snapshot() == ([0, 1], 0)
         assert allocator.get_allocatable_block_capacity(6 * mib, 0) == 0
         assert allocator.get_allocatable_block_capacity(6 * mib, 1) == 2
         assert allocator.get_allocatable_block_capacity(6 * mib, 2) == 3

@@ -160,13 +160,16 @@ def test_backend_exception_poisoning_preserves_native_rollback(request_module):
         pool.alloc_rows(1)
 
 
-def test_new_row_callback_is_rejected_before_preflight(request_module):
+def test_preflight_skips_row_callback_registered_after_binding(request_module):
+    # SGLang 1.0.0 registers its reset hook after building every target pool.
     pool, owner, _ = bind(request_module)
     calls: list[Any] = []
     pool._on_alloc_rows = calls.append
-    with pytest.raises(RuntimeError, match="row callbacks"):
-        owner.reserve(owner.admission_rows)
+    assert owner.reserve(owner.admission_rows) == 1
     assert not calls and pool.free_slots == list(range(1, 9))
+    assert pool._on_alloc_rows == calls.append
+    rows = pool.alloc_rows(1)
+    assert calls == [rows]
 
 
 def single_rank_scheduler(module, pool, queue, *, pending=0, accept=lambda req: True):
@@ -207,6 +210,48 @@ def single_rank_scheduler(module, pool, queue, *, pending=0, accept=lambda req: 
 def requests(count, width=1):
     beam = SimpleNamespace(beam_width=width) if width > 1 else None
     return [SimpleNamespace(rid=str(i), beam_group=beam, req_pool_idx=None) for i in range(count)]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("style", ["held", "admitted", "positional"])
+def test_prefill_forwards_row_budget_without_double_counting(request_module, monkeypatch, managed, style):
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace(
+        get_parallel=lambda: SimpleNamespace(tp_size=1, pp_size=1)))
+    pool = NativeRows()
+    if managed:
+        pool, owner, _ = bind(request_module)
+        owner.reserve(1)
+    held, = pool.alloc_rows(1)
+    chunk = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=held))
+    admitted = [chunk]
+
+    class Scheduler:
+        req_to_token_pool = pool
+        pp_group = object()  # 0.5.21+ publishes topology through get_parallel().
+        running_batch = object()
+        waiting_queue: list[Any] = []
+        chunked_req = chunk
+        beam_coordinator = SimpleNamespace(pending_member_rows=lambda batch: 0)
+
+        def get_num_allocatable_reqs(self, running_bs, beam_width=None, running_batch=None,
+                                     num_held_rows=0, admitted_reqs=()):
+            assert running_batch is self.running_batch and running_bs == 0 and beam_width is None
+            if style != "held":
+                assert admitted_reqs is admitted
+            return self.req_to_token_pool.available_size() + num_held_rows
+
+        def _get_new_batch_prefill_raw(self, delay, running_batch):
+            if style == "positional":
+                return self.get_num_allocatable_reqs(0, None, running_batch, 1, admitted)
+            # 0.5.23 passes held rows. 1.0.0 also passes the admitted beam leaders.
+            extra = {} if style == "held" else {"admitted_reqs": admitted}
+            return self.get_num_allocatable_reqs(
+                0, None, running_batch=running_batch, num_held_rows=1, **extra)
+
+    assert request_module.install_request_admission(Scheduler)
+    scheduler = Scheduler()
+    assert scheduler._get_new_batch_prefill_raw(None, scheduler.running_batch) == pool.size
+    assert request_module.request_admission_context.get() is None
 
 
 def test_tp1_pipeline_preserves_distributed_row_reservation(request_module, monkeypatch):

@@ -67,15 +67,22 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
         vllm_sleep_mode=sleep_cfg_dict.get("vllm_sleep_mode", SleepConfig.vllm_sleep_mode),
         vllm_sleep_timeout_seconds=sleep_cfg_dict.get(
             "vllm_sleep_timeout_seconds", SleepConfig.vllm_sleep_timeout_seconds),
+        idle_empty_cache_enabled=sleep_cfg_dict.get(
+            "idle_empty_cache_enabled", SleepConfig.idle_empty_cache_enabled),
+        idle_empty_cache_seconds=sleep_cfg_dict.get(
+            "idle_empty_cache_seconds", SleepConfig.idle_empty_cache_seconds),
         vllm_models_config=sleep_cfg_dict.get("vllm_models_config", {}),
         sglang_models_config=sleep_cfg_dict.get("sglang_models_config", {}),
     )
 
     logger.info(
-        "Created SleepConfig from YAML: auto_sleep=%s, idle_threshold=%ss, wakeup_on_request=%s",
+        "Created SleepConfig from YAML: auto_sleep=%s, idle_threshold=%ss, wakeup_on_request=%s, "
+        "idle_empty_cache=%s (%ss)",
         config.auto_sleep_enabled,
         config.idle_threshold_seconds,
         config.wakeup_on_request,
+        config.idle_empty_cache_enabled,
+        config.idle_empty_cache_seconds,
     )
 
     return config

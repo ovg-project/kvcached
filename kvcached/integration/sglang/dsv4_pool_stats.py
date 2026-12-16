@@ -19,7 +19,10 @@ class DeepSeekV4PoolStatsPatch(VersionAwarePatch, BasePatch):
         if not self.initialize_version_info():
             return False
         observer_cls = self._get_target_class(observer_mod)
-        original = getattr(observer_cls, "_get_swa_token_info", None)
+        # 1.0.0 reports the full pool and a tuple of named windows.
+        windowed = callable(getattr(observer_cls, "_get_window_token_info", None))
+        method = "_get_window_token_info" if windowed else "_get_swa_token_info"
+        original = getattr(observer_cls, method, None)
         if not callable(original):
             return False
         if self._is_already_patched(original):
@@ -35,25 +38,35 @@ class DeepSeekV4PoolStatsPatch(VersionAwarePatch, BasePatch):
             hisparse = getattr(allocator, "hisparse_attn_allocator", None)
             for prefix in ("full", "swa"):
                 logical_available = getattr(logical, f"_conserve_{prefix}_available_size", None)
-                capacity = getattr(observer, f"{prefix}_tokens_per_layer")
+                component, field = stats, f"{prefix}_"
+                if windowed and prefix == "swa":
+                    component, field = stats.target_window_stats(), ""
+                    if component is None:
+                        continue
+                if windowed:
+                    capacity = getattr(component, f"{field}capacity")
+                else:
+                    capacity = getattr(observer, f"{prefix}_tokens_per_layer")
                 if not callable(logical_available) or capacity <= 0:
                     continue
                 available = int(logical_available())
                 if prefix == "full" and hisparse is not None:
                     # Native HiSparse device slots each cover compress_ratio FULL tokens.
                     available = min(available, hisparse.available_size() * allocator.compress_ratio)
-                used = capacity - available - getattr(stats, f"{prefix}_evictable_size")
+                if windowed and observer_mod.is_cp_sharded_padded():
+                    available = observer_mod.from_cp_sharded(available)
+                used = capacity - available - getattr(component, f"{field}evictable_size")
                 # Preserve the native HiSparse clamp; other conservation
                 # failures must remain visible to the native checker.
                 if observer.enable_hisparse:
                     used = max(0, used)
-                setattr(stats, f"{prefix}_available_size", available)
-                setattr(stats, f"{prefix}_num_used", used)
-                setattr(stats, f"{prefix}_token_usage", used / capacity)
+                setattr(component, f"{field}available_size", available)
+                setattr(component, f"{field}num_used", used)
+                setattr(component, f"{field}token_usage", used / capacity)
             return stats
 
         self._mark_as_patched(get_swa_token_info)
-        observer_cls._get_swa_token_info = get_swa_token_info
+        setattr(observer_cls, method, get_swa_token_info)
         return True
 
 
@@ -79,7 +92,7 @@ class DeepSeekV4FullPoolCheckPatch(VersionAwarePatch, BasePatch):
             logical = getattr(allocator, "logical_attn_allocator", None)
             if (getattr(allocator, "hisparse_attn_allocator", None) is not None
                     and getattr(logical, "_kvcached_dsv4_backing", None) is not None
-                    and checker.full_tokens_per_layer):
+                    and getattr(ps, "full_capacity", getattr(checker, "full_tokens_per_layer", None))):
                 # The native invariant accounts for every logical slot. A device
                 # limit affects admission and load reports, not slot ownership.
                 logical_available = getattr(logical, "_conserve_full_available_size", None)
