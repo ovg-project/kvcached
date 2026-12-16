@@ -56,8 +56,18 @@ class RequestStateBacking:
     def _ready(self) -> None:
         if self.failed:
             raise RuntimeError("DeepSeek-V4 request-state backing is unavailable after a backend failure")
-        if getattr(self.pool, "_on_alloc_rows", None) is not None:
-            raise RuntimeError("DeepSeek-V4 request-state preflight cannot run native row callbacks")
+
+    def _preview_rows(self, count: int) -> list[int] | None:
+        # The probe returns its rows at once, so it must not run the native
+        # reset hook for them. SGLang 1.0.0 registers it for every target pool.
+        hook = vars(self.pool).get("_on_alloc_rows")
+        if hook is None:
+            return self._alloc_rows(count)
+        self.pool._on_alloc_rows = None
+        try:
+            return self._alloc_rows(count)
+        finally:
+            self.pool._on_alloc_rows = hook
 
     @staticmethod
     def _ids(rows: set[int], stride: int, banks: int) -> set[int]:
@@ -105,7 +115,7 @@ class RequestStateBacking:
                 self._release(self.standby)
                 self.standby.clear()
             return []
-        rows = self._alloc_rows(count)
+        rows = self._preview_rows(count)
         if rows is None:
             return []
         # Preflight increments native generations only for free rows. Returning
