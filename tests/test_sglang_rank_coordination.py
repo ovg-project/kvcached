@@ -412,11 +412,25 @@ class CoordinationTests(ContextTestCase):
         original = scheduler.Scheduler.get_new_batch_prefill
         total = self.Adder.rem_total_tokens
         delattr(self.Adder, "rem_swa_tokens")
-        with mock.patch.object(coord, "_PATCHED", False):
+        with mock.patch.object(coord, "_PATCHED", False), self.assertLogs(coord.LOG, "INFO") as logs:
             self.assertFalse(coord.patch_rank_coordination(scheduler))
+            self.assertFalse(coord.installed())
             self.assertIs(scheduler.Scheduler.get_new_batch_prefill, original)
             self.assertIs(self.Adder.rem_total_tokens, total)
         self.assertFalse(hasattr(self.Adder, "rem_swa_tokens"))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("PrefillAdder.rem_swa_tokens", logs.output[0])
+        self.assertIn("native KV storage", logs.output[0])
+
+    def test_missing_scheduler_method_identifies_skipped_hook(self):
+        scheduler = sys.modules["sglang.srt.managers.scheduler"]
+        with (
+            mock.patch.object(coord, "_PATCHED", False),
+            mock.patch.object(scheduler.Scheduler, "run_batch", None),
+            self.assertLogs(coord.LOG, "INFO") as logs,
+        ):
+            self.assertFalse(coord.patch_rank_coordination(scheduler))
+        self.assertIn("Scheduler.run_batch", logs.output[0])
 
     def test_registration_is_idempotent(self):
         next_batch = self.Scheduler.get_next_batch_to_run
@@ -612,6 +626,7 @@ class PurePlanTests(unittest.TestCase):
     def test_disabled_registration_is_noop(self):
         with (
             mock.patch.dict(os.environ, {"ENABLE_KVCACHED": "0"}),
+            self.assertNoLogs(coord.LOG, "INFO"),
             mock.patch.object(coord, "_PATCHED", False),
         ):
             self.assertFalse(coord.patch_rank_coordination(None))

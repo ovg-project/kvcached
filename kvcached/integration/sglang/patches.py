@@ -48,6 +48,7 @@ from kvcached.integration.sglang.rank_groups import (
 )
 from kvcached.integration.sglang.scheduler.pipeline import (
     managed_dsv4_allocator as _sglang_dsv4_demand_allocator,
+    scheduler_parallel,
 )
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
@@ -74,12 +75,11 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
     "regions, so PD transfer cannot register it. Use the per-layer layout "
     "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
     "(ENABLE_KVCACHED=false) for disaggregation.")
+_INTERLEAVED_KV_COPY_MAX_LOCS = 64
 
-# Version ranges for SGLang support
-# All supported versions. Autopatch leaves any other SGLang unpatched, so
-# raise the upper bound when a new release is supported. "<X.dev0" also keeps
-# out pre-release builds of X.
-SGLANG_ALL_RANGE = ">=0.5.13,<0.5.21.dev0"
+# SGLang jumped from 0.5.23 to 1.0.0. Keep the release windows separate so
+# intermediate source builds never pick up the shared patches by accident.
+SGLANG_ALL_RANGE = "stable,>=0.5.13,<0.5.24 || stable,>=1.0.0,<1.0.1"
 
 logger = get_kvcached_logger()
 
@@ -1987,6 +1987,13 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # storage dtype. The parent may call our _create_buffers()
                     # before returning, so install the logical fallback first.
                     self.store_dtype = dtype
+                    self._requires_dense_kv = False
+                    if hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                        try:
+                            from sglang.srt.runtime_context import get_memory
+                            self._requires_dense_kv = get_memory().enable_hierarchical_cache
+                        except (ImportError, AttributeError, ValueError):
+                            pass
 
                     super().__init__(
                         size=size,
@@ -2028,10 +2035,12 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
 
                     num_pages = math.ceil(size / page_size) + 1
                     max_block_id = None
-                    if getattr(self, "_kvcached_qsa_full_pool", False):
-                        # QSA addresses its companion tensor by the full page
-                        # ID. Rounding physical backing must not expose slack IDs.
-                        max_block_id = num_pages
+                    qsa = getattr(self, "_kvcached_qsa_full_pool", False)
+                    if qsa or hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                        # The descriptor covers the configured rows. Keep the
+                        # last complete page addressable without exposing any
+                        # extra IDs created by rounding the VMM reservation.
+                        max_block_id = size // page_size + 1
                         block_bytes = page_size * self.cell_size
                         num_pages = backing_blocks_for_capacity(
                             num_pages, block_bytes, get_page_size_for_block(block_bytes, PAGE_SIZE))
@@ -2039,8 +2048,9 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         num_pages, page_size, self.cell_size, layer_num,
                         group_id=self._group_id,
                         pool_name="mha",
+                        per_layer=self._requires_dense_kv,
                         max_block_id=max_block_id,
-                        defer_prealloc_until_bound=max_block_id is not None,
+                        defer_prealloc_until_bound=qsa,
                     )
 
                     k_size, v_size = self.get_kv_size_bytes()
@@ -2076,6 +2086,11 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # per token slot. HND and the ROCm vectorized layouts
                     # reshape the buffers, so refuse them instead of serving
                     # NHD-shaped memory under another layout's label.
+                    if getattr(self, "v_head_dim", None) not in (None, self.head_dim):
+                        raise KVCachedConfigError(
+                            "Elastic MHA storage requires equal K and V head dimensions "
+                            f"(got {self.head_dim} and {self.v_head_dim})"
+                        )
                     kv_cache_layout = getattr(self, "kv_cache_layout", "nhd")
                     if getattr(self, "use_hnd", False) or kv_cache_layout != "nhd":
                         raise NotImplementedError(
@@ -2089,25 +2104,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # SGLang workers each call this independently,
                     # so we query the distributed state at this point (which is
                     # guaranteed to be initialised by the time buffers are created).
-                    try:
-                        from sglang.srt.distributed import (
-                            get_pipeline_model_parallel_rank,
-                            get_tensor_model_parallel_rank,
-                            get_tensor_model_parallel_world_size,
-                        )
-                        tp_rank = int(get_tensor_model_parallel_rank())
-                        tp_size = int(get_tensor_model_parallel_world_size())
-                        pp_rank = int(get_pipeline_model_parallel_rank())
-                    except (ImportError, AttributeError):
-                        try:
-                            import torch.distributed as dist
-                            tp_rank = dist.get_rank() if dist.is_initialized() else 0
-                            tp_size = dist.get_world_size() if dist.is_initialized() else 1
-                            pp_rank = 0
-                        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
-                            tp_rank, tp_size, pp_rank = 0, 1, 0
-
-                    # Initialize kvcached with overlap scheduling to be conservative
+                    tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank, async_sched=True)
 
                     if not _is_supported_gpu_device(self.device):
@@ -2128,10 +2125,17 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             page_size=self.page_size,
                             attention_type="MHA",
                             kv_layout="NHD",
+                            per_layer=self._requires_dense_kv,
                             group_id=self._group_id,
                         ),
                     )
                     self.k_buffer, self.v_buffer = _kv_mha
+                    if getattr(self, "_kvcached_qsa_full_pool", False) or hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                        # Native descriptors address the configured rows and
+                        # page zero. The underlying VA may span the entire GPU.
+                        rows = self.size + self.page_size
+                        self.k_buffer = [buf[:rows] for buf in self.k_buffer]
+                        self.v_buffer = [buf[:rows] for buf in self.v_buffer]
 
                 def _kv_buffers_independently_contiguous(self):
                     # The per-layer FTensor layout
@@ -2156,17 +2160,20 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     raise NotImplementedError(
                         _INTERLEAVED_PD_LAYOUT_ERROR)
 
-                def _init_kv_copy_and_warmup(self):
-                    # The tiled kernel uses one scalar per buffer as both
-                    # the token pitch and the byte count of a row.
-                    if not self._kv_buffers_independently_contiguous():
-                        self._kv_copy_config = None
-                        return
-
-                    legacy_copy = not has_buffer_seam and self.layer_num > 0
-                    if legacy_copy:
-                        # The legacy allocation normally builds these tables
-                        # inline. Build them here only when copy is enabled.
+                def _init_data_ptrs_and_strides(self):
+                    # The Triton copy kernel uses one scalar per buffer as
+                    # both the token pitch and the bytes to copy. In the
+                    # contiguous layout a token's K/V for every layer is one
+                    # dense (layers, 2, heads, dim) row, so the whole pool is
+                    # a single buffer under that contract and one launch
+                    # moves all layers. k/v_data_ptrs stay unset there:
+                    # HiCache reads them as per-layer regions. 0.5.16+ calls
+                    # this from _create_buffers(); before that the tables
+                    # were built inline, so _init_kv_copy_and_warmup calls it.
+                    if self._kv_buffers_independently_contiguous():
+                        if has_buffer_seam:
+                            super()._init_data_ptrs_and_strides()
+                            return
                         self.k_data_ptrs = torch.tensor(
                             [buf.data_ptr() for buf in self.k_buffer],
                             dtype=torch.uint64, device=self.device,
@@ -2181,45 +2188,67 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                              for buf in (*self.k_buffer, *self.v_buffer)],
                             dtype=torch.int64, device=self.device,
                         )
-                    super()._init_kv_copy_and_warmup()
-                    if legacy_copy:
-                        # The manager can remap slot zero as soon as it starts.
-                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
-
-                def _move_interleaved_kv_cache(self, tgt_loc, src_loc):
-                    # Advanced indexing walks the real strides, mirroring
-                    # SGLang's move_kv_cache_native for NHD buffers.
-                    if tgt_loc.numel() == 0:
                         return
-                    tgt = tgt_loc.view(-1).long()
-                    src = src_loc.view(-1).long()
-                    for k_cache, v_cache in zip(self.k_buffer, self.v_buffer):
-                        k_cache[tgt] = k_cache[src]
-                        v_cache[tgt] = v_cache[src]
+                    views = [buf for pair in zip(self.k_buffer, self.v_buffer)
+                             for buf in pair]
+                    base = views[0].data_ptr()
+                    item_bytes = views[0].element_size()
+                    slot_elems = views[0][0].numel()
+                    row_elems = len(views) * slot_elems
+                    if all(view.stride(0) == row_elems
+                           and view[0].is_contiguous()
+                           and view.data_ptr() == base + i * slot_elems * item_bytes
+                           for i, view in enumerate(views)):
+                        self.data_ptrs = torch.tensor(
+                            [base], dtype=torch.uint64, device=self.device)
+                        self.data_strides = torch.tensor(
+                            [row_elems * item_bytes], dtype=torch.int64,
+                            device=self.device)
 
-                if hasattr(MHATokenToKVPool, "_move_kv_cache_impl"):
-                    # 0.5.15+: the native entry point does the OOB checks.
-                    def _move_kv_cache_impl(self, tgt_loc, src_loc):
-                        if self._kv_buffers_independently_contiguous():
-                            return super()._move_kv_cache_impl(tgt_loc, src_loc)
-                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
-                else:
-                    def move_kv_cache(self, tgt_loc, src_loc):
-                        if self._kv_buffers_independently_contiguous():
-                            return super().move_kv_cache(tgt_loc, src_loc)
-                        size_limit = self.size + self.page_size
-                        mem_pool_mod.maybe_detect_oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
-                        mem_pool_mod.maybe_detect_oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
-                        self._move_interleaved_kv_cache(tgt_loc, src_loc)
+                def _init_kv_copy_and_warmup(self):
+                    legacy_copy = not has_buffer_seam and self.layer_num > 0
+                    if legacy_copy:
+                        self._init_data_ptrs_and_strides()
+                    if self.layer_num > 0 and not hasattr(self, "data_ptrs"):
+                        raise NotImplementedError(
+                            "ElasticMHATokenToKVPool cannot copy KV for "
+                            "speculative decoding: the K/V views are neither "
+                            "per-layer dense nor one dense row per token.")
+                    if self._kv_buffers_independently_contiguous():
+                        super()._init_kv_copy_and_warmup()
+                    else:
+                        # The native warmup would launch the 512-byte x
+                        # 128-location tile, which spills registers for this
+                        # wide row (one 64-bit pointer per tile byte per
+                        # location); 0.5.22+ also asserts per-layer dense
+                        # views. Use the native tiling with the location tile
+                        # capped, and warm it up through the runtime move.
+                        stride_bytes = int(self.data_strides[0].item())
+                        tile = (512 if stride_bytes >= 8192 else
+                                256 if stride_bytes >= 4096 else 128)
+                        self._kv_copy_config = {
+                            "bytes_per_tile": tile,
+                            "byte_tiles": -(-stride_bytes // tile),
+                            "num_warps": 8 if tile == 512 else 4,
+                            "num_locs_upper": _INTERLEAVED_KV_COPY_MAX_LOCS,
+                        }
+                        dummy_loc = torch.zeros(
+                            _INTERLEAVED_KV_COPY_MAX_LOCS,
+                            dtype=torch.int64, device=self.device)
+                        self.move_kv_cache(dummy_loc, dummy_loc)
+                    if self.layer_num > 0:
+                        # The warmup copies slot zero, which the manager's
+                        # background initializer can remap as soon as it
+                        # starts.
+                        torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
 
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its
                     # non-quantized branch pins k/v_scale_buffer and
                     # dq_k/dq_v_buffer to None before dispatching here, and
-                    # its tail builds _kv_buffer_descs from the elastic
-                    # buffers. The pointer-table part of the tail is
-                    # guarded below: it is only valid when every K/V view
-                    # is independently contiguous.
+                    # its tail builds _kv_buffer_descs and the pointer
+                    # tables (see _init_data_ptrs_and_strides above) from
+                    # the elastic buffers.
                     def _create_buffers_normal(self):
                         self._create_buffers_elastic()
 
@@ -2235,21 +2264,6 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "quantized KV cache recipes (quant_method). "
                             "Disable kvcached (ENABLE_KVCACHED=false) to "
                             "use a quantized KV cache.")
-
-                    def _init_data_ptrs_and_strides(self):
-                        # The native tables store one scalar per buffer,
-                        # prod(shape[1:]) * itemsize, and every consumer
-                        # (the Triton copy kernel in
-                        # kernels/ops/kvcache/cache_move.py) uses that
-                        # scalar both as the token-address pitch and as
-                        # the bytes to copy. That only holds when rows are
-                        # independently contiguous; publishing the tables
-                        # for interleaved views would make the kernel walk
-                        # and overwrite unrelated bytes. Leave them unset
-                        # instead so an unexpected consumer fails with
-                        # AttributeError.
-                        if self._kv_buffers_independently_contiguous():
-                            super()._init_data_ptrs_and_strides()
                 else:
                     # Before 0.5.16 _create_buffers() is a single stage.
                     def _create_buffers(self):
@@ -2385,24 +2399,7 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # Initialize kvcached and create virtual memory buffers.
                     # Resolve TP rank and size so IPC sockets are registered correctly
                     # across all TP workers in this SGLang instance.
-                    try:
-                        from sglang.srt.distributed import (
-                            get_pipeline_model_parallel_rank,
-                            get_tensor_model_parallel_rank,
-                            get_tensor_model_parallel_world_size,
-                        )
-                        tp_rank = int(get_tensor_model_parallel_rank())
-                        tp_size = int(get_tensor_model_parallel_world_size())
-                        pp_rank = int(get_pipeline_model_parallel_rank())
-                    except Exception:
-                        try:
-                            import torch.distributed as dist
-                            tp_rank = dist.get_rank() if dist.is_initialized() else 0
-                            tp_size = dist.get_world_size() if dist.is_initialized() else 1
-                            pp_rank = 0
-                        except Exception:
-                            tp_rank, tp_size, pp_rank = 0, 1, 0
-
+                    tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(tp_rank=tp_rank, world_size=tp_size, pp_rank=pp_rank, async_sched=True)
 
                     if not _is_supported_gpu_device(device):
@@ -2691,24 +2688,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
 
                     # Resolve TP/PP rank the same way ElasticMHATokenToKVPool
                     # does so the IPC socket naming matches.
-                    try:
-                        from sglang.srt.distributed import (
-                            get_pipeline_model_parallel_rank,
-                            get_tensor_model_parallel_rank,
-                            get_tensor_model_parallel_world_size,
-                        )
-                        tp_rank = int(get_tensor_model_parallel_rank())
-                        tp_size = int(get_tensor_model_parallel_world_size())
-                        pp_rank = int(get_pipeline_model_parallel_rank())
-                    except (ImportError, AttributeError):
-                        try:
-                            import torch.distributed as dist
-                            tp_rank = dist.get_rank() if dist.is_initialized() else 0
-                            tp_size = dist.get_world_size() if dist.is_initialized() else 1
-                            pp_rank = 0
-                        except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
-                            tp_rank, tp_size, pp_rank = 0, 1, 0
-
+                    tp_rank, tp_size, pp_rank = _resolve_sglang_parallel_context()
                     kvi.init_kvcached(
                         tp_rank=tp_rank, world_size=tp_size,
                         pp_rank=pp_rank, async_sched=True,
@@ -3542,7 +3522,16 @@ def _resolve_sglang_parallel_context() -> tuple[int, int, int]:
             int(get_tensor_model_parallel_world_size()),
             int(get_pipeline_model_parallel_rank()),
         )
-    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+    except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
+        # Recent SGLang publishes the local TP and PP identities on its
+        # runtime context. WORLD rank alone loses the stage boundary.
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            return int(parallel.tp_rank), int(parallel.tp_size), int(parallel.pp_rank)
+        except (ImportError, AttributeError, AssertionError, RuntimeError, TypeError, ValueError):
+            pass
         try:
             import torch.distributed as dist
 
@@ -4779,7 +4768,12 @@ def _frees_are_deferred(allocator: Any) -> bool:
 
 def _evict_shrink_tokens(cache: Any, tokens: int, *, swa: bool) -> None:
     params = _sglang_evict_params_cls()
-    if swa:
+    if swa and hasattr(cache, "window_evictable_size"):
+        from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+
+        window = window_sub_pool_of(cache.token_to_kv_pool_allocator)
+        evict_prefix_cache(cache, params(window_num_tokens={window: tokens}))
+    elif swa:
         evict_prefix_cache(cache, params(num_tokens=0, swa_num_tokens=tokens))
     else:
         evict_prefix_cache(cache, params(num_tokens=tokens))
@@ -4830,8 +4824,14 @@ class _PrefixCacheShrinkReclaimer:
 
     def _cache(self) -> Tuple[Any, Any, int]:
         cache = getattr(self._scheduler(), "tree_cache", None)
+        evictable: Optional[Callable[[], int]]
         if self.dsa:
             evictable = getattr(cache, "evictable_size", None)
+        elif self.swa and cache is not None and hasattr(cache, "window_evictable_size"):
+            from sglang.srt.mem_cache.base_prefix_cache import window_sub_pool_of
+
+            window = window_sub_pool_of(cache.token_to_kv_pool_allocator)
+            evictable = functools.partial(cache.window_evictable_size, window)
         elif self.swa:
             evictable = getattr(cache, "swa_evictable_size", None)
         else:
@@ -4903,7 +4903,7 @@ class _PrefixCacheShrinkReclaimer:
 
 
 def _sglang_parallel_size(scheduler: Any) -> int:
-    ps = getattr(scheduler, "ps", scheduler)
+    ps = scheduler_parallel(scheduler)
     return (int(getattr(ps, "tp_size", 1) or 1)
             * int(getattr(ps, "pp_size", 1) or 1))
 
@@ -5013,7 +5013,7 @@ def _sglang_lockstep_shrink_groups(scheduler: Any) -> List[Any]:
     hicache = (getattr(scheduler, "enable_hierarchical_cache", False)
                or getattr(getattr(cache, "inner", cache), "cache_controller", None) is not None)
     if pipeline_stages() > 1:
-        ps = getattr(scheduler, "ps", scheduler)
+        ps = scheduler_parallel(scheduler)
         mode = getattr(getattr(scheduler, "disaggregation_mode", None), "value", "null")
         if hicache or mode != "null" or int(getattr(ps, "attn_dp_size", 1) or 1) > 1 or pp_cpu_group() is None:
             return []
@@ -5320,7 +5320,8 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     index = getattr(token_managers[0], "_block_backing", None) if token_managers else None
                     ranks = _sglang_parallel_size(sched_self)
                     control_options: dict[str, Any] = {}
-                    if getattr(getattr(sched_self, "ps", None), "pp_size", 1) > 1:
+                    pipeline = getattr(scheduler_parallel(sched_self), "pp_size", 1) > 1
+                    if pipeline:
                         from kvcached.integration.sglang.scheduler.pipeline import (
                             sum_pipeline_counts,
                         )
@@ -5348,7 +5349,7 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                         from kvcached.priority_reclaim import PriorityReclaimGroup
 
                         index.forward_stream = (sched_self.tp_worker.model_runner.forward_stream
-                                                if sched_self.enable_overlap or sched_self.ps.pp_size > 1
+                                                if sched_self.enable_overlap or pipeline
                                                 else sched_self.schedule_stream)
                         members = (*token_managers, index.leases.manager)
                         passive = tuple(pool for pool in sched_self._kvcached_control_managers if pool not in members)
@@ -5377,10 +5378,16 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
         return True
 
 
+def _prefix_cache_completion_name(cache_cls: Any) -> str:
+    # From 0.5.21 release_kv_cache invokes on_release after unpinning KV.
+    return "on_release" if hasattr(cache_cls, "on_release") else "cache_finished_req"
+
+
 def _wrap_prefix_cache_completion(
     patch: BasePatch,
     cache_cls: Any,
     original_cache_finished: Callable[..., Any],
+    completion_name: str = "cache_finished_req",
 ) -> None:
     @functools.wraps(original_cache_finished)
     def wrapped_cache_finished(cache: Any, *args: Any, **kwargs: Any) -> Any:
@@ -5390,7 +5397,7 @@ def _wrap_prefix_cache_completion(
         return result
 
     patch._mark_as_patched(wrapped_cache_finished)
-    cache_cls.cache_finished_req = wrapped_cache_finished
+    setattr(cache_cls, completion_name, wrapped_cache_finished)
 
 
 def _install_prefix_cache_retention_hooks(
@@ -5400,8 +5407,32 @@ def _install_prefix_cache_retention_hooks(
     enforce: Callable[[Any, int], None],
 ) -> None:
     """Install the common runtime retention hooks on one cache adapter."""
-    cache_cls._enforce_prefix_cache_retention = enforce
-    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished)
+    name = _prefix_cache_completion_name(cache_cls)
+
+    def is_builtin_cache(cache: Any) -> bool:
+        if type(cache) is cache_cls:
+            return True
+        # PureSWA uses the ordinary RadixCache release and eviction hooks.
+        pure_swa = sys.modules.get("sglang.srt.mem_cache.pure_swa_radix_cache")
+        return type(cache) is getattr(pure_swa, "PureSWARadixCache", None)
+
+    if name == "on_release":
+        def enforce_device_cache(cache: Any, limit: int) -> None:
+            # Host-tier stores can hold different locks on different ranks.
+            # Controllers and external linkers can be attached after construction.
+            if (is_builtin_cache(cache) and getattr(cache, "cache_controller", None) is None
+                    and getattr(cache, "_storage_attachment", None) is None
+                    and getattr(cache, "linker", None) is None):
+                enforce(cache, limit)
+
+        cache_cls._enforce_prefix_cache_retention = enforce_device_cache
+        for close in ("release_session", "release_radix_session"):
+            original_close = vars(cache_cls).get(close)
+            if original_close is not None:
+                _wrap_prefix_cache_completion(patch, cache_cls, original_close, close)
+    else:
+        cache_cls._enforce_prefix_cache_retention = enforce
+    _wrap_prefix_cache_completion(patch, cache_cls, original_cache_finished, name)
     original_init = cache_cls.__init__
     marker = "__kvcached_retention_registration__"
     if patch._is_already_patched(original_init, marker):
@@ -5410,7 +5441,8 @@ def _install_prefix_cache_retention_hooks(
     @functools.wraps(original_init)
     def wrapped_init(cache: Any, *args: Any, **kwargs: Any) -> None:
         original_init(cache, *args, **kwargs)
-        prefix_cache_retention._policy.register(cache)
+        if name != "on_release" or is_builtin_cache(cache):
+            prefix_cache_retention._policy.register(cache)
 
     patch._mark_as_patched(wrapped_init, marker)
     cache_cls.__init__ = wrapped_init
@@ -5447,13 +5479,13 @@ class RadixCacheLimitPatch(VersionAwarePatch, BasePatch):
         if RadixCache is None:
             return False
 
-        original_cache_finished = getattr(RadixCache, "cache_finished_req", None)
+        original_cache_finished = getattr(RadixCache, _prefix_cache_completion_name(RadixCache), None)
         if original_cache_finished is None:
-            self.logger.warning("RadixCache.cache_finished_req not found")
+            self.logger.warning("RadixCache request completion hook not found")
             return False
 
         if self._is_already_patched(original_cache_finished):
-            self.logger.debug("RadixCache.cache_finished_req already patched")
+            self.logger.debug("RadixCache request completion already patched")
             return True
 
         EvictParams = radix_cache_mod.EvictParams
@@ -5525,9 +5557,9 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
         if cache_cls is None:
             return False
 
-        original_cache_finished = getattr(cache_cls, "cache_finished_req", None)
+        original_cache_finished = getattr(cache_cls, _prefix_cache_completion_name(cache_cls), None)
         if original_cache_finished is None:
-            self.logger.warning("%s.cache_finished_req not found", self.target_class)
+            self.logger.warning("%s request completion hook not found", self.target_class)
             return False
 
         if self._is_already_patched(original_cache_finished):

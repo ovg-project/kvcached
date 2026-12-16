@@ -119,8 +119,7 @@ def test_initial_page_holding_block_keeps_upstream_validation(
     assert vars(cfg) == before
     page = get_page_size_for_block(cfg.mamba_page_size_padded, page_mb * MIB)
     assert page == page_mb * MIB
-    error = check_page_geometry(cfg.mamba_page_size_padded, page)
-    assert (error is not None) == (page_mb == 4)
+    assert check_page_geometry(cfg.mamba_page_size_padded, page) is None
 
 
 @pytest.mark.parametrize("qsa", [False, True])

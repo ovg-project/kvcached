@@ -33,7 +33,7 @@ def fault_library(tmp_path_factory):
     return library
 
 
-@pytest.mark.parametrize("case", ["quarantine", "prealloc", "unmap", "callback", "fatal-callback", "manager", "serialize", "release", "commit-release", "rollback-release", "state-gil", "ipc-ack", "ipc-unknown", "ipc-prepare", "ipc-release", "reserved-map", "abort-reserved-1", "abort-reserved-3", "reserve-cleanup", "commit-cleanup", "retained-teardown", "missing-ledger-teardown", "budget-identity"])
+@pytest.mark.parametrize("case", ["quarantine", "prealloc", "unmap", "callback", "fatal-callback", "manager", "serialize", "release", "commit-release", "rollback-release", "state-gil", "ipc-map-ack", "ipc-map-unknown", "ipc-ack", "ipc-unknown", "ipc-prepare", "ipc-release", "reserved-map", "abort-reserved-1", "abort-reserved-3", "reserve-cleanup", "commit-cleanup", "retained-teardown", "missing-ledger-teardown", "budget-identity", "local-reserve", "local-map"])
 def test_native_failure_policy(fault_library, case, tmp_path):
     env = dict(os.environ, LD_PRELOAD=str(fault_library),
                KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=str(tmp_path),
@@ -68,7 +68,31 @@ def _native_case(case):
     driver.kvcached_fault_arm.argtypes = [ctypes.c_int] * 3
     driver.kvcached_fault_hits.restype = ctypes.c_int
     driver.kvcached_fault_release.argtypes = [ctypes.c_int]
-    if case.startswith("abort-reserved-") or case in ("reserve-cleanup", "commit-cleanup"):
+    if case in ("local-reserve", "local-map"):
+        first = allocator.alloc_page()
+        for tensor in tensors:
+            tensor[:128].fill_(7)
+        torch.cuda.synchronize(device)
+        before = allocator.get_num_free_pages()
+        charged = vmm_ops.physical_budget_state()["charged_bytes"]
+        driver.kvcached_fault_arm(3 if case == "local-reserve" else 0,
+                                  2 if case == "local-map" else 0, 0)
+        with pytest.raises(RuntimeError):
+            allocator.alloc_page()
+        assert driver.kvcached_fault_hits() == 1
+        assert allocator.get_num_free_pages() == before
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == charged
+        assert allocator.get_transaction_state()["state"] == "HEALTHY"
+        for tensor in tensors:
+            assert bool((tensor[:128] == 7).all())
+        driver.kvcached_fault_arm(0, 0, 0)
+        second = allocator.alloc_page()
+        assert second.page_id == 1
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 2 * charged
+        for tensor in tensors:
+            assert bool((tensor[:128] == 7).all())
+        allocator.free_pages([first.page_id, second.page_id])
+    elif case.startswith("abort-reserved-") or case in ("reserve-cleanup", "commit-cleanup"):
         driver.kvcached_fault_release_calls.restype = ctypes.c_int
         transaction_id = "cleanup-owner"
         if case.startswith("abort-reserved-"):
@@ -151,7 +175,7 @@ vmm_ops.shutdown_kvcached()
             assert vmm_ops.physical_budget_state()["instance_limit_bytes"] == (1 << 64) - 1
             assert vmm_ops.map_to_kv_tensors([0], 0)
             if case == "missing-ledger-teardown":
-                paths = list(Path(os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"]).glob("*.budget*"))
+                paths = list(Path(os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"]).glob("*.budget-v2"))
                 assert len(paths) == 1
                 ledger = paths[0]
                 retained = ledger.with_name(ledger.name + ".retained")
@@ -253,7 +277,8 @@ vmm_ops.shutdown_kvcached()
         def send(conn, message):
             nonlocal dropped
             if message.get("status") == "committed" and (
-                case == "ipc-unknown" or (case == "ipc-ack" and dropped == 0)
+                case in ("ipc-unknown", "ipc-map-unknown")
+                or (case in ("ipc-ack", "ipc-map-ack") and dropped == 0)
             ):
                 dropped += 1
                 return  # The listener closes the socket without an acknowledgement.
@@ -263,7 +288,25 @@ vmm_ops.shutdown_kvcached()
         ipc.start_worker_listener_thread(0, device_index=device)
         allocator.set_use_worker_ipc(True)
         allocator.set_broadcast_unmap_callback(ipc.broadcast_unmap_from_kv_tensors)
-        if case == "ipc-prepare":
+        if case.startswith("ipc-map-"):
+            allocator.set_broadcast_map_callback(ipc.broadcast_map_to_kv_tensors)
+            if case == "ipc-map-unknown":
+                with pytest.raises(StateConsistencyError):
+                    allocator.alloc_page()
+                assert allocator.get_transaction_state()["state"] == "FAILED"
+                # The second page is mapped even though its reply was lost.
+                assert vmm_ops.map_to_kv_tensors_with_result([page_size], 0) == (True, [])
+                assert dropped == 3
+            else:
+                second = allocator.alloc_page()
+                assert second.page_id == 1 and dropped == 1
+                for tensor in tensors:
+                    start = page_size // tensor.element_size()
+                    tensor[start:start + 128].fill_(9)
+                    assert bool((tensor[start:start + 128] == 9).all())
+            queries = 2 if case == "ipc-map-unknown" else 1
+            assert commands == ["prepare_map_to_kv_tensors"] + ["get_map_transaction_state"] * queries
+        elif case == "ipc-prepare":
             driver.kvcached_fault_arm(0, 1, 0)
             with pytest.raises(StateConsistencyError):
                 allocator.free_page(page.page_id)
@@ -291,7 +334,7 @@ vmm_ops.shutdown_kvcached()
             assert allocator.get_transaction_state()["state"] == "HEALTHY"
             assert dropped == (1 if case == "ipc-ack" else 0)
             assert driver.kvcached_fault_hits() == (1 if case == "ipc-release" else 0)
-        if case not in ("ipc-unknown", "ipc-prepare"):
+        if case in ("ipc-ack", "ipc-release"):
             assert allocator.get_num_free_pages() == 4
             allocator.set_use_worker_ipc(False)
             reused = allocator.alloc_page()
@@ -300,6 +343,7 @@ vmm_ops.shutdown_kvcached()
                 tensor[start:start + 128].fill_(9)
                 assert bool((tensor[start:start + 128] == 9).all())
             allocator.free_page(reused.page_id)
+        assert ipc.stop_worker_listener_threads()
         print(f"IPC_FAULT case={case} dropped={dropped} driver_hits={driver.kvcached_fault_hits()}", flush=True)
     elif case == "state-gil":
         formatting = threading.Event()

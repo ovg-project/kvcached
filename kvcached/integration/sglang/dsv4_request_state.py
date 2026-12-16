@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from typing import Any, NamedTuple
 
 from kvcached.integration.sglang.dsv4_backing import SWABacking
+from kvcached.integration.sglang.scheduler.pipeline import scheduler_parallel
 from kvcached.integration.sglang.scheduler.rank_plan import request_slot
 
 request_pool_context: ContextVar[Any] = ContextVar("dsv4_state_request_pool", default=None)
@@ -388,7 +389,10 @@ def install_request_admission(scheduler: Any) -> bool:
     @functools.wraps(raw)
     def prefill(this: Any, *args: Any, **kwargs: Any) -> Any:
         owner = getattr(this.req_to_token_pool, "_kvcached_dsv4_request_state", None)
-        if owner is None or this.ps.tp_size != 1 or getattr(this.ps, "pp_size", 1) != 1:
+        if owner is None:
+            return raw(this, *args, **kwargs)
+        parallel = scheduler_parallel(this)
+        if parallel.tp_size != 1 or getattr(parallel, "pp_size", 1) != 1:
             return raw(this, *args, **kwargs)
         batch = kwargs.get("running_batch", args[-1] if args else this.running_batch)
         pending = this.beam_coordinator.pending_member_rows(batch)
@@ -404,11 +408,10 @@ def install_request_admission(scheduler: Any) -> bool:
             request_admission_context.reset(token)
 
     @functools.wraps(original)
-    def available(this: Any, running_bs: int, beam_width: Any = None,
-                  running_batch: Any = None) -> Any:
+    def available(this: Any, *args: Any, **kwargs: Any) -> Any:
         owner = request_admission_context.get()
         if owner is None:
-            return original(this, running_bs, beam_width, running_batch)
+            return original(this, *args, **kwargs)
         # A streaming session may restore its row when native code matches
         # its prefix, after this gate. The adder verifies its actual ownership.
         if owner.reusable_allowance is None:
@@ -420,8 +423,12 @@ def install_request_admission(scheduler: Any) -> bool:
                 chunk = this.chunked_req
                 reusable += int(chunk is not None and request_slot(chunk) is not None)
             owner.reusable_allowance = min(len(owner.active), reusable)
-        with owner.capacity_query(owner.logical_available() + owner.reusable_allowance):
-            return original(this, running_bs, beam_width, running_batch)
+        # Since 0.5.23 the native gate credits rows held by admitted requests.
+        # Keep only the extra allowance for rows still waiting to be restored.
+        held = kwargs.get("num_held_rows", args[3] if len(args) > 3 else 0)
+        allowance = max(0, owner.reusable_allowance - held)
+        with owner.capacity_query(owner.logical_available() + allowance):
+            return original(this, *args, **kwargs)
 
     available._kvcached_request_state = True  # type: ignore[attr-defined]
     scheduler.get_num_allocatable_reqs = available

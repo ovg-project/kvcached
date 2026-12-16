@@ -53,8 +53,8 @@ class RankCoordinator:
         ps = getattr(scheduler, "ps", None)
         self.tp_size = int(getattr(self.group, "world_size", getattr(ps, "tp_size", 1)))
         self.tp_rank = int(getattr(self.group, "rank_in_group", 0))
-        self.pp_size = int(getattr(ps, "pp_size", 1))
         pp_group = getattr(scheduler, "pp_group", None)
+        self.pp_size = int(getattr(ps, "pp_size", getattr(pp_group, "world_size", 1)))
         self.pp_rank = int(getattr(pp_group, "rank_in_group", 0))
         self.pp_cpu_group = getattr(pp_group, "cpu_group", None)
         if self.pp_size > 1 and (
@@ -561,6 +561,15 @@ def installed() -> bool:
     return _PATCHED
 
 
+def _skip_rank_coordination(reason: str) -> bool:
+    LOG.info(
+        "Skipping SGLang rank coordination (%s). "
+        "Multi-rank DeepSeek V4 and GLM DSA keep native KV storage.",
+        reason,
+    )
+    return False
+
+
 def patch_rank_coordination(scheduler_module) -> bool:
     global _PATCHED
     if _PATCHED:
@@ -571,14 +580,14 @@ def patch_rank_coordination(scheduler_module) -> bool:
         from sglang.srt.constrained.grammar_manager import GrammarManager
         from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
-    except ImportError:
-        return False
+    except ImportError as exc:
+        return _skip_rank_coordination(f"scheduler import failed: {exc}")
 
     from .pipeline import patch_pipeline_progress, select_rank_coordination
 
     Scheduler = getattr(scheduler_module, "Scheduler", None)
     if Scheduler is None:
-        return False
+        return _skip_rank_coordination("missing Scheduler")
     hooks = (
         (Scheduler, ("get_next_batch_to_run", "get_new_batch_prefill",
                      "get_num_allocatable_reqs", "run_batch")),
@@ -588,9 +597,11 @@ def patch_rank_coordination(scheduler_module) -> bool:
         (GrammarManager, ("get_ready_grammar_requests",)),
         (ScheduleBatch, ("check_decode_mem", "prepare_for_extend", "prepare_for_decode")),
     )
-    if not all(callable(getattr(owner, name, None))
-               for owner, names in hooks for name in names):
-        return False
+    for owner, names in hooks:
+        for name in names:
+            if not callable(getattr(owner, name, None)):
+                owner_name = getattr(owner, "__name__", type(owner).__name__)
+                return _skip_rank_coordination(f"missing method {owner_name}.{name}")
     original_init = Scheduler.__init__
 
     @functools.wraps(original_init)
@@ -628,7 +639,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
     for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens"):
         prop = getattr(PrefillAdder, name, None)
         if not isinstance(prop, property) or prop.fget is None:
-            return False
+            return _skip_rank_coordination(f"missing readable property PrefillAdder.{name}")
         budget_properties[name] = prop
     for name, prop in budget_properties.items():
 
