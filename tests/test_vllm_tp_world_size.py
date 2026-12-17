@@ -369,6 +369,7 @@ def test_manager_groups_validate_stage_mappings_before_scheduler_config(monkeypa
     patch = patches.EngineCorePatch()
     patch.detected_version = version
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.CONTIGUOUS_LAYOUT", True)
     validate = mock.Mock(side_effect=patches.KVCachedConfigError("incompatible stage mappings"))
     monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.validate_stage_mappings", validate)
     planning = types.ModuleType("vllm.v1.core.kv_cache_planning")

@@ -156,7 +156,10 @@ def test_retry_without_hit_discards_abandoned_mamba_parent():
 
 
 def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
+
+    from kvcached.integration.vllm import patches
 
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
@@ -191,11 +194,24 @@ def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
 
     executor = SimpleNamespace(collective_rpc=lambda method: [(2**30, 2**30, 2**30)] * 2)
     stages = initialize(SimpleNamespace(model_executor=executor))
+    hooks = SimpleNamespace(
+        EngineCore=type("EngineCore", (), {}),
+        generate_scheduler_kv_cache_config=generate_scheduler_kv_cache_config,
+    )
+    patch = patches.EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    assert patch.patch_engine_init(hooks)
+    # Manager-owned groups must compact before vLLM copies the worker config.
+    scheduler = hooks.generate_scheduler_kv_cache_config(stages)
     for stage in stages:
         tensor = stage.kv_cache_tensors[0]
         assert tensor.block_stride % mla.state_content_size_bytes == 0
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
         geometry = adapter.cache_geometry(stage)
-        assert stage._kvcached_dsa_pool_count == geometry.num_pools
-        assert adapter.cache_geometry(generate_scheduler_kv_cache_config([stage])) == geometry
+        assert stage._kvcached_dsa_pool_count == geometry.num_pools == 1
+        assert adapter.cache_geometry(scheduler) == geometry
+
+    single = planning.get_kv_cache_config_from_groups(engine_config, groups, 128)
+    assert adapter.cache_geometry(single).num_pools > 1
+    scheduler = hooks.generate_scheduler_kv_cache_config([single])
+    assert single._kvcached_dsa_pool_count == 1
+    assert adapter.cache_geometry(scheduler) == adapter.cache_geometry(single)
