@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from kv_control import (
     check_unique_ipc_names,
+    effective_instance_env,
     extract_env_ipc_name,
     parse_instance_env,
     resolve_ipc_name,
@@ -123,7 +124,7 @@ def resolve_kv_ledger_dir(
         model = inst["model"]
         if model not in managed:
             continue
-        env = {**global_env, **parse_instance_env(inst)}
+        env = effective_instance_env(inst, global_env=global_env)
         directory = env.get(_LEDGER_DIR_ENV) or _DEFAULT_LEDGER_DIR
         dirs.setdefault(directory, model)
 
@@ -145,8 +146,7 @@ def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
     ``kvcached``, rejects ambiguous duplicate ``model`` entries when any
     instance opts in, and rejects IPC name collisions.
     """
-    global_ipc = extract_global_kvcached_env(raw_cfg).get(
-        "KVCACHED_IPC_NAME") or None
+    global_env = extract_global_kvcached_env(raw_cfg)
     raw_instances = list(raw_cfg.get("instances", []))
 
     model_counts: Dict[str, int] = {}
@@ -156,15 +156,14 @@ def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
 
     instances: Dict[str, str] = {}
     for inst in raw_instances:
-        env_ipc = extract_env_ipc_name(inst, global_ipc_name=global_ipc)
+        env_ipc = extract_env_ipc_name(inst, global_env=global_env)
         if inst.get("kvcached_control") is not None or env_ipc is not None:
             model = inst["model"]
             if model_counts[model] > 1:
                 raise ValueError(
                     f"ambiguous model {model!r}: multiple instances share "
                     "this model name")
-            instances[model] = resolve_ipc_name(inst,
-                                                global_ipc_name=global_ipc)
+            instances[model] = resolve_ipc_name(inst, global_env=global_env)
     check_unique_ipc_names(instances)
     resolve_kv_ledger_dir(raw_cfg, managed_models=list(instances))
     return instances
@@ -240,13 +239,13 @@ def ensure_tmux_session(session: str) -> bool:
 
 def collect_env_mods(inst: Dict[str, Any],
                      *,
-                     global_ipc_name: Optional[str] = None) -> Dict[str, str]:
+                     global_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Collect environment overrides from an *instance* configuration dict."""
     env = parse_instance_env(inst)
 
     if inst.get("kvcached_control") is not None:
         env["KVCACHED_IPC_NAME"] = resolve_ipc_name(
-            inst, global_ipc_name=global_ipc_name)
+            inst, global_env=global_env)
 
     return env
 
