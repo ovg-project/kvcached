@@ -25,6 +25,12 @@ from utils import collect_env_mods, extract_kv_instances
 from kvcached.utils import _sanitize_segment
 
 
+@pytest.fixture(autouse=True)
+def _clear_kvcached_env(monkeypatch):
+    monkeypatch.delenv("KVCACHED_IPC_NAME", raising=False)
+    monkeypatch.delenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", raising=False)
+
+
 class _FakeKVClient:
     def __init__(self, result, *, status_result=None):
         self._result = result

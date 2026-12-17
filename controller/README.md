@@ -218,3 +218,5 @@ python test_traffic_monitor.py
 An instance is managed by these endpoints when it sets `kvcached_control` or an effective `KVCACHED_IPC_NAME` in `engine_env`, `kvcached_env`, global `kvcached`, or the inherited process environment. `kvcached_control.ipc_name` takes precedence over `KVCACHED_IPC_NAME`.
 
 All managed instances must use the same `KVCACHED_PHYSICAL_GROWTH_LOCK_DIR`: YAML or instance overrides win, an absent setting inherits the process environment, and an explicit empty value resets the directory to `/dev/shm`. The frontend applies the same directory.
+
+`max` sets an instance's memory limit and `min` sets its reclaim floor. They are independent controls: `min` may exceed `max`, and the native ledger clamps the effective floor to the limit.
