@@ -925,26 +925,30 @@ int main() {
     upgraded.reset();
     unlink(legacy.c_str());
   }
-  {
-    // A second process owns the sampling lease. Waiting does not hold the
-    // shared data lock, and successful publication satisfies the waiter.
+  for (bool fresh : {false, true}) {
+    // Pause the lease holder just after or just before the driver read.
+    // Both publish after contention, but only a new read satisfies the waiter.
     auto budget = GpuBudget::connect(path, [] { return 10; });
     auto slot = budget->register_pool("waiting", 0);
-    int ready[2], resume[2];
+    static int ready[2], resume[2];
     assert(pipe(ready) == 0 && pipe(resume) == 0);
     auto pid = fork();
     assert(pid >= 0);
     if (!pid) {
       auto peer = GpuBudget::connect(path, [] { return 0; });
-      peer->recalibrate([&] {
-        signal_pipe(ready[1]);
-        await_pipe(resume[0]);
-        return 6;
+      static const int pause_at = fresh ? 71 : 72;
+      peer->set_accounting_test_hook([](int stage) {
+        if (stage == pause_at) {
+          signal_pipe(ready[1]);
+          await_pipe(resume[0]);
+        }
       });
+      assert(peer->recalibrate([] { return 6; }));
       _exit(0);
     }
     await_pipe(ready[0]);
     static std::atomic<bool> contended{false};
+    contended = false;
     budget->set_accounting_test_hook([](int stage) {
       if (stage == 70)
         contended = true;
@@ -957,16 +961,16 @@ int main() {
             return 19;
           },
           true));
-      assert(budget->snapshot(slot).budget_bytes == 6);
     });
     while (!contended)
       std::this_thread::yield();
+    // Waiting on the lease must not hold the data lock.
     budget->grant(slot, 1)->finish();
     signal_pipe(resume[1]);
     waiter.join();
-    assert(waiter_samples == 0);
     child_ok(pid);
-    assert(budget->snapshot(slot).budget_bytes == 6);
+    assert(waiter_samples == (fresh ? 0u : 1u));
+    assert(budget->snapshot(slot).budget_bytes == (fresh ? 6u : 19u));
     for (int fd : {ready[0], ready[1], resume[0], resume[1]})
       close(fd);
   }

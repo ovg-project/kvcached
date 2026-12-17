@@ -22,7 +22,7 @@
 
 namespace kvcached {
 namespace {
-constexpr uint64_t kMagic = 0x4b56425544473133ULL;
+constexpr uint64_t kMagic = 0x4b56425544473134ULL;
 constexpr uint64_t kSampleIntervalNs = 1000000000ULL;
 constexpr size_t kInstances = 128;
 constexpr size_t kPools = 1024;
@@ -155,6 +155,9 @@ struct GpuBudget::Shared {
   Observed<uint64_t> magic;
   Observed<uint64_t> sequence;
   Observed<uint64_t> budget;
+  // Waiters need a read that started after their request. Periodic sampling
+  // is throttled from publication, even when the driver or the lock is slow.
+  Observed<uint64_t> last_sample_started_ns;
   Observed<uint64_t> last_sample_ns;
   Observed<uint64_t> retired_bytes;
   Observed<uint64_t> next_generation;
@@ -364,10 +367,12 @@ GpuBudget::GpuBudget(const std::string &path, const Sampler &sampler)
         publish(shared_->magic, 0);
     }
     if (first) {
+      const auto sample_started = monotonic_ns();
       const auto initial_budget = sampled_capacity(0, sampler().effective);
       Locked lock(*this);
       *shared_ = Shared{};
       shared_->budget = initial_budget;
+      shared_->last_sample_started_ns = sample_started;
       shared_->last_sample_ns = monotonic_ns();
       shared_->next_generation = shared_->last_sample_ns;
       publish(shared_->magic, kMagic);
@@ -1598,11 +1603,14 @@ bool GpuBudget::recalibrate_with_lease(int calibration_fd,
       if (fstat(fd_, &held) < 0 || fstat(calibration_fd, &selected) < 0 ||
           held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
         throw std::runtime_error("KV budget calibration segment was replaced");
-      if (started && shared_->last_sample_ns > started)
+      if (started && shared_->last_sample_started_ns > started)
         return true;
       sample = begin_sample_locked();
     }
+    accounting_test_hook(71);
+    const auto sample_started = monotonic_ns();
     sample.room = sampler();
+    accounting_test_hook(72);
     Locked lock(*this);
     StartupSample status;
     const auto capacity = sampled_budget_locked(sample, sample.room.effective,
@@ -1616,6 +1624,7 @@ bool GpuBudget::recalibrate_with_lease(int calibration_fd,
     }
     publish(shared_->budget, capacity);
     shared_->last_sample_ns = monotonic_ns();
+    shared_->last_sample_started_ns = sample_started;
     if (startup) {
       *startup = snapshot_locked(slot);
       startup->unreflected_bytes = status.unreflected;
