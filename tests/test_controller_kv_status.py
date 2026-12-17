@@ -33,6 +33,12 @@ from utils import (
 from kvcached.utils import _sanitize_segment
 
 
+@pytest.fixture(autouse=True)
+def _clear_kvcached_env(monkeypatch):
+    monkeypatch.delenv("KVCACHED_IPC_NAME", raising=False)
+    monkeypatch.delenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", raising=False)
+
+
 class _FakeKVClient:
     def __init__(self, statuses, *, available=True):
         self._statuses = statuses
@@ -402,22 +408,112 @@ def test_kv_ledger_dir_matches_managed_workers_and_rejects_split_dirs():
         extract_kv_instances(cfg_conflict)
 
 
-async def test_frontend_uses_managed_worker_ledger_dir(tmp_path, monkeypatch):
-    ledger_dir = "/tmp/kv-ledger-test"
+def test_inherited_env_ipc_name_and_ledger_dir(monkeypatch):
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "inherited-ipc")
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/tmp/inherited")
+    inst = {"name": "a", "model": "m/one"}
+    assert extract_kv_instances({"instances": [inst]}) == {
+        "m/one": "inherited-ipc"
+    }
+    assert resolve_ipc_name(inst) == "inherited-ipc"
+    assert resolve_kv_ledger_dir({"instances": [inst]}) == "/tmp/inherited"
+
+    managed = {
+        "name": "a",
+        "model": "m/one",
+        "kvcached_control": {},
+    }
+    assert collect_env_mods(managed)["KVCACHED_IPC_NAME"] == "inherited-ipc"
+
+    reset = {
+        "name": "a",
+        "model": "m/one",
+        "kvcached_env": [
+            "KVCACHED_IPC_NAME=",
+            "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=",
+        ],
+    }
+    assert extract_kv_instances({"instances": [reset]}) == {}
+    assert resolve_kv_ledger_dir({"instances": [reset]}) is None
+
+    reset_managed = {
+        "name": "a",
+        "model": "m/one",
+        "kvcached_control": {},
+        "kvcached_env": [
+            "KVCACHED_IPC_NAME=",
+            "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=",
+        ],
+    }
+    assert extract_kv_instances({"instances": [reset_managed]}) == {
+        "m/one": "a"
+    }
+    assert collect_env_mods(reset_managed)["KVCACHED_IPC_NAME"] == "a"
+    assert resolve_kv_ledger_dir({"instances": [reset_managed]}) == "/dev/shm"
+
+    reset_global = {
+        "kvcached": {
+            "kvcached_ipc_name": "",
+            "kvcached_physical_growth_lock_dir": "",
+        },
+        "instances": [inst],
+    }
+    assert extract_kv_instances(reset_global) == {}
+    assert resolve_kv_ledger_dir(reset_global) is None
+
+
+@pytest.mark.parametrize(
+    "kvcached_yaml,instance_env_yaml,inherited,expected",
+    [
+        (
+            "kvcached:\n"
+            "  kvcached_physical_growth_lock_dir: /tmp/kv-ledger-test\n",
+            "",
+            "/wrong",
+            "/tmp/kv-ledger-test",
+        ),
+        ("", "", "/tmp/kv-ledger-test", "/tmp/kv-ledger-test"),
+        (
+            "",
+            "    kvcached_env:\n"
+            "      - KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=\n",
+            "/tmp/kv-ledger-test",
+            "/dev/shm",
+        ),
+        (
+            "kvcached:\n  kvcached_physical_growth_lock_dir: \"\"\n",
+            "",
+            "/tmp/kv-ledger-test",
+            "/dev/shm",
+        ),
+        ("", "", None, "/dev/shm"),
+    ],
+)
+async def test_frontend_uses_managed_worker_ledger_dir(
+    tmp_path,
+    monkeypatch,
+    kvcached_yaml,
+    instance_env_yaml,
+    inherited,
+    expected,
+):
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        "kvcached:\n"
-        f"  kvcached_physical_growth_lock_dir: {ledger_dir}\n"
+        kvcached_yaml +
         "instances:\n"
         "  - name: worker1\n"
         "    model: meta-llama/Llama-3.2-1B\n"
         "    engine: vllm\n"
         "    engine_args:\n"
-        "      - --port=12345\n"
+        "      - --port=12345\n" +
+        instance_env_yaml +
         "    kvcached_control:\n"
         "      ipc_name: inst1\n"
     )
-    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/wrong")
+    if inherited is None:
+        monkeypatch.delenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", raising=False)
+    else:
+        monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", inherited)
     captured = {}
 
     class FakeFrontend:
@@ -435,12 +531,12 @@ async def test_frontend_uses_managed_worker_ledger_dir(tmp_path, monkeypatch):
         "frontend.py", "--config_path", str(config_path), "--port", "8080"
     ])
     await frontend_module.main()
-    assert captured["ledger_dir"] == ledger_dir
+    assert captured["ledger_dir"] == expected
     assert captured["kv_instances"] == {"meta-llama/Llama-3.2-1B": "inst1"}
     monkeypatch.setattr(frontend_module, "MultiLLMFrontend", real_frontend)
 
     def get_limit(ipc_name):
-        if os.environ.get("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR") != ledger_dir:
+        if os.environ.get("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR") != expected:
             return {
                 "instance": ipc_name,
                 "status": "unavailable",

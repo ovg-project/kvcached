@@ -189,8 +189,7 @@ def _launch_instances(instances_cfg: List[Dict[str, Any]],
         cmd = _build_command(inst)
         env_mod = {
             **global_env,
-            **collect_env_mods(
-                inst, global_ipc_name=global_env.get("KVCACHED_IPC_NAME")),
+            **collect_env_mods(inst, global_env=global_env),
         }
         try:
             launch_in_tmux(session_name, inst["name"], cmd, env_mod, inst)

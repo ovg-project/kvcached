@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -42,23 +43,44 @@ def parse_instance_env(inst: Mapping[str, Any]) -> dict[str, str]:
     return env
 
 
-def extract_env_ipc_name(inst: Mapping[str, Any],
-                         *,
-                         global_ipc_name: str | None = None) -> str | None:
+def effective_instance_env(
+        inst: Mapping[str, Any],
+        *,
+        global_env: Mapping[str, str] | None = None,
+        inherited_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Merge inherited, global YAML, and instance env (last wins).
+
+    Explicit empty values are preserved so callers can distinguish a reset
+    from an absent setting.
+    """
+    env = dict(os.environ if inherited_env is None else inherited_env)
+    if global_env:
+        env.update(global_env)
+    env.update(parse_instance_env(inst))
+    return env
+
+
+def extract_env_ipc_name(
+        inst: Mapping[str, Any],
+        *,
+        global_env: Mapping[str, str] | None = None,
+        inherited_env: Mapping[str, str] | None = None) -> str | None:
     """Return the effective ``KVCACHED_IPC_NAME`` for an instance, or ``None``."""
-    env = parse_instance_env(inst)
-    if "KVCACHED_IPC_NAME" in env:
-        return env["KVCACHED_IPC_NAME"] or None
-    return global_ipc_name or None
+    env = effective_instance_env(inst,
+                                 global_env=global_env,
+                                 inherited_env=inherited_env)
+    return env.get("KVCACHED_IPC_NAME") or None
 
 
-def resolve_ipc_name(inst: Mapping[str, Any],
-                     *,
-                     global_ipc_name: str | None = None) -> str:
+def resolve_ipc_name(
+        inst: Mapping[str, Any],
+        *,
+        global_env: Mapping[str, str] | None = None,
+        inherited_env: Mapping[str, str] | None = None) -> str:
     """Resolve the kvcached ledger IPC name for a configured instance.
 
     Precedence: ``kvcached_control.ipc_name``, effective ``KVCACHED_IPC_NAME``
-    from ``engine_env`` / ``kvcached_env`` (or global ``kvcached``), ``name``,
+    from inherited environment / global ``kvcached`` / instance env, ``name``,
     then the model basename.
     """
     control = inst.get("kvcached_control")
@@ -70,7 +92,9 @@ def resolve_ipc_name(inst: Mapping[str, Any],
             return _sanitize_ipc_name(str(explicit),
                                       field="kvcached_control.ipc_name")
 
-    env_ipc = extract_env_ipc_name(inst, global_ipc_name=global_ipc_name)
+    env_ipc = extract_env_ipc_name(inst,
+                                   global_env=global_env,
+                                   inherited_env=inherited_env)
     if env_ipc is not None:
         sanitized = _sanitize_segment(env_ipc)
         if sanitized != env_ipc:
