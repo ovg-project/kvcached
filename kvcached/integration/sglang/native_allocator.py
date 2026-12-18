@@ -13,10 +13,12 @@ from __future__ import annotations
 from typing import Any, Callable, List, Optional
 
 from kvcached.integration.sglang.patches import (
+    _SGLANG_BATCH_ALLOCATION,
     _sglang_budget_available,
     _sglang_budget_move,
     _sglang_capacity_miss,
     _sglang_group_capacity_miss,
+    _sglang_journal_undo,
     _sglang_note_unfit,
     _sglang_priority_decode_miss,
 )
@@ -26,20 +28,22 @@ logger = get_kvcached_logger()
 
 
 def native_backing_eligible(size: int, kvcache: Any, standalone_pool_cls: Optional[type],
-                            world_size: int) -> bool:
+                            pipeline_stages: int) -> bool:
     """Whether a paged allocator for ``kvcache`` can use native allocation.
 
-    The first slice covers a standalone elastic MHA pool on one GPU. SWA
+    Covers a standalone elastic MHA pool, on one GPU or under TP. SWA
     sub-pools carry an allocation label, hybrid-linear and DSV4 allocators
     receive composite pools, and HiSparse widens the logical size past the
-    pool's rows; all of them keep the elastic allocator.
+    pool's rows; all of them keep the elastic allocator. So does a pipeline:
+    its decode gate stays native, without the group verdict this allocator
+    relies on.
     """
     return (standalone_pool_cls is not None
             and type(kvcache) is standalone_pool_cls
             and getattr(kvcache, "allocation_label", None) is None
             and getattr(kvcache, "kvcached_allocator", None) is not None
             and getattr(kvcache, "size", None) == size
-            and world_size == 1)
+            and pipeline_stages == 1)
 
 
 def _page_ids_tensor(ids: List[int], device: Any) -> Any:
@@ -57,6 +61,10 @@ class NativeBackedPagedAllocatorMixin:
     first moves the missing IDs, mapped, from kvcached into it. Freed pages
     go back to kvcached instead of the native list, so idle pages stay
     visible to page-aware eviction and to reclamation.
+
+    Under TP the ranks must keep the same count on their lists, since
+    ``available_size`` includes it. Whenever the ranks agree that a step
+    misses, every rank empties its list back into kvcached.
     """
 
     # Members supplied by SGLang's PagedTokenToKVPoolAllocator.
@@ -84,6 +92,11 @@ class NativeBackedPagedAllocatorMixin:
         self.kvcached_allocator: Any = None
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)  # type: ignore[call-arg]
         self.kvcached_allocator = kvcache.kvcached_allocator
+        # The batch window this allocator last took pages in, with its list
+        # at the window's start and the IDs it moved in since.
+        self._window_journal: Any = None
+        self._window_start: Any = None
+        self._window_supplied: List[int] = []
         logger.info("Native SGLang page allocation over elastic supply: size=%d, page_size=%d",
                     size, page_size)
 
@@ -107,8 +120,47 @@ class NativeBackedPagedAllocatorMixin:
         if ids is None:
             return False
         _sglang_budget_move(manager, -len(ids))
+        if self._window_journal is not None:
+            self._window_supplied.extend(ids)
         super()._release_page_ids(_page_ids_tensor(ids, self.device))  # type: ignore[misc]
         return True
+
+    def _return_native_pages(self) -> None:
+        """Move every page on the native free list back to kvcached.
+
+        Reads the list on the host, so it runs only on a miss.
+        """
+        ids = self.free_pages.tolist()
+        self.free_pages = self.free_pages.new_empty(0)
+        if ids:
+            self.kvcached_allocator.free(ids)
+            _sglang_budget_move(self.kvcached_allocator, len(ids))
+
+    def _open_window_rollback(self) -> None:
+        """Let a batch rollback undo what this allocator takes in the window.
+
+        A TP peer's miss rolls back a batch this rank allocated. The native
+        kernels took pages from the list without telling kvcached, so the
+        rollback returns the list as it was when the window opened, plus the
+        pages moved in since, and leaves the list empty on every rank.
+        """
+        journal = getattr(_SGLANG_BATCH_ALLOCATION, "journal", None)
+        if (not getattr(_SGLANG_BATCH_ALLOCATION, "active", False) or journal is None
+                or journal is self._window_journal):
+            return
+        self._window_journal = journal
+        self._window_start = self.free_pages
+        self._window_supplied = []
+        _sglang_journal_undo(self._rollback_window)
+
+    def _rollback_window(self) -> None:
+        start, supplied = self._window_start, self._window_supplied
+        self._window_start, self._window_supplied = None, []
+        self.free_pages = start
+        self._return_native_pages()
+        if supplied:
+            self.kvcached_allocator.free(supplied)
+            _sglang_budget_move(self.kvcached_allocator, len(supplied))
 
     def _ensure_or_miss(self, count: int) -> bool:
         """Like ``_ensure_native_pages``, reporting a shortfall as a capacity miss.
@@ -122,6 +174,7 @@ class NativeBackedPagedAllocatorMixin:
         return False
 
     def alloc(self, need_size: int) -> Any:
+        self._open_window_rollback()
         if not self._ensure_or_miss(need_size // self.page_size):
             return None
         return super().alloc(need_size)  # type: ignore[misc]
@@ -134,6 +187,7 @@ class NativeBackedPagedAllocatorMixin:
         if num_new_pages is None:
             num_new_pages = int(get_num_new_pages(
                 seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu))
+        self._open_window_rollback()
         if not self._ensure_or_miss(num_new_pages):
             return None
         return super().alloc_extend(  # type: ignore[misc]
@@ -156,7 +210,7 @@ class NativeBackedPagedAllocatorMixin:
         shortage has to surface here, where the scheduler retracts.
         """
         if _sglang_priority_decode_miss(self.kvcached_allocator, requests):
-            return not _sglang_group_capacity_miss(True)
+            return self._agree_decode_fits(local_miss=True)
         # The native gate evicts and compares available_size(), which counts
         # what kvcached can still supply.
         fits = super().check_decode_capacity(  # type: ignore[misc]
@@ -166,7 +220,16 @@ class NativeBackedPagedAllocatorMixin:
         local_miss = not fits or not self._ensure_native_pages(need)
         if local_miss:
             _sglang_note_unfit(need)
-        return not _sglang_group_capacity_miss(local_miss)
+        return self._agree_decode_fits(local_miss)
+
+    def _agree_decode_fits(self, local_miss: bool) -> bool:
+        if not _sglang_group_capacity_miss(local_miss):
+            return True
+        # A rank that supplied its pages before a peer missed would otherwise
+        # count them in its next available_size(), and the ranks would admit
+        # different batches.
+        self._return_native_pages()
+        return False
 
     def _release_page_ids(self, *page_ids: Any) -> None:
         # Every native free path (free, free_page_ids, free_segment and

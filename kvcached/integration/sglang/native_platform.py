@@ -71,7 +71,6 @@ def native_paged_allocator_cls() -> type:
         build_native_paged_allocator_cls,
         native_backing_eligible,
     )
-    from kvcached.integration.sglang.patches import _resolve_sglang_parallel_context
     from kvcached.integration.sglang.rank_groups import pipeline_stages
 
     def fallback() -> type:
@@ -82,10 +81,9 @@ def native_paged_allocator_cls() -> type:
     def eligible(size: int, kvcache: Any) -> bool:
         import sglang.srt.mem_cache.memory_pool as memory_pool_mod
 
-        _, tp_size, _ = _resolve_sglang_parallel_context()
         return native_backing_eligible(
             size, kvcache, getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
-            tp_size * pipeline_stages())
+            pipeline_stages())
 
     return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible)
 
