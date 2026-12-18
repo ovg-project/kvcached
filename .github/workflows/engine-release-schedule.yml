@@ -1,23 +1,28 @@
-name: Discover upstream engine releases
+name: Track engine releases and model architectures
 
 on:
   schedule:
-    - cron: '19 * * * *'
+    - cron: '19 1 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: kvcached-compat-watch
+  cancel-in-progress: false
 
 permissions:
   contents: read
   issues: write
 
 jobs:
-  release:
-    if: (vars.ENGINE_RELEASE_COMPAT_ENABLED == 'true' || vars.VLLM_RELEASE_COMPAT_ENABLED == 'true') && github.run_attempt == 1
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        engine: [vllm, sglang]
-    uses: ./.github/workflows/vllm-release-compat.yml
-    with:
-      engine: ${{ matrix.engine }}
-    secrets: inherit
+  discover:
+    if: github.repository == 'ovg-project/kvcached' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check .github/compat-watch.json (manual runs only preview)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/engine_release_discovery.py

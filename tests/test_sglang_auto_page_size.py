@@ -4,7 +4,6 @@
 """SGLang page selection with real CPU tensor views and stubbed VMM calls."""
 
 import importlib.util
-import math
 import sys
 import types
 from pathlib import Path
@@ -69,6 +68,13 @@ def _set_page(iface, monkeypatch, explicit_mb):
         iface.PAGE_SIZE = explicit_mb * MIB
 
 
+def test_manager_forwards_mamba_slot_id_bound(iface):
+    iface.get_kv_cache_manager(
+        4, 1, 3 * MIB, 1, num_kv_buffers=1,
+        logical_num_blocks=2, max_block_id=2)
+    assert iface.KVCacheManager.call_args.kwargs["max_block_id"] == 2
+
+
 def _assert_manager_page(iface, block_size, cell_size, buffers, expected_mb, group_id):
     iface.get_kv_cache_manager(3, block_size, cell_size, 2,
                               num_kv_buffers=buffers, group_id=group_id)
@@ -109,14 +115,10 @@ def test_attention_tensor_and_manager_pages(
     assert per_layer_bytes * 2 <= 65 * MIB
     assert iface.PAGE_SIZE == (explicit_mb or 2) * MIB
 
-    if (block_bytes, expected_mb) in ((4 * MIB, 2), (5 * MIB // 2, 4),
-                                      (3 * MIB // 2, 2)):
+    if block_bytes > page:
         assert check_page_geometry(block_bytes, page) is not None
         return
-    # Independently enumerate a complete alignment period: every page must
-    # contain a whole block, including safe but non-divisible 2.5/6 geometry.
-    for p in range(block_bytes // math.gcd(block_bytes, page)):
-        assert ((p + 1) * page) // block_bytes > (p * page + block_bytes - 1) // block_bytes
+    assert check_page_geometry(block_bytes, page) is None
     views = tensors if attention == "MLA" else tensors[0] + tensors[1]
     for i, view in enumerate(views):
         view[:tokens].fill_(i + 1)

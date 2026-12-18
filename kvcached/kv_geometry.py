@@ -1,16 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""Physical-page geometry of fixed-size KV blocks.
-
-vLLM places block ``k`` of a pool at ``k * block_mem_size``, and kvcached maps
-physical memory in ``page_size`` pages. A block that straddles a page boundary
-belongs to no page (``InternalPage.get_block_range``), so when blocks do not
-tile the page some block ids are never usable, and when a block is larger than
-half a page some pages hold no whole block at all: such a page would be mapped
-and could never be released. Pure functions only, so this is testable without
-the compiled extension.
-"""
+"""Physical-page geometry of fixed-size KV blocks."""
 
 from math import gcd
 from typing import Optional
@@ -20,6 +11,15 @@ MIB = 1024 * 1024
 PAGE_GRANULARITY = 2 * MIB
 # Do not grow a block by more than this factor to make it tile a page.
 MAX_BLOCK_GROWTH = 2
+
+
+def backing_blocks_for_capacity(logical_num_blocks: int, block_mem_size: int,
+                                page_size: int) -> int:
+    """Round the logical extent up to the physical pages that cover it."""
+    if logical_num_blocks < 0 or block_mem_size <= 0 or page_size < block_mem_size:
+        raise ValueError("capacity must be nonnegative and blocks must fit a positive page")
+    pages = -(-logical_num_blocks * block_mem_size // page_size)
+    return -(-pages * page_size // block_mem_size)
 
 
 def has_zero_capacity_pages(block_mem_size: int, page_size: int) -> bool:
@@ -89,24 +89,12 @@ def recommend_page_geometry(block_size: int,
 def check_page_geometry(block_mem_size: int,
                         page_size: int,
                         block_size: Optional[int] = None) -> Optional[str]:
-    """Return an error message when the block cannot be managed in this page.
-
-    Unusable geometries: a block larger than a page (no page holds one), and a
-    block that leaves some page with no whole block (that page would stay
-    mapped forever). ``block_size`` (tokens per block) enables a concrete
-    ``--block-size`` suggestion.
-    """
-    if block_mem_size <= page_size and not has_zero_capacity_pages(
-            block_mem_size, page_size):
+    """Recommend a supported geometry when a block exceeds one page."""
+    if block_mem_size <= page_size:
         return None
+    problem = (f"the KV block ({block_mem_size} bytes, {block_mem_size / MIB:.2f} MiB) "
+               f"is larger than the page ({page_size // MIB} MiB)")
     page_mb = page_size // MIB
-    problem = (
-        f"the KV block ({block_mem_size} bytes, {block_mem_size / MIB:.2f} MiB) "
-        f"is larger than the page ({page_mb} MiB)"
-        if block_mem_size > page_size else
-        f"the KV block ({block_mem_size} bytes, {block_mem_size / MIB:.2f} MiB) "
-        f"does not tile the {page_mb} MiB page, so some pages would hold no "
-        f"whole block and stay mapped")
     advice = []
     if block_size and block_mem_size % block_size == 0:
         bytes_per_token = block_mem_size // block_size

@@ -16,6 +16,67 @@ import torch
 from kvcached.integration.vllm import interfaces, patches
 
 
+def test_v2_dense_dsa_binds_and_copies_both_planes(monkeypatch):
+    from kvcached.integration.vllm.model_runner_v2_028 import (
+        VLLM_028_MRV2_RANGE,
+        GPUModelRunnerV2Patch,
+        VersionRange,
+    )
+
+    if not VersionRange(VLLM_028_MRV2_RANGE).contains(importlib.metadata.version("vllm")):
+        pytest.skip("This V2 adapter targets vLLM 0.28")
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+    from vllm.v1 import kv_cache_interface as iface
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+    from vllm.v1.worker.gpu import model_runner
+
+    class Runner:
+        pass
+
+    target = ModuleType(model_runner.__name__)
+    setattr(target, "GPUModelRunner", Runner)
+    setattr(target, "init_kv_cache", model_runner.init_kv_cache)
+    setattr(target, "copy_kv_cache_blocks_inplace", model_runner.copy_kv_cache_blocks_inplace)
+    assert GPUModelRunnerV2Patch().apply(target)
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    monkeypatch.setattr(interfaces, "create_kv_tensors",
+                        lambda size, *args, **kwargs: [torch.empty(size, dtype=torch.int8)])
+    monkeypatch.setattr(interfaces, "_created_kv_tensor_capacity", {})
+    index = DeepseekV32IndexerCache.get_kv_cache_spec(SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=64), dtype=torch.uint8, head_dim=132), None)
+    mla = iface.MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=576,
+                                 dtype=torch.bfloat16)
+    specs = {"layers.0.mla": mla, "layers.0.indexer": index}
+    group = iface.KVCacheGroupSpec(list(specs), iface.UniformTypeKVCacheSpecs(
+        block_size=64, kv_cache_specs=specs))
+    num_blocks = 32
+    config = iface.KVCacheConfig(num_blocks, [
+        iface.KVCacheTensor(num_blocks * s.page_size_bytes, [name]) for name, s in specs.items()
+    ], [group])
+    groups = [[SimpleNamespace(layer_names=[name], kv_cache_spec=s, kv_cache_group_id=0,
+                               backend=(FlashMLASparseBackend if s is mla else DeepseekV32IndexerBackend))
+               for name, s in specs.items()]]
+
+    class Layer:
+        kv_cache: torch.Tensor
+        bind_kv_cache = DeepseekV32IndexerCache.bind_kv_cache
+
+    context = {name: Layer() for name in specs}
+    model = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context),
+                            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa")))
+    caches: list = []
+    views = target.init_kv_cache(caches, context, config, groups, torch.device("cpu"), "auto", [64], model)
+    assert len(caches) == 2
+    for i, (name, view) in enumerate(views.items(), start=1):
+        assert view is context[name].kv_cache
+        assert view.shape == (num_blocks, 64, specs[name].head_size)
+        view[29].fill_(i)
+        view[30].zero_()
+    target.copy_kv_cache_blocks_inplace(caches, num_blocks, [(29, 30)])
+    assert all(torch.equal(view[29], view[30]) for view in views.values())
+
+
 @pytest.mark.parametrize("contiguous", [False, True])
 def test_v1_mamba_views_bind_with_installed_vllm(contiguous):
     from vllm.model_executor.layers.mamba.abstract import MambaBase

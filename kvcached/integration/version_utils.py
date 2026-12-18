@@ -19,33 +19,47 @@ logger = get_kvcached_logger()
 
 
 class VersionRange:
-    """Represents a version range like '>=0.9.0,<0.10.1' or '>=0.10.1'"""
+    """Comma-separated constraints with optional alternatives joined by ||.
+
+    The stable constraint excludes development and pre-release builds.
+    A bare release after || also accepts local builds of that release.
+    Explicit comparisons, including ==, still compare full versions.
+    """
 
     def __init__(self, range_spec: str):
         self.range_spec = range_spec
-        self.constraints = self._parse_range(range_spec)
+        bounds, *alternatives = range_spec.split("||")
+        self.alternatives = [self._parse_range(bounds)]
+        self.additional_releases: set[version.Version] = set()
+        for alternative in alternatives:
+            part = alternative.strip()
+            if "," in part or part == "stable" or part.startswith(("<", ">", "=")):
+                self.alternatives.append(self._parse_range(part))
+            else:
+                self.additional_releases.add(version.parse(part))
 
     def contains(self, ver: str) -> bool:
         """Check if version falls within this range"""
         try:
             v = version.parse(ver)
-            for constraint in self.constraints:
-                if not constraint(v):
-                    return False
-            return True
+            if self.additional_releases and version.parse(v.public) in self.additional_releases:
+                return True
+            return any(all(check(v) for check in group) for group in self.alternatives)
         except Exception as e:
             logger.warning(f"Error checking version {ver} against range {self.range_spec}: {e}")
             return False
 
     def _parse_range(self, range_spec: str) -> List[Callable]:
         """Parse range specifications like '>=0.9.0,<0.10.1' into constraint functions"""
-        constraints = []
+        constraints: List[Callable] = []
 
         # Split by comma and process each constraint
         for constraint_str in range_spec.split(","):
             constraint_str = constraint_str.strip()
 
-            if constraint_str.startswith(">="):
+            if constraint_str == "stable":
+                constraints.append(lambda v: not v.is_prerelease)
+            elif constraint_str.startswith(">="):
                 min_version = version.parse(constraint_str[2:])
                 constraints.append(lambda v, mv=min_version: v >= mv)
             elif constraint_str.startswith(">"):
