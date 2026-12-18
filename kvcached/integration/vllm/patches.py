@@ -417,7 +417,6 @@ _MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0")
 _SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
 VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
-VLLM_028_PLUS_RANGE = f">=0.28.0,{_SUPPORTED_CEILING}"
 VLLM_MRV2_RANGE = f">=0.29.0,{_SUPPORTED_CEILING}"
 VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
 
@@ -3343,7 +3342,7 @@ class HybridBlockSizeAlignPatch(VersionAwarePatch, BasePatch):
 class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     """Do not re-publish an old prompt boundary from a running Mamba state.
 
-    In 0.28/0.29 async decode, allocate_slots() can clamp cache publication
+    During async decode, allocate_slots() can clamp cache publication
     to the prompt length after the boundary's hash has moved to a CoW snapshot.
     Registering the running source again queues another copy on the next step,
     this time of an advanced state under the old hash. Keep the original
@@ -3356,8 +3355,9 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     target_module = "vllm.v1.core.single_type_kv_cache_manager"
     target_class = "MambaManager"
     patch_name = "mamba_partial_tail"
-    # From 0.32 the native reusable checkpoint precedes the prompt end.
-    supported_versions = ">=0.28.0,<0.32.0.dev0"
+    # 0.26 introduced partial tails. From 0.32 the native reusable checkpoint
+    # precedes the prompt end.
+    supported_versions = ">=0.26.0,<0.32.0.dev0"
 
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
@@ -3717,21 +3717,17 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
 
         logger = self.logger
 
-        repair_native_retry = self.detected_version is not None and VersionRange(
-            VLLM_028_PLUS_RANGE).contains(self.detected_version)
-
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
                 return original_allocate_slots(self, *args, **kwargs)
             attempt = None
             coordinator = getattr(self, "coordinator", None)
-            if coordinator is not None:
-                _record_blocks_to_allocate(coordinator)
             dense = getattr(getattr(coordinator, "block_pool", None), "_dense_blocks", None)
             step_before = dense.step_blocks if dense is not None else 0
-            if coordinator is not None and (repair_native_retry or dense is not None):
+            if coordinator is not None:
                 from kvcached.integration.vllm.allocation_attempt import AllocationAttempt
 
+                _record_blocks_to_allocate(coordinator)
                 attempt = getattr(self, "_kvcached_allocation_attempt", None)
                 if attempt is None:
                     attempt = AllocationAttempt(coordinator)
