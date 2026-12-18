@@ -154,7 +154,7 @@ setup_sglang_from_source() {
 
 # Dispatch helper wrappers that pick defaults when VERSION is not provided
 setup_vllm() {
-    local _default_ver="0.30.0"
+    local _default_ver="0.35.0"
     local _version=${version:-"$_default_ver"}
 
     if [[ "$method" == "source" ]]; then
@@ -165,7 +165,7 @@ setup_vllm() {
 }
 
 setup_sglang() {
-    local _version=${version:-"0.5.20"}
+    local _version=${version:-"1.0.0"}
 
     if [[ "$method" == "source" ]]; then
         setup_sglang_from_source "$_version"
@@ -185,13 +185,13 @@ ${BOLD}${CYAN}Arguments:${RESET}
   ${BOLD}--engine${RESET}            Target engine to set up (vllm, sglang) [required]
   ${BOLD}--method${RESET}            Engine installation method: pip (default) or source
   ${BOLD}--version${RESET}           Specific engine version to install. Default versions:
-        - vllm   : 0.30.0
-        - sglang : 0.5.20
+        - vllm   : 0.35.0
+        - sglang : 1.0.0
 
 ${BOLD}${CYAN}Examples:${RESET}
-  $0 --engine vllm                                     # vLLM 0.30.0 (pip) + kvcached (source)
-  $0 --engine vllm --method source --version 0.30.0    # vLLM 0.30.0 (source) + kvcached (source)
-  $0 --engine sglang --method source --version 0.5.20  # sglang 0.5.20 (source) + kvcached (source)
+  $0 --engine vllm                                     # vLLM 0.35.0 (pip) + kvcached (source)
+  $0 --engine vllm --method source --version 0.35.0    # vLLM 0.35.0 (source) + kvcached (source)
+  $0 --engine sglang --method source --version 1.0.0   # sglang 1.0.0 (source) + kvcached (source)
 EOF
 }
 
