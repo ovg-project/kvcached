@@ -283,11 +283,11 @@ def test_draft_scope_and_cpu_verification(tmp_path, monkeypatch):
     for path in (adapter, test, manifest):
         path.parent.mkdir(parents=True, exist_ok=True)
     adapter.write_text("def count(): return 1\n")
-    test.write_text("def test_count(): assert True\n")
+    test.write_text("import runpy\n\ndef test_count():\n    assert True\n")
     manifest.write_text(test.as_posix() + "\n")
     edit = dict(path=adapter.as_posix(), before="return 1", after="return 2")
     check = dict(path=test.as_posix(), before="assert True",
-                 after="from kvcached.integration.vllm.adapter import count; assert count() == 2")
+                 after='assert runpy.run_path("kvcached/integration/vllm/adapter.py")["count"]() == 2')
     for bad in ([edit], [check], [dict(edit, path=".github/workflows/run.yml"), check],
                 [dict(edit, before="wrong"), check], [dict(edit, after="pass\n" * 81), check]):
         with pytest.raises(ValueError):
