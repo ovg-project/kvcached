@@ -87,6 +87,7 @@ class SleepManager:
         # "sleeping" as soon as new work is paused, before the offload ends),
         # so the model is neither woken nor routed to until the call ends.
         self._pending_sleeps: Dict[str, asyncio.Task] = {}
+        self._unknown_sleeps: Dict[str, bool] = {}
         # Models whose sleep state was last confirmed against the engine. A
         # new controller knows nothing, and a sleep call that fails or times
         # out may still have put the engine to sleep.
@@ -152,7 +153,7 @@ class SleepManager:
         if model_name in self.sleeping_models:
             logger.info(f"Model {model_name} is already sleeping")
             return False
-        if model_name in self._pending_sleeps:
+        if self._sleep_unresolved(model_name):
             logger.info(f"Model {model_name} is still finishing a sleep call")
             return False
 
@@ -188,7 +189,14 @@ class SleepManager:
                     host = model_config.get("host", "localhost")
                     port = model_config.get("port", "8000")
 
-                    success = await self._call_vllm_sleep_api(host, port, level=1)
+                    try:
+                        success = await self._call_vllm_sleep_api(host, port, level=1)
+                    except asyncio.CancelledError:
+                        self._guard_unknown_sleep(model_name, manual)
+                        raise
+                    if success is None:
+                        self._guard_unknown_sleep(model_name, manual)
+                        return False
                     if not success:
                         self._verified.discard(model_name)
                         # A timed-out `wait` sleep still runs in the engine.
@@ -239,12 +247,39 @@ class SleepManager:
         finally:
             self._sleep_transitions.discard(model_name)
 
+    def _guard_unknown_sleep(self, model_name: str, manual: bool) -> None:
+        # A paused scheduler reports asleep before offload completes. Only
+        # independent confirmation by the operator can resolve a lost reply.
+        self._verified.discard(model_name)
+        self._unknown_sleeps[model_name] = manual
+        logger.error(f"Lost sleep response for {model_name}; wake and routing "
+                     "blocked until the engine transition is reconciled")
+
+    async def reconcile_unknown_sleep(self, model_name: str, *,
+                                      offloaded: bool) -> None:
+        """Apply an independently confirmed outcome, never an is_sleeping probe."""
+        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+            if model_name not in self._unknown_sleeps:
+                return
+            manual = self._unknown_sleeps.pop(model_name)
+            if offloaded:
+                self._record_sleep(model_name, manual)
+            else:
+                self._verified.add(model_name)
+
+    def _sleep_unresolved(self, model_name: str) -> bool:
+        return (model_name in self._pending_sleeps
+                or model_name in self._unknown_sleeps)
+
     def _settle_pending_sleep(self, model_name: str, manual: bool,
                               task: asyncio.Task) -> None:
         if self._pending_sleeps.get(model_name) is not task:
             return
         del self._pending_sleeps[model_name]
-        if task.cancelled() or task.result() is not True:
+        if task.cancelled() or task.result() is None:
+            self._guard_unknown_sleep(model_name, manual)
+            return
+        if task.result() is not True:
             self._verified.discard(model_name)
             return
         self._record_sleep(model_name, manual)
@@ -275,7 +310,7 @@ class SleepManager:
                             model_name: str,
                             *,
                             respect_manual_hold: bool) -> bool:
-        if model_name in self._pending_sleeps:
+        if self._sleep_unresolved(model_name):
             logger.info(f"Model {model_name} is still finishing a sleep call; "
                         f"not waking it before the offload ends")
             return False
@@ -368,6 +403,8 @@ class SleepManager:
         reached or does not report its state, the model stays unverified and
         the next request tries again, but not before the retry window ends.
         """
+        if self._sleep_unresolved(model_name):
+            return
         failed_at = self._last_failed_probe.get(model_name)
         if (failed_at is not None
                 and time.monotonic() - failed_at < _RESYNC_RETRY_SECONDS):
@@ -418,7 +455,7 @@ class SleepManager:
         """Whether a request must go through the wake path for this model."""
         return (model_name in self.sleeping_models
                 or model_name in self._sleep_transitions
-                or model_name in self._pending_sleeps)
+                or self._sleep_unresolved(model_name))
 
     def get_sleeping_models(self) -> Dict[str, Dict]:
         """Get information about all sleeping models"""
@@ -453,7 +490,7 @@ class SleepManager:
         for model in idle_models:
             if (model in self.sleeping_models
                     or model in self._sleep_transitions
-                    or model in self._pending_sleeps):
+                    or self._sleep_unresolved(model)):
                 continue
             cooldown = self._auto_sleep_cooldown(model)
             if cooldown > 0:
@@ -604,7 +641,7 @@ class SleepManager:
         # The hold is enforced under the model lock, where an in-flight sleep
         # has already recorded itself.
         success = await self.wakeup_model(model_name, respect_manual_hold=True)
-        if model_name in self._pending_sleeps:
+        if self._sleep_unresolved(model_name):
             return False
         return success or model_name not in self.sleeping_models
 
@@ -620,7 +657,7 @@ class SleepManager:
     async def _call_vllm_sleep_api(self,
                                    host: str,
                                    port: str,
-                                   level: int = 1) -> bool:
+                                   level: int = 1) -> Optional[bool]:
         """Call vLLM's sleep API endpoint.
 
         vLLM reads ``level`` from the query string
@@ -651,7 +688,7 @@ class SleepManager:
         return False
 
     async def _post_vllm_sleep(self, url: str, params: Dict[str, str],
-                               level: int) -> bool:
+                               level: int) -> Optional[bool]:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
@@ -671,9 +708,12 @@ class SleepManager:
                             f"vLLM sleep API returned status {response.status}: {await response.text()}"
                         )
                         return False
-        except Exception as e:
-            logger.error(f"Error calling vLLM sleep API at {url}: {e}")
+        except aiohttp.ClientConnectorError as e:
+            logger.error(f"Could not connect to {url}: {e}")
             return False
+        except Exception as e:
+            logger.error(f"Unknown outcome calling vLLM sleep API at {url}: {e}")
+            return None
 
     async def _call_vllm_empty_cache_api(self, host: str,
                                          port: str) -> Optional[List]:

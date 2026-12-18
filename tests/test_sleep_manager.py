@@ -860,13 +860,15 @@ async def test_resync_probes_once_until_a_sleep_call_fails(fake_vllm):
     await manager.resync_sleep_state_if_needed("m")
     assert probes == ["m"]
 
-    # engine stays reachable; a failed sleep call re-arms the probe
+    # A pending sleep must not re-arm probes before the final response.
     manager.config.vllm_sleep_timeout_seconds = 0.01
     fake_vllm.drain = 0.2
     await manager.put_model_to_sleep("m")
     probes.clear()
     await manager.resync_sleep_state_if_needed("m")
-    assert probes == ["m"]
+    assert probes == []
+    await asyncio.sleep(0.3)
+    assert manager.is_model_sleeping("m")
 
 
 async def test_concurrent_first_requests_share_one_probe(fake_vllm, monkeypatch):
@@ -1068,3 +1070,74 @@ async def test_cancelled_probe_does_not_leave_the_request_in_flight(fake_vllm):
         await task
     fake_vllm.probe_gate.set()
     assert manager.traffic_monitor.get_model_stats("m").inflight_requests == 0
+
+
+@pytest.mark.parametrize("timeout", [0.01, 2])
+async def test_disconnect_keeps_manual_sleep_guarded(timeout):
+    release = asyncio.Event()
+
+    async def disconnect(request):
+        await release.wait()
+        request.transport.close()
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_post("/sleep", disconnect)
+    async with TestServer(app) as server:
+        manager = SleepManager(SleepConfig(vllm_sleep_timeout_seconds=timeout),
+                               traffic_monitor=TrafficMonitor())
+        manager.add_vllm_model("m", server.host, str(server.port))
+        if timeout > 1:
+            release.set()
+        assert not await manager.put_model_to_sleep("m", manual=True)
+        release.set()
+        for _ in range(200):
+            if not manager._pending_sleeps:
+                break
+            await asyncio.sleep(0.01)
+        assert not manager._pending_sleeps
+        assert not await manager.wakeup_model("m")
+        assert not await manager.handle_model_wakeup_on_request("m")
+        await manager.reconcile_unknown_sleep("m", offloaded=True)
+        assert "m" in manager.manual_sleep_models
+
+
+async def test_pending_manual_sleep_skips_stale_probe(fake_vllm):
+    fake_vllm.drain = 0.15
+    manager = _manager_for(fake_vllm, vllm_sleep_timeout_seconds=0.01)
+    assert not await manager.put_model_to_sleep("m", manual=True)
+    fake_vllm.probe_gate = asyncio.Event()
+    probe = asyncio.create_task(manager.resync_sleep_state("m"))
+    await asyncio.sleep(0.25)
+    fake_vllm.probe_gate.set()
+    await probe
+    assert fake_vllm.probes == 0
+    assert "m" in manager.manual_sleep_models
+    assert manager.is_model_sleeping("m")
+
+
+async def test_connect_failure_does_not_leave_unknown_sleep(fake_vllm, monkeypatch):
+    manager = _manager_for(fake_vllm)
+    error = aiohttp.ClientConnectorError(Mock(), OSError("no connection"))
+    monkeypatch.setattr(aiohttp.ClientSession, "post", Mock(side_effect=error))
+    assert not await manager.put_model_to_sleep("m", manual=True)
+    assert not manager.is_model_sleeping_or_transitioning("m")
+
+
+async def test_cancelled_sleep_blocks_until_confirmed_offload(fake_vllm):
+    fake_vllm.drain = 0.1
+    manager = _manager_for(fake_vllm)
+    call = asyncio.create_task(manager.put_model_to_sleep("m", manual=True))
+    for _ in range(100):
+        if fake_vllm.draining:
+            break
+        await asyncio.sleep(0.005)
+    assert fake_vllm.draining
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert not await manager.handle_model_wakeup_on_request("m")
+    await asyncio.sleep(0.2)
+    assert fake_vllm.asleep
+    await manager.reconcile_unknown_sleep("m", offloaded=True)
+    assert await manager.wakeup_model("m")
