@@ -69,7 +69,7 @@ def _get_instance_memory_limit(instance_name: str | None, *, observe: bool) -> d
     from kvcached.utils import DEFAULT_IPC_NAME
 
     name = DEFAULT_IPC_NAME if instance_name is None else instance_name
-    directory = os.getenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/dev/shm")
+    directory = os.getenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR") or "/dev/shm"
     query = _C.observe_instance_control if observe else _C.query_instance_control
     states = []
     errors = []
