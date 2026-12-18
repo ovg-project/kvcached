@@ -50,12 +50,13 @@ public:
   create_kv_tensors(size_t size, torch::headeronly::ScalarType dtype,
                     const std::string &dev_str, int64_t num_layers,
                     int64_t num_kv_buffers = 2, bool unified_pool = false,
-                    size_t page_size = 0);
+                    size_t page_size = 0, bool per_layer = false);
   bool kv_tensors_created();
   size_t kv_mapping_page_size();
   bool map_to_kv_tensors(const std::vector<offset_t> &offsets);
   std::pair<bool, std::vector<offset_t>>
-  map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets);
+  map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets,
+                                bool bounded = false);
   std::pair<bool, PhysicalGrowthOperationStats>
   prepare_map_to_kv_tensors(const std::string &transaction_id,
                             const std::vector<offset_t> &offsets);
@@ -86,7 +87,8 @@ public:
   static FTensorAllocator *global_allocator(int64_t group_id = 0);
   void destroy();
   BudgetSnapshot physical_budget_state();
-  uint64_t available_physical_bytes();
+  std::optional<BudgetSnapshot> startup_physical_budget_state();
+  int64_t available_physical_bytes();
   // Post the instance's demand on this GPU (see GpuBudget::set_demand).
   void set_kv_demand(uint64_t bytes);
   // Post what the instance can release on this GPU, by tier, and read what
@@ -95,13 +97,14 @@ public:
   void set_kv_reclaimable(uint64_t empty, uint64_t cache, uint64_t releasing);
   ReclaimPlan kv_reclaim();
   std::string set_instance_budget_limit(uint64_t bytes, uint64_t revision);
-  bool recalibrate_physical_budget();
+  bool recalibrate_physical_budget(bool wait = false);
   InstanceControl configure_instance_control(bool can_shrink,
                                              uint64_t expected_participants,
                                              uint64_t startup_pages,
-                                             bool reserve_null = false);
+                                             uint64_t minimum_pages = 0);
   InstanceControl instance_control_state();
   bool acknowledge_instance_control(uint64_t revision);
+  bool set_instance_control_can_shrink(bool can_shrink);
   std::string instance_control_path();
   static std::string instance_control_name() { return g_instance_name_; }
 
@@ -140,7 +143,7 @@ private:
   reserve_targets_(const std::vector<std::pair<FTensor *, offset_t>> &targets,
                    std::vector<ReservedMapping> &reserved,
                    PhysicalGrowthOperationStats *stats,
-                   bool adopt_existing_mappings = false);
+                   bool adopt_existing_mappings = false, bool bounded = false);
   bool map_reserved_targets_(std::vector<ReservedMapping> &reserved,
                              PhysicalGrowthOperationStats *stats);
   void release_reserved_locked_(std::vector<ReservedMapping> &reserved);
@@ -194,7 +197,7 @@ private:
   std::shared_ptr<GpuBudget> budget_;
   size_t budget_slot_ = 0;
   void ensure_budget_locked_();
-  int64_t sample_budget_capacity_();
+  GpuBudget::Headroom sample_budget_capacity_();
   size_t kv_tensor_size_per_layer_;
   size_t physical_bytes_per_offset_ = 0;
   std::unordered_map<std::string, PreparedMapTransaction>

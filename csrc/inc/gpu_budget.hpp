@@ -47,6 +47,7 @@ struct InstanceControl {
   uint64_t min_bytes = 0;
   int64_t priority = 0;
   uint64_t headroom_bytes = 0;
+  bool allow_running_reclaim = true;
   // The part of the instance's posted demand its headroom does not cover,
   // and the free bytes higher priorities keep from it on this GPU.
   uint64_t shortfall_bytes = 0;
@@ -111,6 +112,7 @@ struct ControlUpdate {
   std::optional<int64_t> priority;
   std::optional<uint64_t> headroom_bytes;
   std::optional<int64_t> retention_tokens = {};
+  std::optional<bool> allow_running_reclaim = {};
 };
 
 struct BudgetSnapshot {
@@ -126,7 +128,12 @@ struct BudgetSnapshot {
   uint64_t sync_acquire_ns = 0;
   uint64_t sync_wait_ns = 0;
   uint64_t sync_dead_owner_recoveries = 0;
+  // Bytes excluded from the budget published by a startup sample.
+  uint64_t unreflected_bytes = 0;
 };
+
+// Bound both the pre-release withdrawal and the post-release refund batch.
+inline constexpr uint64_t kBudgetRefundBatchBytes = 64 * 1024 * 1024;
 
 class GpuBudget;
 
@@ -138,12 +145,57 @@ public:
   BudgetReceipt(const BudgetReceipt &) = delete;
   BudgetReceipt &operator=(const BudgetReceipt &) = delete;
   void release();
+  bool resident() const { return resident_; }
+  // One allocator-serialized batch of distinct receipts from the same pool.
+  static void set_resident(const std::vector<BudgetReceipt *> &receipts,
+                           bool resident);
+  // Keep receipt positions aligned with release order. Only certificates that
+  // existed before withdrawal may be restored after an interruption.
+  template <typename Release>
+  static void release_batch(std::vector<BudgetReceipt *> &receipts,
+                            Release release) {
+    std::vector<BudgetReceipt *> batch;
+    size_t first = 0;
+    while (first < receipts.size()) {
+      batch.clear();
+      uint64_t bytes = 0;
+      for (size_t i = first; i < receipts.size(); ++i) {
+        auto *r = receipts[i];
+        if (r && !r->resident())
+          r = nullptr;
+        const auto next = r ? r->bytes_ : 0;
+        if (i != first && next > kBudgetRefundBatchBytes - bytes)
+          break;
+        batch.push_back(r);
+        bytes += next;
+        if (bytes >= kBudgetRefundBatchBytes)
+          break;
+      }
+      set_resident(batch, false);
+      for (size_t n = 0; n < batch.size(); ++n) {
+        bool release_started = false;
+        try {
+          release(first + n, release_started);
+        } catch (...) {
+          batch.erase(batch.begin(),
+                      batch.begin() + n + (release_started ? 1 : 0));
+          update_residency(batch, true, true);
+          throw;
+        }
+      }
+      first += batch.size();
+    }
+  }
+
   std::shared_ptr<GpuBudget> budget() const { return budget_; }
 
 private:
+  static void update_residency(const std::vector<BudgetReceipt *> &receipts,
+                               bool resident, bool restoring);
   std::shared_ptr<GpuBudget> budget_;
   size_t slot_;
   uint64_t bytes_;
+  bool resident_ = false;
 };
 
 // One grant covers a complete native page batch. Unused bytes are refundable
@@ -165,12 +217,6 @@ private:
   bool active_ = true;
 };
 
-// Batch confirmed refunds on this thread, flushing before another receipt
-// would reach this byte threshold. A larger indivisible handle refunds
-// directly. This is a per-thread batching bound, not a bound on global sampling
-// error.
-inline constexpr uint64_t kBudgetRefundBatchBytes = 64 * 1024 * 1024;
-
 // Nested scopes share a bounded refund batch. They never gate calibration or
 // publish a shared in-flight flag. Physical release must precede refund().
 class BudgetMutation {
@@ -191,7 +237,14 @@ private:
 class GpuBudget : public std::enable_shared_from_this<GpuBudget> {
 public:
   // Signed free bytes minus the safety margin, before clamping.
-  using Sampler = std::function<int64_t()>;
+  struct Headroom {
+    int64_t effective;
+    int64_t driver;
+    Headroom(int64_t both = 0) : effective(both), driver(both) {}
+    Headroom(int64_t effective, int64_t driver)
+        : effective(effective), driver(driver) {}
+  };
+  using Sampler = std::function<Headroom()>;
   static std::shared_ptr<GpuBudget> connect(const std::string &path,
                                             const Sampler &sampler);
   // Attach to an existing live ledger without creating or sampling an epoch.
@@ -204,7 +257,8 @@ public:
                        const InstancePolicy &startup = {});
   std::unique_ptr<BudgetGrant> grant(size_t slot, uint64_t bytes,
                                      BudgetSnapshot *state = nullptr,
-                                     const Sampler &sampler = {});
+                                     const Sampler &sampler = {},
+                                     bool bounded = false);
   BudgetSnapshot snapshot(size_t slot, const Sampler &sampler = {});
   // Returns applied, stale or conflict. Shrink may leave existing charges
   // above the target, in which case new grants are denied until release.
@@ -213,8 +267,12 @@ public:
   void configure_control_pool(size_t slot, uint64_t capacity,
                               uint64_t page_bundle, bool can_shrink,
                               uint64_t expected_participants = 0,
-                              bool reserve_null = false);
+                              uint64_t minimum_pages = 0);
   void ready_control_pool(size_t slot);
+  // Whether a ready pool can shrink now. An engine that can no longer evict
+  // what a lower max needs clears it, so the max reports unsupported and
+  // only caps growth; setting it again resumes the shrink.
+  bool set_control_can_shrink(size_t slot, bool can_shrink);
   InstanceControl query_control(const std::string &instance,
                                 size_t slot = SIZE_MAX);
   InstanceControl observe_control(const std::string &instance);
@@ -255,7 +313,13 @@ public:
   // ledger, so all pick the same victims. Nothing is stored: once that fits,
   // the plan asks for nothing.
   ReclaimPlan reclaim_plan(size_t slot);
-  bool recalibrate(const Sampler &sampler);
+  bool recalibrate(const Sampler &sampler, bool wait = false);
+  // Reserve GPU-wide headroom for an uncharged startup allocation while its
+  // driver call runs. Ordinary grants can still use the remaining capacity.
+  void allocate_zero_page(size_t slot, uint64_t bytes, const Sampler &sampler,
+                          const std::function<void()> &allocate);
+  bool recalibrate(const Sampler &sampler, size_t slot,
+                   BudgetSnapshot *startup);
   void begin_mutation();
   void end_mutation();
   void refund(size_t slot, uint64_t bytes);
@@ -268,6 +332,28 @@ public:
 
 private:
   friend class BudgetGrant;
+  friend class BudgetReceipt;
+  struct Residency {
+    size_t slot;
+    uint64_t owner, bytes, withdrawals;
+    bool alive;
+  };
+  struct PhysicalSample {
+    std::vector<Residency> before;
+    uint64_t retired = 0;
+    Headroom room;
+  };
+  struct StartupSample {
+    uint64_t unreflected = 0;
+    bool materialized = false;
+  };
+  bool calibrate(const Sampler &sampler, bool wait, PhysicalSample &sample,
+                 size_t slot = SIZE_MAX, BudgetSnapshot *startup = nullptr);
+  PhysicalSample begin_sample_locked() const;
+  uint64_t sampled_budget_locked(const PhysicalSample &sample, int64_t room,
+                                 StartupSample *startup = nullptr) const;
+  void change_resident(size_t slot, uint64_t bytes, bool resident,
+                       bool restoring);
   struct Shared;
   struct Locked;
   struct LocalMutation {
@@ -285,6 +371,9 @@ private:
   void check_owner() const;
   void reclaim_instances_locked();
   void retire_dead_pools();
+  bool recalibrate_with_lease(int calibration_fd, const Sampler &sampler,
+                              PhysicalSample &sample, size_t slot,
+                              BudgetSnapshot *startup, uint64_t started = 0);
   void invalidate_pool_reclaimable_locked(size_t instance);
   BudgetSnapshot snapshot_locked(size_t slot) const;
   bool pool_alive(size_t slot, const Shared *data) const;

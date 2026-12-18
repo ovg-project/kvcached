@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import os
 import sys
 import types
 from typing import Any
@@ -37,45 +38,26 @@ def vllm_modules(monkeypatch):
 
 
 
-@pytest.mark.parametrize("version", ["0.9.2", "0.10.2", "0.11.2", "0.12.0", "0.22.1", "0.28.0", None])
-def test_hash_granularity_preserves_native_value(vllm_modules, version):
+def test_hash_granularity_preserves_native_value(vllm_modules):
     _, patches = vllm_modules
-    pool = types.SimpleNamespace(hash_block_size=4)
-    assert patches._get_native_hash_block_size(pool, 16, version) == 4
+    assert patches._get_native_hash_block_size(types.SimpleNamespace(hash_block_size=4)) == 4
 
 
-@pytest.mark.parametrize("version", ["0.9.2", "0.10.2", "0.11.2"])
-def test_legacy_pool_without_hash_granularity_uses_allocation_size(vllm_modules, version):
-    _, patches = vllm_modules
-    assert patches._get_native_hash_block_size(types.SimpleNamespace(), 16, version) == 16
-
-
-@pytest.mark.parametrize("version", ["0.12.0", "0.22.1", "0.28.0", "unknown", None])
-def test_modern_or_unknown_pool_must_expose_hash_granularity(vllm_modules, version):
-    _, patches = vllm_modules
-    with pytest.raises(RuntimeError, match="BlockPool.hash_block_size is missing"):
-        patches._get_native_hash_block_size(types.SimpleNamespace(), 16, version)
-
-
-@pytest.mark.parametrize("version", ["0.11.2", "0.28.0"])
 @pytest.mark.parametrize("value", [None, 0, -4, "4"])
-def test_invalid_native_hash_granularity_never_falls_back(vllm_modules, version, value):
+def test_invalid_native_hash_granularity(vllm_modules, value):
     _, patches = vllm_modules
     with pytest.raises(RuntimeError, match="positive integer"):
-        patches._get_native_hash_block_size(
-            types.SimpleNamespace(hash_block_size=value), 16, version,
-        )
+        patches._get_native_hash_block_size(types.SimpleNamespace(hash_block_size=value))
 
 
-@pytest.mark.parametrize("version", ["0.11.2", "0.28.0", None])
-def test_missing_native_pool_never_uses_legacy_fallback(vllm_modules, version):
+def test_missing_native_pool(vllm_modules):
     _, patches = vllm_modules
     with pytest.raises(RuntimeError, match="missing its native BlockPool"):
-        patches._get_native_hash_block_size(None, 16, version)
+        patches._get_native_hash_block_size(None)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("version", ["0.11.2", "0.12.0", "0.22.1", "0.28.0", None])
+@pytest.mark.parametrize("version", ["0.20.0", "0.28.0"])
 def test_coordinator_missing_hash_field_fails_before_initialization(
     monkeypatch, vllm_modules, enabled, version,
 ):
@@ -109,15 +91,11 @@ def test_coordinator_missing_hash_field_fails_before_initialization(
     patch = patches.KVCacheCoordinatorPatch()
     patch.detected_version = version
     assert patch.patch_coordinator(types.SimpleNamespace(KVCacheCoordinator=Coordinator))
-    if enabled and version != "0.11.2":
+    if enabled:
         with pytest.raises(RuntimeError, match="BlockPool.hash_block_size is missing"):
             Coordinator()
         initialize.assert_not_called()
         constructor.assert_not_called()
-    elif enabled:
-        Coordinator()
-        assert constructor.call_args.kwargs["hash_block_size"] == 16
-        initialize.assert_called_once()
     else:
         assert Coordinator().block_pool is native_pool
         initialize.assert_not_called()
@@ -233,7 +211,7 @@ def test_coordinator_uses_recorded_world_size(monkeypatch, vllm_modules):
         patches, "_get_kv_cache_params", lambda *args, **kwargs: (1024, 2)
     )
     monkeypatch.setattr(patches, "_get_group_size", lambda cfg: 1)
-    monkeypatch.setattr(patches, "_get_max_cached_blocks", lambda block_size, *groups: 0)
+    monkeypatch.setattr(patches, "get_prefix_cache_retention_limit", lambda: 64)
     monkeypatch.setattr(patches, "_should_enable_async_sched", lambda cfg: False)
     monkeypatch.setattr(interfaces, "_kvcached_initialized", True)
     monkeypatch.setattr(interfaces, "get_world_size", lambda: 4)
@@ -251,7 +229,10 @@ def test_coordinator_uses_recorded_world_size(monkeypatch, vllm_modules):
     class FakeKVCacheCoordinator:
         def __init__(self, *args, **kwargs):
             self.enable_caching = False
-            self.kv_cache_config = types.SimpleNamespace(num_blocks=8)
+            self.kv_cache_config = types.SimpleNamespace(num_blocks=8, kv_cache_groups=[
+                types.SimpleNamespace(kv_cache_spec=types.SimpleNamespace(prefix_cacheable=value))
+                for value in (True, False)
+            ])
             self.single_type_managers = [types.SimpleNamespace()]
             self.block_pool = types.SimpleNamespace(hash_block_size=16)
 
@@ -263,6 +244,8 @@ def test_coordinator_uses_recorded_world_size(monkeypatch, vllm_modules):
     assert init_kvcached.call_args.kwargs["world_size"] == 4
     assert isinstance(getattr(coordinator, "block_pool"), FakeElasticBlockPool)
     assert coordinator.block_pool.kwargs["hash_block_size"] == 16
+    assert coordinator.block_pool.kwargs["num_kv_cache_groups"] == 1
+    assert coordinator.block_pool.kwargs["max_cached_blocks"] == 1
 
 
 def test_coordinator_propagates_uninitialized_world_size(
@@ -332,7 +315,16 @@ def test_coordinator_propagates_uninitialized_world_size(
         ("0.29.0", True, False, True),
         ("0.30.0", True, True, False),
         ("0.30.0", True, False, True),
-        ("0.31.0", True, None, True),
+        ("0.31.0", True, True, False),
+        ("0.32.0", True, True, False),
+        ("0.33.0", True, True, False),
+        ("0.34.0", True, True, False),
+        ("0.31.0", True, False, True),
+        ("0.32.0", True, False, True),
+        ("0.33.0", True, False, True),
+        ("0.34.0", True, False, False),
+        ("0.35.0", True, None, False),
+        ("0.35.1", True, None, True),
         ("0.29.0", False, None, False),
         ("0.30.0", False, None, False),
     ],
@@ -352,7 +344,8 @@ def test_engine_core_rejects_partial_integration_before_initialization(
 
     patch = patches.EngineCorePatch()
     patch.detected_version = version
-    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    engine_mod = types.SimpleNamespace(EngineCore=EngineCore)
+    assert patch.patch_engine_init(engine_mod)
     config = types.SimpleNamespace(parallel_config=types.SimpleNamespace(
         tensor_parallel_size=1, pipeline_parallel_size=1,
     ))
@@ -368,6 +361,32 @@ def test_engine_core_rejects_partial_integration_before_initialization(
         EngineCore(config)
         assert initialize.call_count == int(enabled)
         original_init.assert_called_once()
+
+
+@pytest.mark.parametrize("version", ["0.35.0rc0", "0.35.0", "0.35.0+cu130"])
+def test_manager_groups_validate_stage_mappings_before_scheduler_config(monkeypatch, vllm_modules, version):
+    _, patches = vllm_modules
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.CONTIGUOUS_LAYOUT", True)
+    validate = mock.Mock(side_effect=patches.KVCachedConfigError("incompatible stage mappings"))
+    monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.validate_stage_mappings", validate)
+    planning = types.ModuleType("vllm.v1.core.kv_cache_planning")
+    core = types.ModuleType("vllm.v1.core")
+    setattr(core, "kv_cache_planning", planning)
+    monkeypatch.setitem(sys.modules, core.__name__, core)
+    native = mock.Mock()
+    engine_mod = types.SimpleNamespace(EngineCore=type("EngineCore", (), {}), generate_scheduler_kv_cache_config=native)
+    assert patch.patch_engine_init(engine_mod)
+    stages = [
+        types.SimpleNamespace(kv_cache_groups=[types.SimpleNamespace(manager_config=object())])
+        for _ in range(2)
+    ]
+    with pytest.raises(patches.KVCachedConfigError, match="incompatible stage mappings"):
+        engine_mod.generate_scheduler_kv_cache_config(stages)
+    validate.assert_called_once_with(stages)
+    native.assert_not_called()
 
 
 def test_coordinator_scales_cache_cap_by_kv_cache_groups(monkeypatch, vllm_modules):
@@ -394,7 +413,8 @@ def test_coordinator_scales_cache_cap_by_kv_cache_groups(monkeypatch, vllm_modul
         def __init__(self, *args, **kwargs):
             self.enable_caching = True
             # e.g. one full-attention and two sliding-window groups
-            self.kv_cache_config = types.SimpleNamespace(num_blocks=8, kv_cache_groups=[object()] * 3)
+            group = types.SimpleNamespace(kv_cache_spec=types.SimpleNamespace(block_size=64))
+            self.kv_cache_config = types.SimpleNamespace(num_blocks=8, kv_cache_groups=[group] * 3)
             self.single_type_managers = [types.SimpleNamespace() for _ in range(3)]
             self.block_pool = types.SimpleNamespace(hash_block_size=16)
 
@@ -404,6 +424,79 @@ def test_coordinator_scales_cache_cap_by_kv_cache_groups(monkeypatch, vllm_modul
     coordinator = kvcoord_mod.KVCacheCoordinator()
     # 160 tokens of 64-token blocks is 2 blocks per group.
     assert coordinator.block_pool.kwargs["max_cached_blocks"] == 6
+
+
+@pytest.mark.parametrize("version,pp,checked", [
+    ("0.28.0", 2, False), ("0.29.0", 2, True), ("0.30.0", 2, True), ("0.30.0", 1, True),
+])
+def test_engine_checks_qsa_worker_plans(monkeypatch, vllm_modules, version, pp, checked):
+    from kvcached.integration.vllm import model_runner_v2
+
+    _, patches = vllm_modules
+    configs = [object(), object()]
+    planner = mock.Mock(return_value=configs)
+    module = types.SimpleNamespace(EngineCore=type("EngineCore", (), {}), get_kv_cache_configs=planner)
+    engine = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(hf_text_config=types.SimpleNamespace(indexer_compress_ratio=4)),
+        parallel_config=types.SimpleNamespace(pipeline_parallel_size=pp),
+    )
+    monkeypatch.setattr(model_runner_v2, "has_qsa_ring", lambda config: config is configs[1])
+    validate = mock.Mock()
+    monkeypatch.setattr(model_runner_v2, "validate_qsa_cache_plan", validate)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    assert patch.patch_engine_init(module)
+    assert module.get_kv_cache_configs(engine, [], []) is configs
+    planner.assert_called_once_with(engine, [], [])
+    assert validate.call_args_list == ([mock.call(engine, configs)] if checked else [])
+
+
+@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled", [
+    ("0.20.0", 1, 1, 2, 1, True),
+    ("0.28.0", 2, 1, 2, 1, True),
+    ("0.35.0", 1, 1, 2, 1, True),
+    ("0.35.0", 2, 2, 2, 1, True),
+    ("0.35.0", 2, 1, 1, 2, True),
+    ("0.35.0", 1, 1, 2, 1, False),
+])
+def test_engine_core_prefill_context_parallelism(
+    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled
+):
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "7")
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    original_init = mock.Mock(return_value=None)
+
+    class EngineCore:
+        __init__ = original_init
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    config = types.SimpleNamespace(
+        use_v2_model_runner=version != "0.20.0",
+        parallel_config=types.SimpleNamespace(
+            tensor_parallel_size=tp, pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp,
+        ),
+    )
+    if enabled and pcp > 1:
+        with pytest.raises(patches.KVCachedConfigError, match="--prefill-context-parallel-size 1"):
+            EngineCore(config)
+        initialize.assert_not_called()
+        original_init.assert_not_called()
+        assert os.environ["KVCACHED_PP_SIZE"] == "7"
+    else:
+        EngineCore(config)
+        original_init.assert_called_once()
+        if enabled:
+            initialize.assert_called_once()
+            assert initialize.call_args.kwargs["world_size"] == tp
+        else:
+            initialize.assert_not_called()
 
 
 def test_engine_core_rejects_hisparse(monkeypatch, vllm_modules):
@@ -510,15 +603,16 @@ def test_engine_core_starts_with_kv_offloading_on_model_runner_v2(
     original_init.assert_called_once()
 
 
-@pytest.mark.parametrize("coordinator_flag,pool_flag,expected", [
-    (True, False, True),   # <= 0.29: the coordinator owns the flag
-    (False, True, False),
-    (None, True, True),    # 0.30: only the native pool has it
-    (None, False, False),
+@pytest.mark.parametrize("coordinator_flag,pool_flag,expected,lookahead", [
+    (True, False, True, None),   # <= 0.29: the coordinator owns the flag
+    (False, True, False, None),
+    (None, True, True, None),    # 0.30: only the native pool has it
+    (None, False, False, None),
+    (None, True, True, 2),       # 0.33: the pool also owns hash lookahead
 ])
 @pytest.mark.parametrize("events", [False, True])
-def test_coordinator_reads_caching_flag(
-    monkeypatch, vllm_modules, coordinator_flag, pool_flag, expected, events
+def test_coordinator_preserves_native_pool_settings(
+    monkeypatch, vllm_modules, coordinator_flag, pool_flag, expected, lookahead, events
 ):
     interfaces, patches = vllm_modules
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
@@ -546,6 +640,8 @@ def test_coordinator_reads_caching_flag(
             self.single_type_managers = [types.SimpleNamespace()]
             self.block_pool = types.SimpleNamespace(
                 hash_block_size=16, enable_caching=pool_flag, enable_kv_cache_events=events)
+            if lookahead is not None:
+                self.block_pool.num_hash_lookahead_tokens = lookahead
 
     kvcoord_mod = types.ModuleType("mock_kvcoord_mod")
     setattr(kvcoord_mod, "KVCacheCoordinator", FakeKVCacheCoordinator)
@@ -553,3 +649,4 @@ def test_coordinator_reads_caching_flag(
     coordinator = kvcoord_mod.KVCacheCoordinator()
     assert coordinator.block_pool.kwargs["enable_caching"] is expected
     assert coordinator.block_pool.kwargs.get("enable_kv_cache_events", False) is events
+    assert coordinator.block_pool.kwargs["num_hash_lookahead_tokens"] == (lookahead or 0)

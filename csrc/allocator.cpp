@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 // SPDX-License-Identifier: Apache-2.0
 
+#include "math_utils.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -135,12 +137,14 @@ private:
 };
 
 void validate_physical_capacity(int dev_idx, size_t required_bytes,
-                                PhysicalGrowthOperationStats *stats) {
+                                PhysicalGrowthOperationStats *stats,
+                                size_t *driver_free = nullptr) {
   size_t free_bytes = 0;
   size_t total_bytes = 0;
   {
     const ScopedDeviceGuard device_guard(dev_idx);
-    const auto status = device_mem_info(dev_idx, &free_bytes, &total_bytes);
+    const auto status =
+        device_mem_info(dev_idx, &free_bytes, &total_bytes, driver_free);
     if (!gpu_vmm::is_success(status)) {
       throw std::runtime_error(std::string("GPU memory query failed: ") +
                                gpu_vmm::error_string(status));
@@ -334,7 +338,7 @@ void FTensorAllocator::shutdown() {
 std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
     size_t size, torch::headeronly::ScalarType dtype,
     const std::string &dev_str, int64_t num_layers, int64_t num_kv_buffers,
-    bool unified_pool, size_t page_size) {
+    bool unified_pool, size_t page_size, bool per_layer) {
   std::lock_guard<std::mutex> lock(mtx_);
 
   const auto resolved_page_size = page_size == 0 ? page_size_ : page_size;
@@ -346,6 +350,13 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
     throw std::logic_error(
         "Cannot change page size after KV tensors are created");
   }
+  // Dense per-layer kernels cannot address the default token-interleaved
+  // compound layout. Only this group's first reservation chooses its layout.
+  const bool contiguous = g_contiguous_layout_ && !per_layer;
+  if (num_layers_ > 0 && contiguous_layout_ != contiguous) {
+    throw std::logic_error("Cannot change the layout of an allocated KV group");
+  }
+  contiguous_layout_ = contiguous;
   page_size_ = resolved_page_size;
 
   assert(num_layers_ == 0 || num_layers_ == num_layers);
@@ -368,34 +379,46 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
       checked_transaction_bytes(page_size_, static_cast<size_t>(num_layers)),
       static_cast<size_t>(num_kv_buffers));
 
+  const size_t zero_bytes =
+      contiguous_layout_ ? physical_bytes_per_offset_ : page_size_;
+  auto allocate = [&] {
+    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, zero_bytes);
+  };
+  ensure_budget_locked_();
+  if (budget_)
+    budget_->allocate_zero_page(
+        budget_slot_, zero_bytes, [this] { return sample_budget_capacity_(); },
+        allocate);
+  else
+    allocate();
   if (contiguous_layout_) {
-    // For contiguous layout, we use compound page which groups all layers
-    // together for a single page. num_kv_buffers is 2 for MHA (K+V) and
-    // 1 for MLA (combined KV).
-    size_t compound_page_size = page_size_ * num_layers * num_kv_buffers;
-    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, compound_page_size);
     // We can use the aligned size directly for contiguous layout too because
     // both compound_page_size and aligned_size are already/will be multiplied
     // by num_layers.
     return create_kv_tensors_contiguous_(aligned_size, dtype, dev_str,
-                                         num_layers, compound_page_size);
+                                         num_layers, zero_bytes);
   } else {
-    zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, page_size_);
     return create_kv_tensors_per_layer_(kv_prefix, aligned_size, dtype, dev_str,
                                         num_layers);
   }
 }
 
-int64_t FTensorAllocator::sample_budget_capacity_() {
+GpuBudget::Headroom FTensorAllocator::sample_budget_capacity_() {
   PhysicalGrowthOperationStats stats;
-  validate_physical_capacity(resolve_device_index(dev_), 0, &stats);
-  const bool deficit = stats.headroom_bytes > stats.free_bytes;
-  const auto difference = deficit ? stats.headroom_bytes - stats.free_bytes
-                                  : stats.free_bytes - stats.headroom_bytes;
-  if (difference > static_cast<uint64_t>(INT64_MAX))
-    throw std::overflow_error("GPU capacity sample exceeds signed byte range");
-  return deficit ? -static_cast<int64_t>(difference)
-                 : static_cast<int64_t>(difference);
+  size_t driver_free = 0;
+  validate_physical_capacity(resolve_device_index(dev_), 0, &stats,
+                             &driver_free);
+  const auto margin = stats.headroom_bytes;
+  auto after_margin = [margin](uint64_t free) {
+    const bool deficit = margin > free;
+    const auto difference = deficit ? margin - free : free - margin;
+    if (difference > static_cast<uint64_t>(INT64_MAX))
+      throw std::overflow_error(
+          "GPU capacity sample exceeds signed byte range");
+    return deficit ? -static_cast<int64_t>(difference)
+                   : static_cast<int64_t>(difference);
+  };
+  return {after_margin(stats.free_bytes), after_margin(driver_free)};
 }
 
 void FTensorAllocator::ensure_budget_locked_() {
@@ -416,24 +439,32 @@ BudgetSnapshot FTensorAllocator::physical_budget_state() {
   return budget_ ? budget_->snapshot(budget_slot_) : BudgetSnapshot{};
 }
 
-uint64_t FTensorAllocator::available_physical_bytes() {
+std::optional<BudgetSnapshot>
+FTensorAllocator::startup_physical_budget_state() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_budget_locked_();
+  BudgetSnapshot state;
+  if (budget_ &&
+      budget_->recalibrate([this] { return sample_budget_capacity_(); },
+                           budget_slot_, &state))
+    return state;
+  return std::nullopt;
+}
+
+int64_t FTensorAllocator::available_physical_bytes() {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_budget_locked_();
   if (!budget_)
-    return UINT64_MAX;
+    return INT64_MAX;
   const auto state = budget_->snapshot(
       budget_slot_, [this] { return sample_budget_capacity_(); });
   // The same bound as grants: free memory above the watermark.
   const auto usable = state.budget_bytes > state.watermark_bytes
                           ? state.budget_bytes - state.watermark_bytes
                           : 0;
-  const auto gpu_free =
-      usable > state.charged_bytes ? usable - state.charged_bytes : 0;
-  const auto instance_free =
-      state.instance_limit_bytes > state.instance_charged_bytes
-          ? state.instance_limit_bytes - state.instance_charged_bytes
-          : 0;
-  return std::min(gpu_free, instance_free);
+  return std::min(signed_headroom(usable, state.charged_bytes),
+                  signed_headroom(state.instance_limit_bytes,
+                                  state.instance_charged_bytes));
 }
 
 void FTensorAllocator::set_kv_demand(uint64_t bytes) {
@@ -468,7 +499,7 @@ std::string FTensorAllocator::set_instance_budget_limit(uint64_t bytes,
 
 InstanceControl FTensorAllocator::configure_instance_control(
     bool can_shrink, uint64_t expected_participants, uint64_t startup_pages,
-    bool reserve_null) {
+    uint64_t minimum_pages) {
   std::lock_guard<std::mutex> lock(mtx_);
   if (num_layers_ <= 0 || physical_bytes_per_offset_ == 0)
     throw std::runtime_error(
@@ -485,11 +516,12 @@ InstanceControl FTensorAllocator::configure_instance_control(
         budget_slot_,
         checked_transaction_bytes(startup_pages, physical_bytes_per_offset_),
         physical_bytes_per_offset_, can_shrink, expected_participants,
-        reserve_null);
+        minimum_pages);
     budget_->ready_control_pool(budget_slot_);
   } else if (state.can_shrink != can_shrink ||
              state.minimum_bytes !=
-                 (reserve_null ? physical_bytes_per_offset_ : 0) ||
+                 checked_transaction_bytes(minimum_pages,
+                                           physical_bytes_per_offset_) ||
              state.pool_capacity_bytes !=
                  checked_transaction_bytes(startup_pages,
                                            physical_bytes_per_offset_) ||
@@ -513,15 +545,22 @@ bool FTensorAllocator::acknowledge_instance_control(uint64_t revision) {
   return budget_->acknowledge_control(budget_slot_, revision);
 }
 
+bool FTensorAllocator::set_instance_control_can_shrink(bool can_shrink) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  if (!budget_)
+    return false;
+  return budget_->set_control_can_shrink(budget_slot_, can_shrink);
+}
+
 std::string FTensorAllocator::instance_control_path() {
   return physical_gpu_lock_path(resolve_device_index(dev_)) + ".budget-v2";
 }
 
-bool FTensorAllocator::recalibrate_physical_budget() {
+bool FTensorAllocator::recalibrate_physical_budget(bool wait) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_budget_locked_();
-  return budget_ &&
-         budget_->recalibrate([this] { return sample_budget_capacity_(); });
+  return budget_ && budget_->recalibrate(
+                        [this] { return sample_budget_capacity_(); }, wait);
 }
 
 bool FTensorAllocator::kv_tensors_created() {
@@ -542,7 +581,7 @@ bool FTensorAllocator::map_to_kv_tensors(const std::vector<offset_t> &offsets) {
 
 std::pair<bool, std::vector<offset_t>>
 FTensorAllocator::map_to_kv_tensors_with_result(
-    const std::vector<offset_t> &offsets) {
+    const std::vector<offset_t> &offsets, bool bounded) {
   std::unique_lock<std::mutex> lock(mtx_);
   if (num_layers_ == 0) {
     LOGGER(ERROR, "try to map to KV tensors when KV tensors are not created");
@@ -573,7 +612,7 @@ FTensorAllocator::map_to_kv_tensors_with_result(
 
   std::vector<ReservedMapping> reserved;
   try {
-    reserve_targets_(targets, reserved, nullptr);
+    reserve_targets_(targets, reserved, nullptr, false, bounded);
     map_reserved_targets_(reserved, nullptr);
   } catch (const std::exception &error) {
     const bool damaged = dynamic_cast<const StateConsistencyError *>(&error);
@@ -590,6 +629,9 @@ FTensorAllocator::map_to_kv_tensors_with_result(
     }
     if (damaged)
       throw MapQuarantinedError(error.what());
+    if (bounded && dynamic_cast<const PhysicalPageOutOfMemory *>(&error))
+      throw std::runtime_error(std::string("capacity_exhausted: ") +
+                               error.what());
     throw;
   }
   return {true, std::move(newly_mapped_offsets)};
@@ -645,7 +687,7 @@ FTensorAllocator::mapping_targets_(const std::vector<offset_t> &offsets) {
 void FTensorAllocator::reserve_targets_(
     const std::vector<std::pair<FTensor *, offset_t>> &targets,
     std::vector<ReservedMapping> &reserved, PhysicalGrowthOperationStats *stats,
-    bool adopt_existing_mappings) {
+    bool adopt_existing_mappings, bool bounded) {
   reserved.reserve(targets.size());
   if (stats != nullptr) {
     stats->targets_count = static_cast<uint64_t>(targets.size());
@@ -690,8 +732,9 @@ void FTensorAllocator::reserve_targets_(
         stats->usable_bytes = std::min(gpu_available, instance_available);
       };
       try {
-        grant = budget_->grant(budget_slot_, required_bytes, &state,
-                               [this] { return sample_budget_capacity_(); });
+        grant = budget_->grant(
+            budget_slot_, required_bytes, &state,
+            [this] { return sample_budget_capacity_(); }, bounded);
       } catch (const std::runtime_error &error) {
         record_admission();
         if (std::string(error.what()).find("capacity_exhausted:") == 0 &&
@@ -732,8 +775,15 @@ void FTensorAllocator::reserve_targets_(
         reserved.push_back(ReservedMapping{ftensor, offset, std::move(page)});
       }
     }
-    if (grant)
+    if (grant) {
+      std::vector<BudgetReceipt *> receipts;
+      receipts.reserve(reserved.size());
+      for (const auto &mapping : reserved)
+        if (mapping.page)
+          receipts.push_back(mapping.page->receipt());
+      BudgetReceipt::set_resident(receipts, true);
       grant->finish();
+    }
   } catch (const std::exception &error) {
     if (stats != nullptr && !admission_finished) {
       stats->admission_us = static_cast<uint64_t>(
@@ -894,11 +944,28 @@ bool FTensorAllocator::abort_prepared_map(const std::string &transaction_id) {
 void FTensorAllocator::release_reserved_locked_(
     std::vector<ReservedMapping> &reserved) {
   BudgetMutation mutation(budget_);
+  std::vector<BudgetReceipt *> receipts;
+  receipts.reserve(reserved.size());
+  for (const auto &mapping : reserved) {
+    BudgetReceipt *receipt = nullptr;
+    if (!mapping.damaged) {
+      if (mapping.page)
+        receipt = mapping.page->receipt();
+      else if (mapping.attached) {
+        const auto &pages = mapping.ftensor->mapping_;
+        auto i = pages.find(mapping.offset / mapping.ftensor->page_size_);
+        if (i != pages.end())
+          receipt = i->second->receipt();
+      }
+    }
+    receipts.push_back(receipt);
+  }
   bool damaged = false;
-  for (auto &mapping : reserved) {
+  BudgetReceipt::release_batch(receipts, [&](size_t i, bool &release_started) {
+    auto &mapping = reserved[i];
     if (mapping.damaged) {
       damaged = true;
-      continue;
+      return;
     }
     if (mapping.attached) {
       if (!mapping.ftensor->unmap_retain_(mapping.offset, mapping.page))
@@ -907,10 +974,11 @@ void FTensorAllocator::release_reserved_locked_(
       mapping.attached = false;
     }
     if (mapping.page) {
+      release_started = true;
       mapping.page->release();
       mapping.page.reset();
     }
-  }
+  });
   mutation.finish();
   if (damaged)
     throw StateConsistencyError("prepared map cleanup pending: uncertain VMM "
@@ -1124,13 +1192,19 @@ void FTensorAllocator::restore_retained_locked_(
 void FTensorAllocator::release_retained_locked_(
     std::vector<RetainedMapping> &retained) {
   BudgetMutation mutation(budget_);
-  for (auto &mapping : retained) {
+  std::vector<BudgetReceipt *> receipts;
+  receipts.reserve(retained.size());
+  for (const auto &mapping : retained)
+    receipts.push_back(mapping.page ? mapping.page->receipt() : nullptr);
+  BudgetReceipt::release_batch(receipts, [&](size_t i, bool &release_started) {
+    auto &mapping = retained[i];
     if (mapping.page) {
       // Keep failed handles owned, including across an idempotent commit retry.
+      release_started = true;
       mapping.page->release();
       mapping.page.reset();
     }
-  }
+  });
   mutation.finish();
 }
 

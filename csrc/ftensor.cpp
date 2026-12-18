@@ -126,6 +126,26 @@ FTensor::~FTensor() {
       ASSERT(munmap(vaddr_, size_) == 0, "munmap failed.");
     }
   }
+  if (dev_.is_cuda()) {
+    try {
+      std::vector<Page *> pages;
+      for (const auto &entry : mapping_)
+        pages.push_back(entry.second.get());
+      for (const auto &page : failed_pages_)
+        pages.push_back(page.get());
+      std::vector<BudgetReceipt *> receipts;
+      receipts.reserve(pages.size());
+      for (auto *page : pages)
+        receipts.push_back(page->receipt());
+      BudgetReceipt::release_batch(receipts, [&](size_t i, bool &started) {
+        started = true;
+        pages[i]->release();
+      });
+    } catch (const std::exception &error) {
+      // Remaining page destructors retry individually.
+      LOGGER(ERROR, "KV teardown release batch failed: %s", error.what());
+    }
+  }
   mapping_.clear(); // Free physical page handles after their mappings are gone.
   zero_page_.reset();
 }
@@ -264,6 +284,8 @@ bool FTensor::map_reserved(offset_t offset, std::unique_ptr<Page> &page) {
       throw_rollback_error("reserved physical page map", original_error,
                            rollback_error.what());
     }
+    if (dynamic_cast<const PhysicalPageOutOfMemory *>(&error))
+      throw;
     throw std::runtime_error("reserved physical page map failed: " +
                              original_error);
   }
@@ -415,9 +437,9 @@ bool FTensor::set_access_(generic_ptr_t addr, size_t size) {
 }
 
 bool FTensor::init_with_zero_() {
-  assert(reinterpret_cast<uintptr_t>(vaddr_) % page_size_ ==
-         0);                       // Ensure alignment.
-  assert(size_ % page_size_ == 0); // Ensure alignment.
+  // The driver aligns the reservation. Compound pages start at multiples
+  // of page_size_ relative to that base.
+  assert(size_ % page_size_ == 0);
 
   bool succ = true;
   for (size_t offset = 0; offset < size_; offset += page_size_) {

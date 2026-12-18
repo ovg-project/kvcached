@@ -189,6 +189,8 @@ def vllm_patches(monkeypatch):
 class _Coordinator:
     def __init__(self) -> None:
         self.needs: list[int] = []
+        self.allocate_new_computed_blocks = mock.Mock()
+        self.allocate_new_blocks = mock.Mock()
 
     def get_num_blocks_to_allocate(self, **kwargs: Any) -> int:
         return self.needs.pop(0)
@@ -307,6 +309,30 @@ def test_sglang_round_posts_what_it_allocated_and_its_first_unfit_request():
     with patches._sglang_demand_round(scheduler):
         pass
     assert manager.posted == [9, 0]
+
+
+def test_sglang_preserves_the_selected_batch_and_local_allocator_units():
+    from kvcached.integration.sglang import patches
+
+    scheduler, manager = _sglang_scheduler()
+    selected, unselected = object(), object()
+    scheduler.waiting_queue = [unselected]
+    for unit, pool, count in (("pages", manager, 3), ("mamba slots", manager, 2),
+                              ("alloc_extend", object(), "the request")):
+        with patches._sglang_demand_round(scheduler):
+            with patches._sglang_prefill_requests([selected]):
+                # Coordinated TP receives None. A single rank translates the
+                # same local miss into SGLangPrefillCapacityMiss and unwinds.
+                patches._sglang_capacity_miss(None, count, unit, pool)
+                # A composite can propagate the same miss after its child.
+                patches._sglang_capacity_miss(None, "the request", "alloc_extend", object())
+            manager.allocated = 2  # Decode still ran.
+            assert patches.native_prefill_allocation_miss() == (pool, count, unit, (selected,))
+        assert manager.posted[-1] == 2
+        assert patches.native_prefill_allocation_miss() is None
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert manager.posted[-1] == 0
 
 
 def test_sglang_prefill_budget_miss_is_recorded(monkeypatch):
@@ -479,6 +505,114 @@ def test_sglang_native_admission_boundary_posts_and_waits(
         assert not scheduler.running_batch.batch_is_full
         assert PrefillAdder().add_one_req(req) is AddReqResult.CONTINUE
     assert scheduler._kvcached_prefill_miss is None
+
+
+@pytest.mark.parametrize("version,expected_blocks", [("0.5.21", 10), ("0.5.23", 13), ("1.0.0", 15)])
+def test_sglang_window_budget_wakes_only_after_capacity_grows(monkeypatch, version, expected_blocks):
+    from kvcached.integration.sglang import patches
+
+    scheduler, manager = _sglang_scheduler()
+    scheduler.running_batch = types.SimpleNamespace(batch_is_full=True)
+    req = types.SimpleNamespace(full_untruncated_fill_ids=range(8), prefix_len=4,
+                                sampling_params=types.SimpleNamespace(max_new_tokens=1), output_ids=[])
+    scheduler.waiting_queue = [req]
+
+    class WindowBudget:
+        total_offset = 8
+        swa_offset = 2
+        window_capacity = 10
+
+        @property
+        def remaining_total(self):
+            return 50 - self.total_offset
+
+    window_name = "remaining_window_tokens" if version == "1.0.0" else "remaining_swa"
+    setattr(WindowBudget, window_name, property(lambda self: self.window_capacity - self.swa_offset))
+    budget = WindowBudget()
+
+    class PrefillAdder:
+        page_size = 2
+        per_req_token_overhead = 4
+        is_hybrid_swa = True
+        is_hybrid_ssm_cache = False
+        memory_budget = budget
+
+        def _mamba_gap_budget_for_req(self, req, *, include_host_hit=False):
+            return 5 if include_host_hit else 2
+
+        def add_one_req(self, req):
+            return types.SimpleNamespace(name="NO_TOKEN" if budget.window_capacity < 12 else "CONTINUE")
+
+    if version == "0.5.23":
+        setattr(PrefillAdder, "_request_slot_reserve_for_req", lambda self, req: 3)
+    elif version == "1.0.0":
+        setattr(PrefillAdder, "_prefill_charge", lambda self, req: (21, 2))
+    module = types.SimpleNamespace(PrefillAdder=PrefillAdder)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patches.PrefillAdderDemandPatch().patch_add_one_req(module)
+    with patches._sglang_demand_round(scheduler):
+        assert PrefillAdder().add_one_req(req).name == "NO_TOKEN"
+    assert manager.posted == [expected_blocks]
+    budget.total_offset += 4
+    budget.swa_offset += 2
+    with patches._sglang_demand_round(scheduler):
+        assert scheduler.running_batch.batch_is_full
+    budget.window_capacity += 2
+    with patches._sglang_demand_round(scheduler):
+        assert not scheduler.running_batch.batch_is_full
+        assert PrefillAdder().add_one_req(req).name == "CONTINUE"
+
+
+def test_sglang_sharded_prefill_converts_demand_and_overlap_to_rank_local_blocks(monkeypatch):
+    from kvcached.integration.sglang import patches
+
+    scheduler, manager = _sglang_scheduler()
+    scheduler.page_size = 16
+    admitted = types.SimpleNamespace(prefix_len=17, extend_end=65)
+    waiting = object()
+    scheduler.waiting_queue = [waiting]
+
+    class PrefillAdder:
+        page_size = 16
+        logical_page_size = 64  # Four CP ranks.
+        can_run_list = [admitted]
+        is_hybrid_swa = is_hybrid_ssm_cache = False
+        memory_budget = types.SimpleNamespace(total_offset=64, remaining_total=0)
+
+        def _prefill_charge(self, req):
+            return 63, 0
+
+        def add_one_req(self, req):
+            return types.SimpleNamespace(name="NO_TOKEN")
+
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patches.PrefillAdderDemandPatch().patch_add_one_req(types.SimpleNamespace(PrefillAdder=PrefillAdder))
+    with patches._sglang_demand_round(scheduler):
+        manager.allocated = 3
+        PrefillAdder().add_one_req(waiting)
+    assert scheduler._kvcached_prefill_miss == 2  # 128 global tokens / 64 per group.
+    assert scheduler._kvcached_prefill_demand == 1  # Only the 65th token needs a fresh group.
+    assert manager.posted == [4]  # Three local allocations and one outstanding block.
+
+
+def test_sglang_joint_native_budget_does_not_expose_a_token_count(monkeypatch):
+    from kvcached.integration.sglang import patches
+
+    class PrefillAdder:
+        memory_budget = types.SimpleNamespace(prices_by_demand=True)
+
+        @property
+        def rem_total_tokens(self):
+            raise AssertionError("joint budget has no remaining token count")
+
+        def add_one_req(self, req):
+            return req
+
+    module = types.SimpleNamespace(PrefillAdder=PrefillAdder)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patches.PrefillAdderDemandPatch().patch_add_one_req(module)
+    req = object()
+    assert PrefillAdder().add_one_req(req) is req
 
 
 def test_sglang_captures_mamba_reserve_before_admission_mutates_request(monkeypatch):
@@ -1124,3 +1258,118 @@ def test_sglang_decode_miss_does_not_deduct_later_prefill_inputs():
         patches._sglang_note_unfit(11, allocated_overlap=4)
         manager.allocated = 4
     assert manager.posted == [9]
+
+
+def test_parked_dsv4_releases_only_unused_cuda_segments(monkeypatch):
+    import torch
+
+    from kvcached import utils
+    from kvcached.integration.sglang import patches
+
+    class PrefillAdder:
+        def __init__(self, allocator):
+            self.can_run_list = []
+            self.token_to_kv_pool_allocator = allocator
+
+        def add_one_req(self, req):
+            return req
+
+        def add_chunked_req(self, req):
+            return req  # Native hybrid SWA parks the chunk.
+
+    module = types.ModuleType("sglang.srt.managers.schedule_policy")
+    module.PrefillAdder = PrefillAdder  # type: ignore[attr-defined]
+    patch = patches.PrefillAdderDemandPatch()
+    assert patch.patch_add_one_req(module)
+    cost = mock.Mock(return_value={20})
+    logical = types.SimpleNamespace(_kvcached_backing_demand=mock.Mock(), _kvcached_parked_prefill_growth_costs=cost)
+    wrapper = types.SimpleNamespace(logical_attn_allocator=logical)
+
+    def preview():
+        adder = PrefillAdder(wrapper)
+        request = types.SimpleNamespace()
+        assert adder.add_chunked_req(request) is request
+
+    clock = [10.0]
+    monkeypatch.setattr(patches.time, "monotonic", lambda: clock[0])
+    trim = mock.Mock()
+    monkeypatch.setattr(torch.cuda, "empty_cache", trim)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 1000))
+    monkeypatch.setattr(utils, "GPU_UTILIZATION", 0.9)
+    stats = {"reserved_bytes.all.current": 300, "active_bytes.all.current": 150,
+             "inactive_split_bytes.all.current": 100}
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
+
+    preview()
+    trim.assert_not_called()  # Idle pieces of live segments cannot be returned.
+    stats["inactive_split_bytes.all.current"] = 0
+    preview()
+    trim.assert_not_called()
+    cost.assert_called_once_with()
+    clock[0] += 1.0
+    preview()
+    preview()
+    trim.assert_called_once()
+
+    # A PP receiver can be waiting for this admission pass to complete.
+    with monkeypatch.context() as pipeline:
+        from kvcached.integration.sglang.scheduler.pipeline import PipelineProgress
+
+        pipeline.setattr(patches, "pipeline_stages", lambda: 2)
+        pp_trim = mock.Mock()
+        pipeline.setattr(torch.cuda, "empty_cache", pp_trim)
+        clock[0] += 1.0
+        preview()
+        pp_trim.assert_not_called()
+        output = types.SimpleNamespace(payload=types.SimpleNamespace(is_cuda=True), work=mock.Mock())
+        proxy = types.SimpleNamespace(payload=types.SimpleNamespace(is_cuda=True), work=mock.Mock())
+        output.work.is_completed.return_value = proxy.work.is_completed.return_value = False
+        scheduler = types.SimpleNamespace(ps=types.SimpleNamespace(pp_size=2), send_output_work=[output],
+                                          send_proxy_work=[proxy], _pp_commit_comm_work=list.clear)
+        progress = PipelineProgress(scheduler, logical)
+        progress.defer_output_work()
+        progress.after_agreement()
+        proxy.work.is_completed.return_value = True
+        progress.after_agreement()
+        pp_trim.assert_not_called()
+        assert logical._kvcached_parked_cuda_probe
+        output.work.is_completed.return_value = True
+        progress.after_agreement()
+        pp_trim.assert_called_once()
+        assert not logical._kvcached_parked_cuda_probe
+        progress.after_agreement()
+        pp_trim.assert_called_once()
+
+    # No prefix progress: a later change in physical pressure can rearm the probe.
+    clock[0] += 1.0
+    cost.return_value = set()
+    preview()
+    trim.assert_called_once()
+    clock[0] += 1.0
+    cost.return_value = {20, 40}
+    # The driver can cover one 20-byte bundle but needs 20 more for two.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (120, 1000))
+    preview()
+    assert trim.call_count == 2
+
+    # Admission reserves a second SWA page, but the actual extension may
+    # map only one. A partial release must still reach the driver.
+    clock[0] += 1.0
+    stats["reserved_bytes.all.current"] = 170
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (100, 1000))
+    preview()
+    assert trim.call_count == 3
+    clock[0] += 1.0
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (200, 1000))
+    preview()
+    assert trim.call_count == 3
+
+    clock[0] += 1.0
+    stats["reserved_bytes.all.current"] = 152
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (100, 1000))
+    preview()
+    assert trim.call_count == 3
+    clock[0] += 1.0
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (120, 1000))
+    preview()  # One bundle fits before and after releasing the two bytes.
+    assert trim.call_count == 3

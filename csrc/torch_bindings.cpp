@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -28,6 +29,7 @@
 
 #include "allocator.hpp"
 #include "constants.hpp"
+#include "cross_page.hpp"
 #include "gpu_vmm.hpp"
 #include "page_allocator.hpp"
 #include "torch_utils.hpp"
@@ -55,7 +57,7 @@ void shutdown_kvcached() { FTensorAllocator::shutdown(); }
 std::vector<torch::stable::Tensor>
 create_kv_tensors(int64_t size, int64_t dtype_size, std::string dev_str,
                   int64_t num_layers, int64_t num_kv_buffers, int64_t group_id,
-                  bool unified_pool, int64_t page_size) {
+                  bool unified_pool, int64_t page_size, bool per_layer) {
   if (page_size < 0) {
     throw std::invalid_argument("KV page size must not be negative");
   }
@@ -63,7 +65,7 @@ create_kv_tensors(int64_t size, int64_t dtype_size, std::string dev_str,
   auto dtype_ = torch_dtype_from_size(static_cast<size_t>(dtype_size));
   return allocator->create_kv_tensors(
       static_cast<size_t>(size), dtype_, dev_str, num_layers, num_kv_buffers,
-      unified_pool, static_cast<size_t>(page_size));
+      unified_pool, static_cast<size_t>(page_size), per_layer);
 }
 
 bool kv_tensors_created(int64_t group_id) {
@@ -89,10 +91,10 @@ bool unmap_from_kv_tensors(std::vector<int64_t> offsets, int64_t group_id) {
 
 std::pair<bool, std::vector<offset_t>>
 map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets,
-                              int64_t group_id = 0) {
+                              int64_t group_id = 0, bool bounded = false) {
   py::gil_scoped_release release;
   auto allocator = FTensorAllocator::global_allocator(group_id);
-  return allocator->map_to_kv_tensors_with_result(offsets);
+  return allocator->map_to_kv_tensors_with_result(offsets, bounded);
 }
 
 size_t kv_mapping_page_size(int64_t group_id = 0) {
@@ -170,13 +172,7 @@ bool abort_prepared_map(const std::string &transaction_id,
       transaction_id);
 }
 
-py::dict physical_budget_state(int64_t group_id = 0) {
-  BudgetSnapshot state;
-  {
-    py::gil_scoped_release release;
-    state =
-        FTensorAllocator::global_allocator(group_id)->physical_budget_state();
-  }
+static py::dict budget_dict(const BudgetSnapshot &state) {
   py::dict result;
   result["budget_bytes"] = state.budget_bytes;
   result["charged_bytes"] = state.charged_bytes;
@@ -189,6 +185,31 @@ py::dict physical_budget_state(int64_t group_id = 0) {
   result["sync_dead_owner_recoveries"] = state.sync_dead_owner_recoveries;
   result["watermark_bytes"] = state.watermark_bytes;
   return result;
+}
+
+py::dict physical_budget_state(int64_t group_id = 0) {
+  BudgetSnapshot state;
+  {
+    py::gil_scoped_release release;
+    state =
+        FTensorAllocator::global_allocator(group_id)->physical_budget_state();
+  }
+  return budget_dict(state);
+}
+
+py::object startup_physical_budget_state(int64_t group_id = 0) {
+  std::optional<BudgetSnapshot> state;
+  {
+    py::gil_scoped_release release;
+    state = FTensorAllocator::global_allocator(group_id)
+                ->startup_physical_budget_state();
+  }
+  if (state) {
+    auto result = budget_dict(*state);
+    result["unreflected_bytes"] = state->unreflected_bytes;
+    return result;
+  }
+  return py::none();
 }
 
 void set_kv_demand(uint64_t bytes, int64_t group_id = 0) {
@@ -224,10 +245,10 @@ std::string set_instance_budget_limit(uint64_t bytes, uint64_t revision,
       ->set_instance_budget_limit(bytes, revision);
 }
 
-bool recalibrate_physical_budget(int64_t group_id = 0) {
+bool recalibrate_physical_budget(int64_t group_id = 0, bool wait = false) {
   py::gil_scoped_release release;
   return FTensorAllocator::global_allocator(group_id)
-      ->recalibrate_physical_budget();
+      ->recalibrate_physical_budget(wait);
 }
 
 bool has_prepared_map(const std::string &transaction_id, int64_t group_id = 0) {
@@ -446,6 +467,7 @@ py::dict control_dict(const InstanceControl &state) {
   result["min_bytes"] = state.min_bytes;
   result["priority"] = state.priority;
   result["headroom_bytes"] = state.headroom_bytes;
+  result["allow_running_reclaim"] = state.allow_running_reclaim;
   result["shortfall_bytes"] = state.shortfall_bytes;
   result["watermark_bytes"] = state.watermark_bytes;
   result["empty_bytes"] = state.empty_bytes;
@@ -462,7 +484,8 @@ py::dict control_dict(const InstanceControl &state) {
 
 py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
                                 uint64_t expected_participants,
-                                uint64_t startup_pages, bool reserve_null) {
+                                uint64_t startup_pages, bool reserve_null,
+                                uint64_t minimum_pages) {
   InstanceControl state;
   std::string path, name;
   {
@@ -470,7 +493,7 @@ py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
     auto allocator = FTensorAllocator::global_allocator(group_id);
     state = configure ? allocator->configure_instance_control(
                             *configure, expected_participants, startup_pages,
-                            reserve_null)
+                            std::max<uint64_t>(reserve_null, minimum_pages))
                       : allocator->instance_control_state();
     path = allocator->instance_control_path();
     name = FTensorAllocator::instance_control_name();
@@ -551,14 +574,15 @@ py::dict publish_instance_controls(const std::string &path,
                                    std::optional<uint64_t> min_bytes,
                                    std::optional<int64_t> priority,
                                    std::optional<uint64_t> headroom_bytes,
-                                   std::optional<int64_t> retention_tokens) {
+                                   std::optional<int64_t> retention_tokens,
+                                   std::optional<bool> allow_running_reclaim) {
   InstanceControl state;
   {
     py::gil_scoped_release release;
     state = GpuBudget::open_control(path)->publish_control(
         name,
         ControlUpdate{limit_bytes, min_bytes, priority, headroom_bytes,
-                      retention_tokens},
+                      retention_tokens, allow_running_reclaim},
         generation, revision);
   }
   return control_dict(state);
@@ -578,6 +602,12 @@ bool acknowledge_instance_control(int64_t group_id, uint64_t revision) {
       ->acknowledge_instance_control(revision);
 }
 
+bool set_instance_control_can_shrink(int64_t group_id, bool can_shrink) {
+  py::gil_scoped_release release;
+  return FTensorAllocator::global_allocator(group_id)
+      ->set_instance_control_can_shrink(can_shrink);
+}
+
 } // namespace kvcached
 
 // Register the KV tensor ops in the "kvcached" dispatcher namespace.
@@ -585,9 +615,10 @@ STABLE_TORCH_LIBRARY(kvcached, m) {
   m.def("init_kvcached(str dev_str, int page_size=0, bool "
         "contiguous_layout=True, str instance_name='') -> ()");
   m.def("shutdown_kvcached() -> ()");
-  m.def("create_kv_tensors(int size, int dtype_size, str dev_str, int "
-        "num_layers, int num_kv_buffers=2, int group_id=0, bool "
-        "unified_pool=False, int page_size=0) -> Tensor[]");
+  m.def(
+      "create_kv_tensors(int size, int dtype_size, str dev_str, int "
+      "num_layers, int num_kv_buffers=2, int group_id=0, bool "
+      "unified_pool=False, int page_size=0, bool per_layer=False) -> Tensor[]");
   m.def("kv_tensors_created(int group_id=0) -> bool");
   m.def("map_to_kv_tensors(int[] offsets, int group_id=0) -> bool");
   m.def("unmap_from_kv_tensors(int[] offsets, int group_id=0) -> bool");
@@ -606,6 +637,10 @@ STABLE_TORCH_LIBRARY_IMPL(kvcached, CompositeExplicitAutograd, m) {
 // are registered via the dispatcher above.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "kvcached VMM plugin";
+  m.def("plan_cross_page", &kvcached::cross_page::plan, py::arg("gain"),
+        py::arg("join"), py::arg("order"), py::arg("budget"), py::arg("need"),
+        py::arg("count_only"), py::arg("reserved") = 0,
+        py::call_guard<py::gil_scoped_release>());
   auto errors = py::module_::import("kvcached.errors");
   py::register_exception<kvcached::MapQuarantinedError>(
       m, "MapQuarantinedError", errors.attr("MapQuarantinedError").ptr());
@@ -617,7 +652,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("local_instance_control", &kvcached::local_instance_control,
         py::arg("group_id") = 0, py::arg("configure") = py::none(),
         py::arg("expected_participants") = 0, py::arg("startup_pages") = 0,
-        py::arg("reserve_null") = false);
+        py::arg("reserve_null") = false, py::arg("minimum_pages") = 0);
   m.def("query_instance_control", &kvcached::query_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot") = SIZE_MAX);
   m.def("observe_instance_control", &kvcached::observe_instance_control,
@@ -636,26 +671,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("revision") = py::none(), py::arg("limit_bytes") = py::none(),
         py::arg("min_bytes") = py::none(), py::arg("priority") = py::none(),
         py::arg("headroom_bytes") = py::none(),
-        py::arg("retention_tokens") = py::none());
+        py::arg("retention_tokens") = py::none(),
+        py::arg("allow_running_reclaim") = py::none());
   m.def("fail_instance_control", &kvcached::fail_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot"), py::arg("owner"),
         py::arg("generation"), py::arg("revision"));
   m.def("acknowledge_instance_control", &kvcached::acknowledge_instance_control,
         py::arg("group_id"), py::arg("revision"));
+  m.def("set_instance_control_can_shrink",
+        &kvcached::set_instance_control_can_shrink, py::arg("group_id"),
+        py::arg("can_shrink"));
   // Torch-free transactional ops (the six core ops are on the stable
   // dispatcher; see STABLE_TORCH_LIBRARY above).
   m.def("map_to_kv_tensors_with_result",
         &kvcached::map_to_kv_tensors_with_result,
         "map_to_kv_tensors_with_result", py::arg("offsets"),
-        py::arg("group_id") = 0);
+        py::arg("group_id") = 0, py::kw_only(), py::arg("bounded") = false);
   m.def("physical_budget_state", &kvcached::physical_budget_state,
         py::arg("group_id") = 0);
+  m.def("startup_physical_budget_state",
+        &kvcached::startup_physical_budget_state, py::arg("group_id") = 0);
   m.def("kv_mapping_page_size", &kvcached::kv_mapping_page_size,
         py::arg("group_id") = 0);
   m.def("set_instance_budget_limit", &kvcached::set_instance_budget_limit,
         py::arg("bytes"), py::arg("revision"), py::arg("group_id") = 0);
   m.def("recalibrate_physical_budget", &kvcached::recalibrate_physical_budget,
-        py::arg("group_id") = 0);
+        py::arg("group_id") = 0, py::arg("wait") = false);
   m.def("set_kv_demand", &kvcached::set_kv_demand, py::arg("bytes"),
         py::arg("group_id") = 0);
   m.def("set_kv_reclaimable", &kvcached::set_kv_reclaimable, py::arg("empty"),
@@ -753,6 +794,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("reset_free_page_order",
            &kvcached::page_allocator_reset_free_page_order)
       .def("get_num_free_pages", &kvcached::page_allocator_get_num_free_pages)
+      .def("allocatable_page_ids",
+           &kvcached::PageAllocator::allocatable_page_ids,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{})
+      .def("allocatable_page_snapshot",
+           &kvcached::PageAllocator::allocatable_page_snapshot,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{},
+           py::call_guard<py::gil_scoped_release>())
+      .def("request_preallocation",
+           &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",
            &kvcached::PageAllocator::get_allocatable_block_capacity,
            py::arg("block_mem_size"), py::arg("new_page_limit"),
@@ -764,6 +816,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("get_page_state", &kvcached::page_allocator_get_page_state)
       .def("get_avail_physical_pages",
            &kvcached::page_allocator_get_avail_physical_pages)
+      .def("get_avail_physical_bytes",
+           &kvcached::PageAllocator::get_avail_physical_bytes)
+      .def("exact_recovery_quote",
+           &kvcached::PageAllocator::exact_recovery_quote)
+      .def("trim_selected", &kvcached::PageAllocator::trim_selected,
+           py::call_guard<py::gil_scoped_release>())
       .def("check_and_get_resize_target",
            &kvcached::page_allocator_check_and_get_resize_target)
       .def("get_resize_target", &kvcached::page_allocator_get_resize_target)

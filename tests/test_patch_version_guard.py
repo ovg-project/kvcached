@@ -26,6 +26,7 @@ try:
         is_integration_version_supported,
     )
     from kvcached.integration.sglang.patches import SGLANG_ALL_RANGE  # noqa: E402
+    from kvcached.integration.version_utils import VersionRange  # noqa: E402
     from kvcached.integration.vllm.patches import VLLM_ALL_RANGE  # noqa: E402
 finally:
     if _remove_torch_stub:
@@ -62,17 +63,37 @@ def test_patch_manager_rejects_unknown_version(monkeypatch):
 
 
 @pytest.mark.parametrize("library,detected_version,supported", [
-    ("vllm", "0.16.0", False),
-    ("vllm", "0.17.0", True),
+    ("vllm", "0.19.1", False),
+    ("vllm", "0.20.0", True),
     ("vllm", "0.30.1", True),
+    ("vllm", "0.31.0", True),
+    ("vllm", "0.31.0+cu129", True),
+    ("vllm", "0.32.0", True),
+    ("vllm", "0.33.0", True),
+    ("vllm", "0.34.0", True),
     # A newer engine would get only the patches without an upper bound.
-    ("vllm", "0.31.0.dev5", False),
-    ("vllm", "0.31.0", False),
-    ("sglang", "0.5.10", False),
-    ("sglang", "0.5.11", True),
+    ("vllm", "0.35.0.dev5", False),
+    ("vllm", "0.35.0rc0", True),
+    ("vllm", "0.35.0rc0+cu129", True),
+    ("vllm", "0.35.0rc1", False),
+    ("vllm", "0.35.0", True),
+    ("vllm", "0.35.0+cu129", True),
+    ("vllm", "0.35.1.dev0", False),
+    ("sglang", "0.5.12.post1", False),
+    ("sglang", "0.5.13", True),
     ("sglang", "0.5.20.post1", True),
     ("sglang", "0.5.21.dev3+gabc1234", False),
-    ("sglang", "0.5.21", False),
+    ("sglang", "0.5.21", True),
+    ("sglang", "0.5.22", True),
+    ("sglang", "0.5.23rc1", False),
+    ("sglang", "0.5.23", True),
+    ("sglang", "0.5.24.dev1", False),
+    ("sglang", "0.5.24", False),
+    ("sglang", "1.0.0rc1", False),
+    ("sglang", "1.0.0", True),
+    ("sglang", "1.0.0+cu130", True),
+    ("sglang", "1.0.1.dev0", False),
+    ("sglang", "1.0.1", False),
 ])
 def test_supported_range_bounds(monkeypatch, library, detected_version, supported):
     supported_range = {"vllm": VLLM_ALL_RANGE, "sglang": SGLANG_ALL_RANGE}[library]
@@ -102,3 +123,9 @@ def test_autopatches_guard_versions_before_constructing_manager():
         assert source.index(guard) < source.index(
             f'patch_manager = PatchManager("{integration}")'
         )
+
+
+def test_pinned_release_keeps_its_local_build_constraint():
+    assert VersionRange("==0.5.20").contains("0.5.20")
+    assert not VersionRange("==0.5.20").contains("0.5.20+vendor")
+    assert not VersionRange("<0.5.20 || ==1.0.0").contains("1.0.0+vendor")
