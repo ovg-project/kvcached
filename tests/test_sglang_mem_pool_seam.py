@@ -450,6 +450,20 @@ def test_mha_backs_whole_pages_without_exposing_padding(
     assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (size + page_size, 2, head_dim)
 
 
+def test_mha_rejects_explicit_page_smaller_than_block(elastic_env, monkeypatch):
+    from kvcached.integration.sglang import patches
+    from kvcached.utils import KVCachedConfigError
+
+    monkeypatch.setenv("KVCACHED_PAGE_SIZE_MB", "2")
+    monkeypatch.setattr(patches, "PAGE_SIZE", 2 * 1024 * 1024)
+    module = _inject_mha(SeamMHATokenToKVPool)
+    # 256 tokens x 64 heads x 128 BF16 values make one 4 MiB block.
+    with pytest.raises(KVCachedConfigError, match="larger than the page.*KVCACHED_PAGE_SIZE_MB"):
+        module.ElasticMHATokenToKVPool(
+            256, 256, torch.bfloat16, 64, 128, 1, "cpu", False
+        )
+
+
 def test_asymmetric_value_width_is_rejected_before_backing(elastic_env):
     from kvcached.utils import KVCachedConfigError
 

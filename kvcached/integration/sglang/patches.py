@@ -54,7 +54,7 @@ from kvcached.integration.version_utils import (
     VersionAwarePatch,
     version_range,
 )
-from kvcached.kv_geometry import backing_blocks_for_capacity
+from kvcached.kv_geometry import backing_blocks_for_capacity, check_page_geometry
 from kvcached.prefix_cache_retention import (
     _apply_prefix_cache_retention_update,
     _read_prefix_cache_retention_update,
@@ -2070,9 +2070,12 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # mapping, even when the physical allocation includes padding.
                     max_block_id = size // page_size + 1
                     block_bytes = page_size * self.cell_size
+                    physical_page_size = get_page_size_for_block(block_bytes, PAGE_SIZE)
+                    geometry_error = check_page_geometry(block_bytes, physical_page_size, page_size)
+                    if geometry_error is not None:
+                        raise KVCachedConfigError(geometry_error)
                     num_pages = backing_blocks_for_capacity(
-                        math.ceil(size / page_size) + 1, block_bytes,
-                        get_page_size_for_block(block_bytes, PAGE_SIZE))
+                        math.ceil(size / page_size) + 1, block_bytes, physical_page_size)
                     qsa = getattr(self, "_kvcached_qsa_full_pool", False)
                     self.kvcached_allocator = kvi.get_kv_cache_manager(
                         num_pages, page_size, self.cell_size, layer_num,
