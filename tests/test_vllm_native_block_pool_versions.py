@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Version routing for native prefix metadata without a vLLM installation."""
 
-from types import ModuleType
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -63,3 +64,39 @@ def test_events_reject_unvalidated_versions_before_pool_allocation(version):
     assert patch.inject_elastic_block_pool(target)
     with pytest.raises(KVCachedConfigError, match="vLLM 0.30"):
         target.ElasticBlockPool(8, 16, 32, 1, True, enable_kv_cache_events=True)
+
+
+@pytest.mark.parametrize(("version", "enabled"), [
+    ("0.31.0", False), ("0.33.0", False), ("0.34.0rc1", False),
+    ("0.34.0", True), ("0.35.0+cu130", True), ("0.36.0.dev0", False),
+])
+def test_mha_native_lifetime_range(version, enabled):
+    from kvcached.integration.vllm.patches import VLLM_NATIVE_LIFETIME_RANGE, VersionRange
+
+    assert VersionRange(VLLM_NATIVE_LIFETIME_RANGE).contains(version) is enabled
+
+
+def test_mha_group_excludes_specialized_managers_and_storage(monkeypatch):
+    from kvcached.integration.vllm.model_runner_v2 import is_full_attention_group
+
+    manager = type("FullAttentionManager", (), {})
+    spec = type("AttentionSpec", (), {})
+    full = type("FullAttentionSpec", (spec,), {"sliding_window": None, "attention_chunk_size": None})
+    monkeypatch.setitem(sys.modules, "vllm.v1.kv_cache_interface", SimpleNamespace(
+        AttentionSpec=spec, FullAttentionSpec=full, UniformTypeKVCacheSpecs=dict))
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.single_type_kv_cache_manager",
+                        SimpleNamespace(FullAttentionManager=manager))
+
+    legacy = SimpleNamespace(kv_cache_spec=full())
+    assert is_full_attention_group(legacy)
+    legacy.kv_cache_spec.sliding_window = 128
+    assert not is_full_attention_group(legacy)
+
+    group = SimpleNamespace(manager_config=object(), manager_cls=manager, host_resident=False,
+                            distinct_specs=(spec(),))
+    assert is_full_attention_group(group)
+    group.manager_cls = type("Ring", (manager,), {})
+    assert not is_full_attention_group(group)
+    group.manager_cls = manager
+    group.distinct_specs = (spec(), type("MLA", (spec,), {})())
+    assert not is_full_attention_group(group)
