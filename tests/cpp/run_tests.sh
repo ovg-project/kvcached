@@ -24,6 +24,13 @@ trap 'rm -rf "${test_build_dir}"' EXIT
 "${test_build_dir}/test_instance_control"
 "${test_build_dir}/test_gpu_budget"
 
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pthread \
+  -I"${repo_root}/csrc/inc" \
+  "${repo_root}/csrc/gpu_budget.cpp" "${script_dir}/test_control_owner.cpp" \
+  -Wl,--wrap=geteuid -Wl,--wrap=getegid -Wl,--wrap=getgroups \
+  -o "${test_build_dir}/test_control_owner"
+"${test_build_dir}/test_control_owner"
+
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
   -I"${repo_root}/csrc/inc" \
   "${script_dir}/test_math_utils.cpp" \
