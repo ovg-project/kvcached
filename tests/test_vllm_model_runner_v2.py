@@ -199,7 +199,8 @@ def resident_dsa_config(index_layers, mla_layers=4, mla=None, *, available_memor
 
 @pytest.mark.parametrize(("mla_layers", "index_layers", "expected", "page_mib", "pools"),
                          [(4, 3, 194176, 2, 1), (78, 21, 3453184, 2, 2),
-                          (78, 21, 3453184, 16, 1), (26, 7, 1151936, 2, 1)])
+                          (78, 21, 3453184, 16, 1), (26, 7, 1151936, 2, 1),
+                          (61, 61, 3077952, 2, 3), (61, 61, 3077952, 16, 1)])
 def test_packed_fp8_dsa_stride_addresses_whole_rows(monkeypatch, mla_layers, index_layers, expected, page_mib, pools):
     mla = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=656,
                            dtype=torch.uint8, cache_dtype_str="fp8_ds_mla")

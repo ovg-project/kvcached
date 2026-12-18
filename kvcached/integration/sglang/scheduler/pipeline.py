@@ -71,14 +71,15 @@ def select_rank_coordination(scheduler):
         return False
     from sglang.srt.configs.model_config import is_deepseek_v4
 
-    from kvcached.integration.sglang.dsa_pool import is_glm_dsa
+    from kvcached.integration.sglang.dsa_pool import resident_dsa_model_name
 
-    if is_glm_dsa(scheduler.model_config):
+    model = resident_dsa_model_name(scheduler.model_config)
+    if model:
         if ps.pp_size != 1:
-            return False  # Resident GLM DSA uses native storage with PP.
+            return False  # Resident DSA uses native storage with PP.
         allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
         local = getattr(allocator, "_kvcached_dsa_mla_backing", None) is not None
-        model, cache = "GLM DSA", "MLA"
+        cache = "MLA"
     elif is_deepseek_v4(scheduler.model_config.hf_config):
         local = managed_dsv4_allocator(scheduler) is not None
         model, cache = "DeepSeek-V4", "SWA"
