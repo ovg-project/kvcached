@@ -5,6 +5,7 @@ import inspect
 import sys
 import types
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -28,9 +29,20 @@ class FakeTensor:
 
 
 class FakeKVCachedAllocator:
+    def __init__(self):
+        self.alloc_calls = []
+        self.packed_calls = []
+
+    def available_size(self):
+        return 100
+
     def alloc(self, num_pages):
+        self.alloc_calls.append(num_pages)
         return list(range(num_pages))
 
+    def alloc_packed(self, num_pages):
+        self.packed_calls.append(num_pages)
+        return list(range(num_pages))
 
 class FakeKVCache:
     def __init__(self):
@@ -52,9 +64,14 @@ class FakeTritonKernel:
     def __init__(self, fn):
         self.fn = fn
         self.calls = []
+        self.arg_names = tuple(inspect.signature(fn).parameters)
 
     def __getitem__(self, grid):
-        def launch(**kwargs):
+        def launch(*args, **kwargs):
+            if args:
+                inspect.signature(self.fn).bind(*args, **kwargs)
+                self.calls.append({"grid": grid, "args": args, "kwargs": kwargs})
+                return
             expected_names = tuple(inspect.signature(self.fn).parameters)
             if set(kwargs) != set(expected_names):
                 missing = set(expected_names) - set(kwargs)
@@ -96,7 +113,7 @@ def _install_fake_torch(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", torch)
 
 
-def _install_fake_sglang_utils(monkeypatch):
+def _install_fake_sglang_utils(monkeypatch, *, fixed_scan=False, new_pages=0):
     sglang: Any = types.ModuleType("sglang")
     srt: Any = types.ModuleType("sglang.srt")
     utils: Any = types.ModuleType("sglang.srt.utils")
@@ -104,7 +121,10 @@ def _install_fake_sglang_utils(monkeypatch):
     def next_power_of_2(value):
         return 1 << (value - 1).bit_length()
 
-    utils.get_num_new_pages = lambda **kwargs: 0
+    page_utils = types.ModuleType("sglang.srt.mem_cache.utils") if fixed_scan else utils
+    setattr(page_utils, "get_num_new_pages", lambda **kwargs: new_pages)
+    if fixed_scan:
+        monkeypatch.setitem(sys.modules, page_utils.__name__, page_utils)
     utils.next_power_of_2 = next_power_of_2
     sglang.srt = srt
     srt.utils = utils
@@ -114,11 +134,18 @@ def _install_fake_sglang_utils(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.utils", utils)
 
 
-def _make_allocator_module(alloc_extend_kernel):
+def _make_allocator_module(monkeypatch, alloc_extend_kernel):
     alloc_mod: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     alloc_mod.BaseTokenToKVPoolAllocator = FakeBaseTokenToKVPoolAllocator
-    alloc_mod.alloc_extend_kernel = alloc_extend_kernel
-    alloc_mod.alloc_decode_kernel = FakeTritonKernel(
+    _install_allocator_kernel_module(
+        monkeypatch, "sglang.kernels.ops.memory.allocator", alloc_extend_kernel)
+    return alloc_mod
+
+
+def _install_allocator_kernel_module(monkeypatch, module_name, alloc_extend_kernel):
+    allocator_kernels: Any = types.ModuleType(module_name)
+    allocator_kernels.alloc_extend_kernel = alloc_extend_kernel
+    allocator_kernels.alloc_decode_kernel = FakeTritonKernel(
         FakeKernelFn(
             (
                 "seq_lens_ptr",
@@ -130,64 +157,102 @@ def _make_allocator_module(alloc_extend_kernel):
             )
         )
     )
-    return alloc_mod
+
+    parent_name, child_name = module_name.rsplit(".", 1)
+    parent: Any = types.ModuleType(parent_name)
+    setattr(parent, child_name, allocator_kernels)
+    monkeypatch.setitem(sys.modules, parent_name, parent)
+    monkeypatch.setitem(sys.modules, module_name, allocator_kernels)
+
+
+def test_token_allocator_recovers_after_allocation_miss(monkeypatch):
+    _install_fake_torch(monkeypatch)
+    alloc_mod: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
+    alloc_mod.BaseTokenToKVPoolAllocator = FakeBaseTokenToKVPoolAllocator
+    assert ElasticAllocatorPatch().inject_elastic_allocator(alloc_mod) is True
+
+    kv_cache = FakeKVCache()
+    alloc = Mock(side_effect=[None, [3, 5], []])
+    monkeypatch.setattr(kv_cache.kvcached_allocator, "alloc", alloc)
+    allocator = alloc_mod.ElasticTokenToKVPoolAllocator(
+        size=16, dtype=object(), device="cuda:0", kvcache=kv_cache
+    )
+
+    assert allocator.alloc(2) is None
+
+    indices = allocator.alloc(2)
+    assert isinstance(indices, FakeTensor)
+    assert indices.data == [3, 5]
+    assert indices.dtype == "int64"
+    assert indices.device == "cuda:0"
+
+    empty = allocator.alloc(0)
+    assert isinstance(empty, FakeTensor)
+    assert empty.data == []
+    assert empty.dtype == "int64"
+    assert empty.device == "cuda:0"
+    assert alloc.call_args_list == [call(2), call(2), call(0)]
 
 
 @pytest.mark.parametrize(
-    ("parameter_names", "expected_optional_kwargs"),
+    "module_name",
     [
-        (
-            (
-                "pre_lens_ptr",
-                "seq_lens_ptr",
-                "last_loc_ptr",
-                "free_page_ptr",
-                "out_indices",
-                "ret_values",
-                "bs_upper",
-                "page_size",
-                "max_num_extend_tokens",
-            ),
-            {"ret_values", "max_num_extend_tokens"},
-        ),
-        (
-            (
-                "pre_lens_ptr",
-                "seq_lens_ptr",
-                "last_loc_ptr",
-                "free_page_ptr",
-                "out_indices",
-                "bs_upper",
-                "page_size",
-                "max_num_extend_tokens",
-            ),
-            {"max_num_extend_tokens"},
-        ),
-        (
-            (
-                "pre_lens_ptr",
-                "seq_lens_ptr",
-                "last_loc_ptr",
-                "free_page_ptr",
-                "out_indices",
-                "bs_upper",
-                "page_size",
-            ),
-            set(),
-        ),
+        "sglang.kernels.ops.memory.allocator",
+        "sglang.srt.mem_cache.triton_ops.allocator",
     ],
-    ids=["sglang-0.4.9-0.5.2", "sglang-0.5.5-0.5.9", "sglang-0.5.10-0.5.15"],
+    ids=["sglang-0.5.16+", "sglang-0.5.15-and-earlier"],
 )
-def test_alloc_extend_kernel(
-    monkeypatch, parameter_names, expected_optional_kwargs
-):
-    """Regression: supported SGLang versions use 9-, 8-, and 7-argument
-    alloc_extend_kernel signatures, so the patch must pass only the optional
-    names present in the installed kernel."""
+def test_paged_allocator_resolves_versioned_kernel_module(monkeypatch, module_name):
     _install_fake_torch(monkeypatch)
     _install_fake_sglang_utils(monkeypatch)
+    alloc_extend_kernel = FakeTritonKernel(
+        FakeKernelFn(
+            (
+                "pre_lens_ptr",
+                "seq_lens_ptr",
+                "last_loc_ptr",
+                "free_page_ptr",
+                "out_indices",
+                "bs_upper",
+                "page_size",
+            )
+        )
+    )
+    _install_allocator_kernel_module(monkeypatch, module_name, alloc_extend_kernel)
+    alloc_mod: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
+    alloc_mod.BaseTokenToKVPoolAllocator = FakeBaseTokenToKVPoolAllocator
+
+    assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
+    assert hasattr(alloc_mod, "ElasticPagedTokenToKVPoolAllocator")
+
+
+def test_request_window_pool_keeps_native_paged_allocator(monkeypatch):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch)
+    kernel = FakeTritonKernel(FakeKernelFn(("pre_lens_ptr", "page_size")))
+    alloc_mod = _make_allocator_module(monkeypatch, kernel)
+    alloc_mod.PagedTokenToKVPoolAllocator = FakeBaseTokenToKVPoolAllocator
+    patch = ElasticAllocatorPatch()
+    assert patch.inject_elastic_paged_allocator(alloc_mod)
+    assert patch.alias_paged_allocator_to_elastic(alloc_mod)
+    pool = types.SimpleNamespace(needs_paged_swa_allocator=False)
+    allocator = alloc_mod.PagedTokenToKVPoolAllocator(64, 4, object(), "cuda:0", pool)
+    assert type(allocator) is FakeBaseTokenToKVPoolAllocator
+    assert allocator.kvcache is pool
+
+
+@pytest.mark.parametrize("fixed_scan", [False, True])
+def test_alloc_extend_kernel(monkeypatch, fixed_scan):
+    parameter_names: tuple[str, ...] = (
+        "pre_lens_ptr", "seq_lens_ptr", "last_loc_ptr", "free_page_ptr",
+        "out_indices", "bs_upper", "page_size",
+    )
+    if fixed_scan:
+        parameter_names = tuple(name for name in parameter_names if name != "bs_upper")
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch, fixed_scan=fixed_scan)
     alloc_extend_kernel = FakeTritonKernel(FakeKernelFn(parameter_names))
-    alloc_mod = _make_allocator_module(alloc_extend_kernel)
+    alloc_mod = _make_allocator_module(monkeypatch, alloc_extend_kernel)
 
     assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
 
@@ -215,17 +280,80 @@ def test_alloc_extend_kernel(
     call = alloc_extend_kernel.calls[0]
     kwargs = call["kwargs"]
     assert call["grid"] == (2,)
-    assert kwargs["bs_upper"] == 2
+    if not fixed_scan:
+        assert kwargs["bs_upper"] == 2
     assert kwargs["page_size"] == 4
     assert kwargs["free_page_ptr"].data == [0, 1]
     assert kwargs["out_indices"] is out_indices
-    assert expected_optional_kwargs <= set(kwargs)
-    assert ("ret_values" in kwargs) == ("ret_values" in expected_optional_kwargs)
-    assert ("max_num_extend_tokens" in kwargs) == (
-        "max_num_extend_tokens" in expected_optional_kwargs
+    assert set(kwargs) == set(parameter_names)
+
+
+@pytest.mark.parametrize("fixed_scan", [False, True])
+def test_paged_decode_uses_packed_allocation(monkeypatch, fixed_scan):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch, fixed_scan=fixed_scan, new_pages=2)
+    alloc_mod = _make_allocator_module(
+        monkeypatch,
+        FakeTritonKernel(
+            FakeKernelFn(
+                (
+                    "pre_lens_ptr",
+                    "seq_lens_ptr",
+                    "last_loc_ptr",
+                    "free_page_ptr",
+                    "out_indices",
+                    "bs_upper",
+                    "page_size",
+                )
+            )
+        )
     )
-    if "max_num_extend_tokens" in kwargs:
-        assert kwargs["max_num_extend_tokens"] == 8
+
+    kernels: Any = sys.modules["sglang.kernels.ops.memory.allocator"]
+    if fixed_scan:
+        kernels.alloc_decode_kernel = FakeTritonKernel(FakeKernelFn(
+            ("seq_lens_ptr", "last_loc_ptr", "free_page_ptr", "out_indices", "page_size")
+        ))
+    assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
+
+    kv_cache = FakeKVCache()
+    allocator = alloc_mod.ElasticPagedTokenToKVPoolAllocator(
+        size=64,
+        page_size=4,
+        dtype=object(),
+        device="cuda:0",
+        kvcache=kv_cache,
+    )
+    seq_lens = FakeTensor(shape=(3,))
+    allocator.alloc_decode(
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens,
+        last_loc=FakeTensor(shape=(3,)),
+    )
+
+    assert kv_cache.kvcached_allocator.alloc_calls == []
+    assert kv_cache.kvcached_allocator.packed_calls == [2]
+    assert kernels.alloc_decode_kernel.calls[0]["kwargs"]["page_size"] == 4
+
+
+def test_paged_allocator_caps_backing_capacity_at_logical_size(monkeypatch):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch)
+    alloc_mod = _make_allocator_module(
+        monkeypatch,
+        FakeTritonKernel(FakeKernelFn(("unused",)))
+    )
+
+    assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
+
+    allocator = alloc_mod.ElasticPagedTokenToKVPoolAllocator(
+        size=1024,
+        page_size=64,
+        dtype=object(),
+        device="cuda:0",
+        kvcache=FakeKVCache(),
+    )
+    assert allocator.available_size() == 1024
 
 
 def test_swa_allocator_uses_elastic_sub_allocators(monkeypatch):

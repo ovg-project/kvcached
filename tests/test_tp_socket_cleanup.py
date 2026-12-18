@@ -6,8 +6,11 @@ Every engine launch created /tmp/kvcached-tp-<ipc>-<hash>/w<rank>.sock, at
 TP=1 too, and nothing removed it: the listener served the socket until the
 process died and kvctl delete only knew about /dev/shm. These tests pin down
 the fix from three sides: stopping the listener unlinks the socket and the
-directory, vLLM's Worker.shutdown() stops it, and kvctl delete removes the
-directory derived from an IPC name.
+directory, vLLM's Worker.shutdown() stops it, and kvctl delete preserves the
+separately owned socket directory.
+
+The parent-side fallback for workers killed before that runs (issue #510)
+is WorkerSocketCleanup in kvcached.utils; its tests are at the end.
 
 CPU-only: the compiled extension is stubbed if absent.
 """
@@ -491,6 +494,63 @@ def test_disconnected_error_reply_does_not_kill_listener(socket_root, monkeypatc
     assert tp_ipc_util.stop_worker_listener_threads() is True
 
 
+@pytest.mark.parametrize("outcome", ["success", "lost", "rejected", "failed"])
+def test_single_worker_map_records_outcome_before_reply(socket_root, monkeypatch, outcome):
+    from kvcached.errors import StateConsistencyError
+
+    ipc = tp_ipc_util
+    prepare = mock.Mock(return_value={"success": outcome != "rejected"})
+    commit = mock.Mock(return_value={"success": True})
+    if outcome == "failed":
+        commit.side_effect = RuntimeError("native commit failed")
+    monkeypatch.setattr(ipc.vmm_ops, "prepare_map_to_kv_tensors", prepare, raising=False)
+    monkeypatch.setattr(ipc.vmm_ops, "commit_prepared_map", commit, raising=False)
+    send = ipc.send_msg
+    replies = []
+
+    def respond(conn, reply):
+        replies.append(reply["status"])
+        if outcome in ("lost", "failed") and len(replies) == 1:
+            return  # Close the socket without returning the result.
+        send(conn, reply)
+
+    monkeypatch.setattr(ipc, "send_msg", respond)
+    ipc.start_worker_listener_thread(0)
+    if outcome == "failed":
+        with pytest.raises(StateConsistencyError, match="unknown"):
+            ipc.broadcast_map_to_kv_tensors(1, [0], group_id=7)
+    elif outcome == "rejected":
+        with pytest.raises(RuntimeError, match="rejected") as error:
+            ipc.broadcast_map_to_kv_tensors(1, [0], group_id=7)
+        assert not isinstance(error.value, StateConsistencyError)
+    else:
+        ipc.broadcast_map_to_kv_tensors(1, [0], group_id=7)
+    prepare.assert_called_once_with(mock.ANY, [0], group_id=7)
+    if outcome == "rejected":
+        commit.assert_not_called()
+    else:
+        commit.assert_called_once_with(prepare.call_args.args[0], group_id=7)
+    assert replies == {"success": ["committed"], "lost": ["committed", "committed"],
+                       "failed": ["error", "error"], "rejected": ["rejected"]}[outcome]
+
+
+@pytest.mark.parametrize("stop_first", [False, True])
+def test_listener_cannot_forget_a_native_reservation(socket_root, monkeypatch, stop_first):
+    from kvcached.errors import StateConsistencyError
+
+    ipc = tp_ipc_util
+    monkeypatch.setattr(ipc.vmm_ops, "prepare_map_to_kv_tensors",
+                        lambda *a, **kw: {"success": True}, raising=False)
+    ipc.start_worker_listener_thread(0)
+    reply = _ask(ipc.get_worker_socket_path(0), {
+        "cmd": "prepare_map_to_kv_tensors", "transaction_id": "pending", "offsets": [0]})
+    assert reply["status"] == "reserved"
+    if stop_first:
+        assert ipc.stop_worker_listener_threads()
+    with pytest.raises(StateConsistencyError, match="IPC listener"):
+        ipc.start_worker_listener_thread(0)
+
+
 def test_worker_shutdown_stops_the_listener(monkeypatch):
     from kvcached.integration.vllm import patches
 
@@ -588,7 +648,7 @@ def test_delete_tp_socket_dir_accepts_a_shm_path(socket_root):
     assert not os.path.exists(socket_dir)
 
 
-def test_kvctl_delete_reports_the_socket_dir(socket_root, monkeypatch, capsys):
+def test_kvctl_control_delete_preserves_the_socket_dir(socket_root, monkeypatch, capsys):
     from kvcached.cli import kvctl
 
     monkeypatch.setattr(cli_utils, "delete_kv_cache_segment", lambda name: False)
@@ -597,9 +657,9 @@ def test_kvctl_delete_reports_the_socket_dir(socket_root, monkeypatch, capsys):
     kvctl.cmd_delete(IPC_NAME)
 
     out = capsys.readouterr()
-    assert "Removed worker socket dir" in out.out
-    assert "not found" not in out.err
-    assert not os.path.exists(get_tp_socket_dir(IPC_NAME))
+    assert "Removed worker socket dir" not in out.out
+    assert "not found" in out.err
+    assert os.path.exists(get_tp_socket_dir(IPC_NAME))
 
 
 def test_kvctl_delete_reports_not_found_when_nothing_exists(socket_root, monkeypatch, capsys):
@@ -610,6 +670,284 @@ def test_kvctl_delete_reports_not_found_when_nothing_exists(socket_root, monkeyp
     kvctl.cmd_delete(IPC_NAME)
 
     assert "not found" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="shutdown() wakes a blocked accept() only on Linux")
+def test_stop_of_idle_listener_keeps_replacement_socket(socket_root):
+    """An idle old listener whose path now belongs to a replacement must stop
+    without connecting to, or unlinking, the replacement's socket."""
+    tp_ipc_util.start_worker_listener_thread(0)
+    path = tp_ipc_util.get_worker_socket_path(0)
+    listener = tp_ipc_util._listeners[(0, 0)]
+    os.unlink(path)
+    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    replacement.bind(path)
+    replacement.listen()
+    replacement.settimeout(0.5)
+    try:
+        assert tp_ipc_util.stop_worker_listener_threads(drain_timeout_s=2.0)
+        assert listener.thread is not None and not listener.thread.is_alive()
+        with pytest.raises(socket.timeout):
+            replacement.accept()  # stop() must not have connected to it
+        assert os.path.exists(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+            other.settimeout(5)
+            other.connect(path)
+    finally:
+        replacement.close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def test_delayed_stop_keeps_replacement_generation_socket(socket_root, monkeypatch):
+    """Same-name restart during a delayed cleanup (issue #510): the first stop
+    times out behind a busy handler, a replacement then binds the same path,
+    and the retry after the handler finishes must not unlink the
+    replacement's socket."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_map(*a, **kw):
+        entered.set()
+        release.wait(10)
+        return True, []
+
+    monkeypatch.setattr(tp_ipc_util, "_map_to_kv_tensors_with_result", slow_map)
+
+    tp_ipc_util.start_worker_listener_thread(0)
+    path = tp_ipc_util.get_worker_socket_path(0)
+    listener = tp_ipc_util._listeners[(0, 0)]
+    header, body = _delayed_map_request()
+    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(path)
+            client.sendall(header + body)
+            assert entered.wait(5)
+            assert not tp_ipc_util.stop_worker_listener_threads(drain_timeout_s=0.2)
+
+            os.unlink(path)  # what the replacement's start does
+            replacement.bind(path)
+            replacement.listen()
+
+            release.set()
+            assert listener.thread is not None
+            listener.thread.join(5)
+            assert not listener.thread.is_alive()
+
+        assert tp_ipc_util.stop_worker_listener_threads()
+        assert os.path.exists(path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+            other.settimeout(5)
+            other.connect(path)
+    finally:
+        release.set()
+        replacement.close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def _bind_worker_socket(path):
+    """A listening socket at *path*, as a live worker binds it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen()
+    return server
+
+
+def _accepts_connection(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(5)
+        try:
+            probe.connect(path)
+        except ConnectionRefusedError:
+            return False
+    return True
+
+
+def test_worker_socket_paths_follow_the_listener_rule(socket_root):
+    for rank, pp_rank in ((0, 0), (1, 0), (0, 1), (3, 2)):
+        assert kvcached.utils.get_tp_worker_socket_path(
+            tp_ipc_util.SOCKET_DIR, rank, pp_rank
+        ) == tp_ipc_util.get_worker_socket_path(rank, pp_rank)
+
+
+def test_parent_cleanup_removes_sockets_killed_workers_left(socket_root):
+    """The leftover of a process-group SIGTERM (issue #510): every node of
+    the deployment stays, nobody listens, Worker.shutdown() never ran."""
+    paths = [tp_ipc_util.get_worker_socket_path(rank, pp_rank)
+             for pp_rank in range(2) for rank in range(2)]
+    for path in paths:
+        _bind_worker_socket(path).close()
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=2, pp_size=2)
+
+    assert cleanup.unlink() is True
+
+    for path in paths:
+        assert not os.path.exists(path)
+    assert not os.path.exists(os.path.join(tp_ipc_util.SOCKET_DIR, "pp1"))
+    assert not os.path.exists(tp_ipc_util.SOCKET_DIR)
+    assert cleanup.unlink() is True
+
+
+def test_parent_cleanup_keeps_a_socket_a_live_worker_still_serves(socket_root):
+    paths = [tp_ipc_util.get_worker_socket_path(rank) for rank in range(2)]
+    workers = [_bind_worker_socket(path) for path in paths]
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=2, pp_size=1)
+    workers[1].close()
+    try:
+        assert cleanup.unlink() is False
+        assert os.path.exists(paths[0])
+        assert _accepts_connection(paths[0])
+        assert not os.path.exists(paths[1])
+        assert os.path.isdir(tp_ipc_util.SOCKET_DIR)
+    finally:
+        workers[0].close()
+    assert cleanup.unlink() is True
+    assert not os.path.exists(paths[0])
+    assert not os.path.exists(tp_ipc_util.SOCKET_DIR)
+
+
+@pytest.mark.parametrize("replacement_alive", [True, False])
+def test_parent_cleanup_keeps_a_replacement_generation_socket(socket_root, replacement_alive):
+    """A same-name restart binds a new node at the same path. The old
+    deployment's cleanup must not touch it, served or already dead."""
+    path = tp_ipc_util.get_worker_socket_path(0)
+    _bind_worker_socket(path).close()
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=1, pp_size=1)
+    # Created beside the old node so it cannot reuse the old inode number,
+    # then renamed into place like the restart's unlink and bind.
+    replacement = _bind_worker_socket(path + ".new")
+    os.rename(path + ".new", path)
+    try:
+        if not replacement_alive:
+            replacement.close()
+        assert cleanup.unlink() is True
+        assert os.path.exists(path)
+        assert _accepts_connection(path) is replacement_alive
+        assert os.path.isdir(tp_ipc_util.SOCKET_DIR)
+    finally:
+        replacement.close()
+
+
+def test_parent_cleanup_remembers_only_nodes_present_at_capture(socket_root):
+    paths = [tp_ipc_util.get_worker_socket_path(rank) for rank in range(2)]
+    _bind_worker_socket(paths[0]).close()
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=2, pp_size=1)
+    _bind_worker_socket(paths[1]).close()  # another generation's node
+
+    assert cleanup.unlink() is True
+
+    assert not os.path.exists(paths[0])
+    assert os.path.exists(paths[1])
+    assert os.path.isdir(tp_ipc_util.SOCKET_DIR)
+
+
+def test_parent_cleanup_leaves_a_foreign_rank_and_its_directory(socket_root):
+    """Only the deployment's own ranks are remembered: a w7.sock from some
+    earlier TP=8 generation is not this deployment's to remove."""
+    own = tp_ipc_util.get_worker_socket_path(0)
+    foreign = tp_ipc_util.get_worker_socket_path(7)
+    _bind_worker_socket(own).close()
+    _bind_worker_socket(foreign).close()
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=1, pp_size=1)
+
+    assert cleanup.unlink() is True
+
+    assert not os.path.exists(own)
+    assert os.path.exists(foreign)
+    assert os.path.isdir(tp_ipc_util.SOCKET_DIR)
+
+
+def test_parent_cleanup_keeps_a_socket_it_cannot_probe(socket_root, monkeypatch):
+    path = tp_ipc_util.get_worker_socket_path(0)
+    _bind_worker_socket(path).close()
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=1, pp_size=1)
+
+    class Probe(socket.socket):
+        def connect(self, address):
+            raise PermissionError("injected probe failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kvcached.utils.socket, "socket", Probe)
+        assert cleanup.unlink() is False
+    assert os.path.exists(path)
+    assert cleanup.unlink() is True
+    assert not os.path.exists(path)
+
+
+@pytest.mark.parametrize("pp_rank", [0, 1])
+def test_completed_parent_cleanup_leaves_a_replacement_directory(socket_root, pp_rank):
+    """vLLM calls the owner's shutdown more than once per teardown. After
+    the first call removed everything, a same-name replacement paused
+    between its makedirs() and bind() must keep the directory it created,
+    so its bind cannot fail with ENOENT."""
+    path = tp_ipc_util.get_worker_socket_path(0, pp_rank)
+    _bind_worker_socket(path).close()
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=1, pp_size=2)
+    assert cleanup.unlink() is True
+    assert not os.path.exists(tp_ipc_util.SOCKET_DIR)
+
+    os.makedirs(os.path.dirname(path))  # the replacement, before its bind
+    assert cleanup.unlink() is True
+
+    assert os.path.isdir(os.path.dirname(path))
+    _bind_worker_socket(path).close()  # the replacement's bind succeeds
+
+
+def test_parent_cleanup_retry_that_removes_nothing_leaves_directories_alone(socket_root):
+    """A retry kept for a live worker removes no directory once that
+    worker's own stop has removed its socket: the empty directory it finds
+    then belongs to whoever created it again."""
+    paths = [tp_ipc_util.get_worker_socket_path(rank) for rank in range(2)]
+    workers = [_bind_worker_socket(path) for path in paths]
+    cleanup = kvcached.utils.WorkerSocketCleanup(tp_ipc_util.SOCKET_DIR, tp_size=2, pp_size=1)
+    workers[0].close()
+    assert cleanup.unlink() is False  # w1 is still served
+    assert os.path.exists(paths[1])
+
+    workers[1].close()  # the worker's own stop: unlink, then rmdir
+    os.unlink(paths[1])
+    os.rmdir(tp_ipc_util.SOCKET_DIR)
+    os.makedirs(tp_ipc_util.SOCKET_DIR)  # a replacement, before its bind
+    assert cleanup.unlink() is True
+
+    assert os.path.isdir(tp_ipc_util.SOCKET_DIR)
+    _bind_worker_socket(paths[1]).close()
+
+
+def test_socket_dir_of_a_path_inverts_the_listener_rule(socket_root):
+    for rank, pp_rank in ((0, 0), (1, 0), (0, 1), (3, 2)):
+        path = tp_ipc_util.get_worker_socket_path(rank, pp_rank)
+        assert kvcached.utils.get_tp_socket_dir_of(path) == tp_ipc_util.SOCKET_DIR
+
+
+def test_parent_cleanup_from_reported_paths_removes_them_and_their_directories(socket_root):
+    """The SGLang schedulers report the sockets their listeners bound (issue
+    #548); the deployment root and a pp stage directory go once empty, as
+    the worker's own stop removes them."""
+    paths = [tp_ipc_util.get_worker_socket_path(rank, pp_rank)
+             for pp_rank in range(2) for rank in range(2)]
+    for path in paths:
+        _bind_worker_socket(path).close()
+    absent = tp_ipc_util.get_worker_socket_path(2)
+    cleanup = kvcached.utils.WorkerSocketCleanup.for_paths([*paths, absent])
+
+    assert cleanup.unlink() is True
+
+    for path in paths:
+        assert not os.path.exists(path)
+    assert not os.path.exists(os.path.join(tp_ipc_util.SOCKET_DIR, "pp1"))
+    assert not os.path.exists(tp_ipc_util.SOCKET_DIR)
+    _bind_worker_socket(absent).close()  # a node created after the capture
+    assert cleanup.unlink() is True
+    assert os.path.exists(absent)
 
 
 if __name__ == "__main__":

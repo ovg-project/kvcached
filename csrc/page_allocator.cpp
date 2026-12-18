@@ -12,8 +12,10 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "allocator.hpp"
+#include "exact_blocks.hpp"
 #include "gpu_utils.hpp"
 #include "math_utils.hpp"
 #include "mem_info_tracker.hpp"
@@ -45,10 +47,12 @@ InternalPage::InternalPage(page_id_t id, int64_t size)
     : page_id(id), page_size(size), start_block(0), end_block(0),
       num_kv_blocks(0) {}
 
-void InternalPage::init(int64_t block_mem_size) {
+void InternalPage::init(int64_t block_mem_size, int64_t max_block_id) {
   auto range = get_block_range(page_id, page_size, block_mem_size);
-  start_block = range.first;
-  end_block = range.second;
+  start_block =
+      max_block_id < 0 ? range.first : std::min(range.first, max_block_id);
+  end_block =
+      max_block_id < 0 ? range.second : std::min(range.second, max_block_id);
   num_kv_blocks = end_block - start_block;
   free_list.clear();
   for (int64_t i = start_block; i < end_block; ++i) {
@@ -68,6 +72,10 @@ std::vector<int64_t> InternalPage::alloc(int64_t num_blocks) {
   }
   free_list.erase(free_list.begin(), free_list.begin() + num_blocks);
   return block_ids;
+}
+
+bool InternalPage::alloc_exact(const std::vector<int64_t> &block_ids) {
+  return claim_exact_blocks(free_list, block_ids);
 }
 
 void InternalPage::free(int64_t block_id) { free_list.push_back(block_id); }
@@ -118,6 +126,8 @@ PageAllocator::PageAllocator(int64_t num_layers, int64_t mem_size_per_layer,
       gpu_utilization_(GPU_UTILIZATION),
       num_free_pages_(mem_size_per_layer / page_size),
       num_total_pages_(mem_size_per_layer / page_size),
+      max_num_pages_(mem_size_per_layer / page_size),
+      allocatable_(max_num_pages_, true), leased_(max_num_pages_, false),
       min_reserved_pages_(std::min(
           num_free_pages_.load(std::memory_order_relaxed), MIN_RESERVED_PAGES)),
       max_reserved_pages_(std::min(
@@ -158,34 +168,50 @@ PageAllocator::PageAllocator(int64_t num_layers, int64_t mem_size_per_layer,
 
 PageAllocator::~PageAllocator() {
   try {
-    if (enable_page_prealloc_ && prealloc_thread_) {
-      stop_prealloc_thread_internal();
-    }
+    stop_prealloc_thread_internal();
   } catch (...) {
     // Silently ignore exceptions during cleanup
   }
 }
 
 std::shared_ptr<InternalPage> PageAllocator::alloc_page() {
+  return alloc_page_impl(-1);
+}
+
+std::shared_ptr<InternalPage>
+PageAllocator::try_alloc_page_at(page_id_t page_id) {
+  if (page_id < 0) {
+    throw std::invalid_argument("Exact page ID must be nonnegative");
+  }
+  return alloc_page_impl(page_id);
+}
+
+std::shared_ptr<InternalPage>
+PageAllocator::alloc_page_impl(page_id_t requested_id) {
   throw_if_failed();
   auto start_time = std::chrono::steady_clock::now();
 
   std::unique_lock<std::mutex> lock(lock_);
   page_id_t page_id = -1;
+  bool trimmed_for_exact = false;
 
   while (page_id == -1) {
     if (transaction_failed_.load(std::memory_order_acquire)) {
       throw StateConsistencyError(transaction_error_);
     }
     // Fast path: allocate from reserved pages
-    if (!reserved_page_list_.empty()) {
-      page_id = reserved_page_list_.front();
-      reserved_page_list_.pop_front();
+    auto reserved = requested_id < 0 ? reserved_page_list_.begin()
+                                     : reserved_page_list_.find(requested_id);
+    if (reserved != reserved_page_list_.end()) {
+      page_id = *reserved;
+      reserved_page_list_.erase(reserved);
+      allocatable_.at(page_id) = false;
       num_free_pages_.fetch_sub(1, std::memory_order_relaxed);
 
-      // Trigger preallocation to refill reserved pool if getting low
-      if (reserved_page_list_.size() <
-          static_cast<size_t>(min_reserved_pages_)) {
+      // An exact claim may be followed by a sibling pool's exact claim.
+      // Refilling arbitrary IDs here could take the headroom it needs.
+      if (requested_id < 0 && reserved_page_list_.size() <
+                                  static_cast<size_t>(min_reserved_pages_)) {
         prealloc_needed_ = true;
         cond_.notify_all();
       }
@@ -198,17 +224,52 @@ std::shared_ptr<InternalPage> PageAllocator::alloc_page() {
       // std::cout << "alloc 1 page fast path cost " << duration.count() << "
       // us" << std::endl;
 
+      leased_.at(page_id) = true;
       return std::make_shared<InternalPage>(page_id, page_size_);
     }
 
     // Slow path: allocate from free pages
-    if (!free_page_list_.empty()) {
-      page_id = free_page_list_.front();
-      free_page_list_.pop_front();
+    auto free = requested_id < 0 ? free_page_list_.begin()
+                                 : free_page_list_.find(requested_id);
+    auto reclaimed = reclaimed_page_list_.end();
+    if (requested_id >= 0 && free == free_page_list_.end()) {
+      reclaimed = reclaimed_page_list_.find(requested_id);
+    }
+    if (requested_id >= 0 && (free != free_page_list_.end() ||
+                              reclaimed != reclaimed_page_list_.end())) {
+      // A shrink limits the number of pages, not their virtual placement.
+      // Preallocated backing at another ID may need to be unmapped first.
+      if (free_page_list_.empty() || get_avail_physical_pages() <= 0) {
+        if (!trimmed_for_exact && !reserved_page_list_.empty()) {
+          trimmed_for_exact = true;
+          lock.unlock();
+          trim();
+          lock.lock();
+          continue;
+        }
+        return nullptr;
+      }
+      if (reclaimed != reclaimed_page_list_.end()) {
+        // Exchange one unused slot without growing the active page budget.
+        // The displaced ID remains available to a later resize or exact claim.
+        free = free_page_list_.begin();
+        free_page_list_.exchange(free, reclaimed_page_list_, reclaimed);
+      }
+    }
+    if (free != free_page_list_.end()) {
+      page_id = *free;
+      free_page_list_.erase(free);
+      allocatable_.at(page_id) = false;
       num_free_pages_.fetch_sub(1, std::memory_order_relaxed);
       break;
     }
 
+    if (requested_id >= 0) {
+      // Another allocation, preallocation, or release may own this ID.
+      // Never substitute another page or wait while an integration holds a
+      // sibling pool's allocation. The caller can roll back and retry.
+      return nullptr;
+    }
     if (num_free_pages_.load(std::memory_order_relaxed) <= 0) {
       throw std::runtime_error("No free pages left");
     }
@@ -238,18 +299,20 @@ std::shared_ptr<InternalPage> PageAllocator::alloc_page() {
   } catch (const std::exception &e) {
     std::lock_guard<std::mutex> guard(lock_);
     free_page_list_.push_front(page_id);
+    allocatable_.at(page_id) = true;
     num_free_pages_.fetch_add(1, std::memory_order_relaxed);
     cond_.notify_all();
     throw std::runtime_error("Failed to map page " + std::to_string(page_id) +
                              ": " + e.what());
   }
 
-  if (enable_page_prealloc_) {
+  if (requested_id < 0 && enable_page_prealloc_) {
     trigger_preallocation();
   }
 
   {
     std::lock_guard<std::mutex> lock(lock_);
+    leased_.at(page_id) = true;
     update_memory_usage_unlocked();
   }
   auto end_time = std::chrono::steady_clock::now();
@@ -261,60 +324,58 @@ std::shared_ptr<InternalPage> PageAllocator::alloc_page() {
 }
 
 void PageAllocator::free_page(page_id_t page_id) {
-  throw_if_failed();
-  {
-    std::lock_guard<std::mutex> lock(lock_);
-    num_free_pages_.fetch_add(1, std::memory_order_relaxed);
-
-    if (reserved_page_list_.size() < static_cast<size_t>(max_reserved_pages_)) {
-      // Fast path: reserve page
-      reserved_page_list_.push_back(page_id);
-      update_memory_usage_unlocked();
-      cond_.notify_all();
-      return;
-    }
-  }
-
-  // Slow path: free page and unmap (lock released, exception-safe)
-  unmap_pages({page_id});
-
-  {
-    std::lock_guard<std::mutex> lock(lock_);
-    free_page_list_.push_back(page_id);
-    update_memory_usage_unlocked();
-    cond_.notify_all();
-  }
+  (void)free_pages_with_receipt({page_id});
 }
 
 void PageAllocator::free_pages(const std::vector<page_id_t> &page_ids) {
+  (void)free_pages_with_receipt(page_ids);
+}
+
+int64_t
+PageAllocator::free_pages_with_receipt(const std::vector<page_id_t> &page_ids) {
   throw_if_failed();
+  for (auto id : page_ids)
+    if (id < 0 || id >= max_num_pages_)
+      throw std::out_of_range("Page ID outside pool");
   auto start_time = std::chrono::steady_clock::now();
 
   std::vector<page_id_t> pages_to_unmap;
+  int64_t retained = 0;
 
   {
     std::lock_guard<std::mutex> lock(lock_);
-    num_free_pages_.fetch_add(static_cast<int64_t>(page_ids.size()),
-                              std::memory_order_relaxed);
-    int64_t num_to_reserve = max_reserved_pages_ - reserved_page_list_.size();
-
-    if (num_to_reserve > 0) {
-      // Fast path: reserve pages
-      auto reserve_end =
+    for (size_t i = 0; i < page_ids.size(); ++i) {
+      if (!leased_.at(page_ids[i])) {
+        for (size_t j = 0; j < i; ++j)
+          leased_.at(page_ids[j]) = true;
+        throw std::invalid_argument("Page is not leased or is repeated");
+      }
+      leased_.at(page_ids[i]) = false;
+    }
+    try {
+      const auto room = std::max<int64_t>(
+          0, max_reserved_pages_ -
+                 static_cast<int64_t>(reserved_page_list_.size()));
+      const auto reserve_end =
           page_ids.begin() +
-          std::min(static_cast<size_t>(num_to_reserve), page_ids.size());
+          std::min(static_cast<size_t>(room), page_ids.size());
+      pages_to_unmap.assign(reserve_end, page_ids.end());
       reserved_page_list_.insert(reserved_page_list_.end(), page_ids.begin(),
                                  reserve_end);
-
-      pages_to_unmap.assign(reserve_end, page_ids.end());
-
-      if (pages_to_unmap.empty()) {
-        update_memory_usage_unlocked();
-        cond_.notify_all();
-        return;
-      }
-    } else {
-      pages_to_unmap = page_ids;
+      retained = std::distance(page_ids.begin(), reserve_end);
+      for (auto it = page_ids.begin(); it != reserve_end; ++it)
+        allocatable_.at(*it) = true;
+    } catch (...) {
+      for (auto id : page_ids)
+        leased_.at(id) = true;
+      throw;
+    }
+    num_free_pages_.fetch_add(static_cast<int64_t>(page_ids.size()),
+                              std::memory_order_relaxed);
+    if (pages_to_unmap.empty()) {
+      update_memory_usage_unlocked();
+      cond_.notify_all();
+      return retained;
     }
   }
 
@@ -325,6 +386,8 @@ void PageAllocator::free_pages(const std::vector<page_id_t> &page_ids) {
     std::lock_guard<std::mutex> lock(lock_);
     free_page_list_.insert(free_page_list_.end(), pages_to_unmap.begin(),
                            pages_to_unmap.end());
+    for (auto id : pages_to_unmap)
+      allocatable_.at(id) = true;
     update_memory_usage_unlocked();
     cond_.notify_all();
   }
@@ -334,11 +397,15 @@ void PageAllocator::free_pages(const std::vector<page_id_t> &page_ids) {
       end_time - start_time);
   LOGGER(DEBUG, "free %ld pages cost %lu us", page_ids.size(),
          duration.count());
+  return retained;
 }
 
 bool PageAllocator::resize(int64_t new_mem_size) {
   throw_if_failed();
-  int64_t new_num_pages = new_mem_size / page_size_;
+  // Growing past the startup size would reuse every reclaimed ID and then
+  // number "new" pages from current_total_pages, duplicating reclaimed IDs.
+  const int64_t new_num_pages =
+      std::min(new_mem_size / page_size_, max_num_pages_);
 
   std::vector<page_id_t> pages_to_unmap;
 
@@ -398,6 +465,8 @@ bool PageAllocator::resize(int64_t new_mem_size) {
           pages_to_unmap.assign(reserved_page_list_.begin(),
                                 reserved_page_list_.end());
           reserved_page_list_.clear();
+          for (auto id : pages_to_unmap)
+            allocatable_.at(id) = false;
         } else {
           return false;
         }
@@ -424,6 +493,8 @@ bool PageAllocator::resize(int64_t new_mem_size) {
 
     free_page_list_.insert(free_page_list_.end(), pages_to_unmap.begin(),
                            pages_to_unmap.end());
+    for (auto id : pages_to_unmap)
+      allocatable_.at(id) = true;
     update_memory_usage_unlocked();
 
     if (free_page_list_.size() < static_cast<size_t>(num_to_reclaim)) {
@@ -440,19 +511,38 @@ bool PageAllocator::resize(int64_t new_mem_size) {
   return true;
 }
 
-void PageAllocator::trim() {
+int64_t PageAllocator::trim(int64_t max_pages) {
+  return trim_impl(max_pages, nullptr);
+}
+
+int64_t PageAllocator::trim_selected(const std::vector<page_id_t> &eligible) {
+  return trim_impl(-1, &eligible);
+}
+
+int64_t PageAllocator::trim_impl(int64_t max_pages,
+                                 const std::vector<page_id_t> *eligible) {
   throw_if_failed();
   std::vector<page_id_t> pages_to_unmap;
 
   {
     std::lock_guard<std::mutex> lock(lock_);
-    pages_to_unmap.assign(reserved_page_list_.begin(),
-                          reserved_page_list_.end());
-    reserved_page_list_.clear();
+    if (eligible) {
+      pages_to_unmap = extract_reserved_pages(reserved_page_list_, *eligible);
+    } else {
+      const auto count = max_pages < 0
+                             ? reserved_page_list_.size()
+                             : std::min(reserved_page_list_.size(),
+                                        static_cast<size_t>(max_pages));
+      const auto first = std::prev(reserved_page_list_.end(), count);
+      pages_to_unmap.assign(first, reserved_page_list_.end());
+      reserved_page_list_.erase(first, reserved_page_list_.end());
+    }
 
+    for (auto id : pages_to_unmap)
+      allocatable_.at(id) = false;
     if (pages_to_unmap.empty()) {
       update_memory_usage_unlocked();
-      return;
+      return 0;
     }
   }
 
@@ -463,13 +553,88 @@ void PageAllocator::trim() {
     std::lock_guard<std::mutex> lock(lock_);
     free_page_list_.insert(free_page_list_.end(), pages_to_unmap.begin(),
                            pages_to_unmap.end());
+    for (auto id : pages_to_unmap)
+      allocatable_.at(id) = true;
     update_memory_usage_unlocked();
+    // Wake allocations waiting for these IDs without requesting a refill.
+    cond_.notify_all();
   }
+  return static_cast<int64_t>(pages_to_unmap.size());
 }
 
 int64_t PageAllocator::get_num_free_pages() const {
   throw_if_failed();
   return num_free_pages_.load(std::memory_order_relaxed);
+}
+
+std::vector<page_id_t> PageAllocator::allocatable_page_ids(
+    int64_t limit, const std::vector<page_id_t> &neighbors) const {
+  return allocatable_page_snapshot(limit, neighbors).first;
+}
+
+std::pair<std::vector<page_id_t>, size_t>
+PageAllocator::allocatable_page_snapshot(
+    int64_t limit, const std::vector<page_id_t> &neighbors) const {
+  std::lock_guard<std::mutex> guard(lock_);
+  if (transaction_failed_.load(std::memory_order_acquire)) {
+    throw StateConsistencyError(transaction_error_);
+  }
+  std::vector<page_id_t> ids;
+  for (const auto *list :
+       {&reserved_page_list_, &free_page_list_, &reclaimed_page_list_}) {
+    auto count = list->size();
+    if (limit >= 0)
+      count = std::min(count, static_cast<size_t>(limit) - ids.size());
+    auto it = list->begin();
+    for (size_t i = 0; i < count; ++i, ++it)
+      ids.push_back(*it);
+  }
+  // A one-page quote needs the native prefix and the eligible resident
+  // neighbors from the same snapshot, irrespective of free-list order.
+  if (!neighbors.empty() && limit >= 0) {
+    std::unordered_set<page_id_t> seen(ids.begin(), ids.end());
+    for (auto id : neighbors) {
+      if (id >= 0 && id < max_num_pages_ && allocatable_[id] &&
+          seen.insert(id).second)
+        ids.push_back(id);
+    }
+  }
+  return {std::move(ids), reserved_page_list_.size()};
+}
+
+int64_t
+PageAllocator::get_allocatable_block_capacity(int64_t block_mem_size,
+                                              int64_t new_page_limit,
+                                              int64_t max_block_id) const {
+  if (block_mem_size <= 0) {
+    throw std::invalid_argument("block_mem_size must be positive");
+  }
+  throw_if_failed();
+  std::lock_guard<std::mutex> lock(lock_);
+  if (transaction_failed_.load(std::memory_order_acquire)) {
+    throw StateConsistencyError(transaction_error_);
+  }
+  int64_t capacity = 0;
+  auto add_page = [&](page_id_t page_id) {
+    const auto range =
+        InternalPage::get_block_range(page_id, page_size_, block_mem_size);
+    const int64_t start =
+        max_block_id < 0 ? range.first : std::min(range.first, max_block_id);
+    const int64_t end =
+        max_block_id < 0 ? range.second : std::min(range.second, max_block_id);
+    capacity += end - start;
+  };
+  for (page_id_t page_id : reserved_page_list_) {
+    add_page(page_id);
+  }
+  const auto count =
+      std::min(free_page_list_.size(),
+               static_cast<size_t>(std::max<int64_t>(0, new_page_limit)));
+  auto free = free_page_list_.begin();
+  for (size_t i = 0; i < count; ++i, ++free) {
+    add_page(*free);
+  }
+  return capacity;
 }
 
 int64_t PageAllocator::get_num_inuse_pages() const {
@@ -537,16 +702,53 @@ PageState PageAllocator::get_page_state_unlocked() const {
                    static_cast<int64_t>(reserved_page_list_.size())};
 }
 
-int64_t PageAllocator::get_avail_physical_pages() const {
+int64_t PageAllocator::get_avail_physical_bytes() const {
+  const int previous_device = gpu_vmm::current_device();
+  const int pool_device = FTensorAllocator::device_index();
+  const bool change_device = pool_device >= 0 && previous_device != pool_device;
+  if (change_device) {
+    CHECK_GPU(gpu_vmm::set_device(pool_device));
+  }
   size_t avail_phy_mem_size = 0, total_phy_mem_size = 0;
-  CHECK_GPU(gpu_vmm::mem_get_info(&avail_phy_mem_size, &total_phy_mem_size));
+  const auto status =
+      device_mem_info(pool_device >= 0 ? pool_device : previous_device,
+                      &avail_phy_mem_size, &total_phy_mem_size);
+  // Restore the caller's device even when the query reports an error, then
+  // preserve the existing fatal runtime-error contract.
+  if (change_device) {
+    CHECK_GPU(gpu_vmm::set_device(previous_device));
+  }
+  CHECK_GPU(status);
 
   const size_t headroom =
       static_cast<size_t>(total_phy_mem_size * (1.0 - gpu_utilization_));
-  const size_t usable_phy_mem_size =
-      saturating_subtract(avail_phy_mem_size, headroom);
+  int64_t usable_phy_mem_size = signed_headroom(avail_phy_mem_size, headroom);
+  // The local scheduler must honor the same GPU/instance limits as grants.
+  // Worker-IPC allocators own their ledgers in the workers, not this process.
+  // This remains an estimate; the actual map still performs atomic admission.
+  if (world_size_ == 1 && !should_use_worker_ipc()) {
+    auto allocator = FTensorAllocator::find_allocator(group_id_);
+    if (allocator != nullptr && allocator->kv_tensors_created())
+      usable_phy_mem_size =
+          std::min(usable_phy_mem_size, allocator->available_physical_bytes());
+  }
 
-  // Calculate available pages considering layers and KV buffers
+  return usable_phy_mem_size;
+}
+
+std::optional<ExactRecoveryQuote>
+PageAllocator::exact_recovery_quote(const std::vector<page_id_t> &pages) const {
+  std::lock_guard<std::mutex> guard(lock_);
+  if (transaction_failed_.load(std::memory_order_acquire))
+    throw StateConsistencyError(transaction_error_);
+  const auto bundle = page_size_ * num_layers_ * num_kv_buffers_;
+  return quote_exact_pages(pages, free_page_list_, reclaimed_page_list_,
+                           reserved_page_list_, bundle);
+}
+
+int64_t PageAllocator::get_avail_physical_pages() const {
+  const auto usable_phy_mem_size =
+      std::max<int64_t>(0, get_avail_physical_bytes());
   int64_t avail_phy_pages = usable_phy_mem_size / page_size_;
   int64_t avail_pages_per_layer =
       avail_phy_pages / num_layers_ / num_kv_buffers_;
@@ -558,13 +760,8 @@ page_id_t PageAllocator::get_page_id(int64_t block_id,
   return block_id * block_mem_size / page_size_;
 }
 
-int64_t
-PageAllocator::check_and_get_resize_target(int64_t current_mem_size) const {
-  if (!mem_info_tracker_) {
-    return -1;
-  }
-  return mem_info_tracker_->check_and_get_resize_target(
-      current_mem_size, num_layers_, num_kv_buffers_);
+int64_t PageAllocator::check_and_get_resize_target(int64_t) const {
+  return -1; // Raw total_size writers are no longer a control authority.
 }
 
 std::unordered_map<page_id_t, std::vector<int64_t>>
@@ -635,16 +832,10 @@ void PageAllocator::set_use_worker_ipc(bool use_worker_ipc) {
 }
 
 void PageAllocator::start_prealloc_thread() {
-  if (enable_page_prealloc_) {
-    start_prealloc_thread_internal();
-  }
+  start_prealloc_thread_internal();
 }
 
-void PageAllocator::stop_prealloc_thread() {
-  if (enable_page_prealloc_) {
-    stop_prealloc_thread_internal();
-  }
-}
+void PageAllocator::stop_prealloc_thread() { stop_prealloc_thread_internal(); }
 
 void PageAllocator::prealloc_worker() {
   auto start_time = std::chrono::steady_clock::now();
@@ -695,6 +886,7 @@ void PageAllocator::prealloc_worker() {
 
     // Get pages from free list
     for (int64_t i = 0; i < to_reserve && !free_page_list_.empty(); ++i) {
+      allocatable_.at(free_page_list_.front()) = false;
       pages_to_reserve.push_back(free_page_list_.front());
       free_page_list_.pop_front();
     }
@@ -708,6 +900,8 @@ void PageAllocator::prealloc_worker() {
         reserved_page_list_.insert(reserved_page_list_.end(),
                                    pages_to_reserve.begin(),
                                    pages_to_reserve.end());
+        for (auto id : pages_to_reserve)
+          allocatable_.at(id) = true;
         update_memory_usage_unlocked();
         cond_.notify_all();
         LOGGER(INFO, "Preallocated %ld pages, reserved=%ld",
@@ -730,6 +924,8 @@ void PageAllocator::prealloc_worker() {
         free_page_list_.insert(free_page_list_.begin(),
                                pages_to_reserve.begin(),
                                pages_to_reserve.end());
+        for (auto id : pages_to_reserve)
+          allocatable_.at(id) = true;
         cond_.notify_all();
         LOGGER(ERROR, "Failed to preallocate %ld pages: %s",
                pages_to_reserve.size(), e.what());
@@ -850,10 +1046,7 @@ void PageAllocator::update_memory_usage_unlocked() {
 
 void PageAllocator::reset_free_page_order() {
   std::lock_guard<std::mutex> lock(lock_);
-  std::vector<page_id_t> sorted_pages(free_page_list_.begin(),
-                                      free_page_list_.end());
-  std::sort(sorted_pages.begin(), sorted_pages.end());
-  free_page_list_.assign(sorted_pages.begin(), sorted_pages.end());
+  free_page_list_.sort();
 }
 
 void PageAllocator::trigger_preallocation() {
@@ -864,7 +1057,7 @@ void PageAllocator::trigger_preallocation() {
 
 void PageAllocator::start_prealloc_thread_internal() {
   std::lock_guard<std::mutex> ctl(thread_ctl_lock_);
-  if (!prealloc_thread_) {
+  if (enable_page_prealloc_ && !prealloc_thread_) {
     prealloc_running_ = true;
     prealloc_thread_ =
         std::make_unique<std::thread>(&PageAllocator::prealloc_worker, this);
@@ -873,12 +1066,7 @@ void PageAllocator::start_prealloc_thread_internal() {
     trigger_preallocation();
   }
 
-  // Start resize watcher thread alongside prealloc thread
-  if (!resize_watcher_thread_) {
-    resize_watcher_running_ = true;
-    resize_watcher_thread_ =
-        std::make_unique<std::thread>(&PageAllocator::resize_watcher, this);
-  }
+  // Runtime controls are consumed by the engine independently of preallocation.
 }
 
 namespace {
@@ -928,27 +1116,7 @@ bool PageAllocator::should_use_worker_ipc() const {
   return use_worker_ipc_.load(std::memory_order_acquire);
 }
 
-void PageAllocator::resize_watcher() {
-  LOGGER(INFO, "Resize watcher thread started (poll interval: 100ms)");
-  while (resize_watcher_running_) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if (!resize_watcher_running_) {
-      break;
-    }
-    if (mem_info_tracker_) {
-      int64_t target = mem_info_tracker_->check_and_get_resize_target(
-          last_observed_mem_size_, num_layers_, num_kv_buffers_);
-      if (target >= 0) {
-        // Observe quota changes, including a return to the startup value.
-        // Retain the latest request between polls so allocations can apply
-        // it later, including when an in-use page initially prevents shrink.
-        last_observed_mem_size_ = target;
-        resize_target_.store(target, std::memory_order_relaxed);
-      }
-    }
-  }
-  LOGGER(INFO, "Resize watcher thread stopped");
-}
+void PageAllocator::resize_watcher() {}
 
 int64_t PageAllocator::get_resize_target() const {
   return resize_target_.load(std::memory_order_relaxed);

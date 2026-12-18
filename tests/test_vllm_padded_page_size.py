@@ -301,3 +301,23 @@ def test_padded_packed_pages_keep_explicit_unsupported_boundary(interfaces, entr
                 4 * PADDED_PAGE_BYTES, NUM_LAYERS,
                 padded_page_size_bytes=PADDED_PAGE_BYTES,
             )
+
+
+@pytest.mark.parametrize("entry", ["alloc", "views"])
+@pytest.mark.parametrize("kind, padded, error, reason", [
+    # 260 bytes per K or V buffer cannot represent 16 equal token cells.
+    ("MHA", 520, ValueError, "bytes per token"),
+    ("HYBRID_LINEAR", PADDED_PAGE_BYTES, NotImplementedError, "hybrid"),
+])
+def test_reject_unrepresentable_padding(interfaces, entry, kind, padded, error, reason):
+    with pytest.raises(error, match=reason):
+        if entry == "alloc":
+            interfaces.alloc_kv_cache(
+                FLASH_INFER_SHAPE, BLOCK_SIZE, DTYPE, "cuda:0", NUM_LAYERS,
+                attention_type=kind, padded_page_size_bytes=padded,
+            )
+        else:
+            interfaces.build_kv_views(
+                _raw_pools(), FLASH_INFER_SHAPE, BLOCK_SIZE, DTYPE, kind, 4,
+                4 * PADDED_PAGE_BYTES, NUM_LAYERS, padded_page_size_bytes=padded,
+            )

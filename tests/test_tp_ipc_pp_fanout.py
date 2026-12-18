@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import importlib
 import sys
 import types
 from importlib.machinery import ModuleSpec
@@ -22,10 +23,10 @@ def _import_tp_ipc_util(monkeypatch):
     vmm_ops.unmap_from_kv_tensors = lambda offsets, group_id=0: True
     monkeypatch.setitem(sys.modules, vmm_ops.__name__, vmm_ops)
 
-    sys.modules.pop("kvcached.tp_ipc_util", None)
-    from kvcached import tp_ipc_util
+    import kvcached
 
-    return tp_ipc_util
+    monkeypatch.setattr(kvcached, "vmm_ops", vmm_ops, raising=False)
+    return importlib.reload(importlib.import_module("kvcached.tp_ipc_util"))
 
 
 def test_target_pp_ranks_uses_single_explicit_stage(monkeypatch):
@@ -48,24 +49,17 @@ def test_broadcast_map_fans_out_to_all_pp_stages(monkeypatch):
 
     async def fake_send(rank, message, pp_rank=0):
         calls.append((pp_rank, rank, message))
-        return {"status": "success"}
+        status = "reserved" if message["cmd"] == "prepare_map_to_kv_tensors" else "committed"
+        return {"status": status, "transaction_id": message["transaction_id"]}
 
     monkeypatch.setenv("KVCACHED_PP_SIZE", "2")
     monkeypatch.setattr(tp_ipc_util, "_send_and_receive_message", fake_send)
-
-    asyncio.run(
-        tp_ipc_util._broadcast_map_to_kv_tensors(3, [7, 11], pp_rank=-1)
-    )
-
-    assert [(pp_rank, rank) for pp_rank, rank, _ in calls] == [
-        (0, 0),
-        (0, 1),
-        (0, 2),
-        (1, 0),
-        (1, 1),
-        (1, 2),
+    tp_ipc_util.broadcast_map_to_kv_tensors(3, [7, 11], pp_rank=-1)
+    assert [(msg["cmd"], pp, rank) for pp, rank, msg in calls] == [
+        (cmd, pp, rank) for cmd in ("prepare_map_to_kv_tensors", "commit_prepared_map")
+        for pp in range(2) for rank in range(3)
     ]
-    assert all(call[2]["group_id"] == 0 for call in calls)
+    assert len({msg["transaction_id"] for _, _, msg in calls}) == 1
 
 
 def test_broadcast_error_reports_pp_and_rank(monkeypatch):
@@ -83,3 +77,86 @@ def test_broadcast_error_reports_pp_and_rank(monkeypatch):
         asyncio.run(
             tp_ipc_util._broadcast_kv_tensors_created(2, pp_rank=-1)
         )
+
+
+@pytest.mark.parametrize("layers", [(8, 16), (16, 8)])
+@pytest.mark.parametrize("contiguous", [False, True])
+@pytest.mark.parametrize("buffers", [1, 2])
+def test_uneven_pp_maps_and_retires_the_same_logical_pages(
+    monkeypatch, layers, contiguous, buffers
+):
+    ipc = _import_tp_ipc_util(monkeypatch)
+    page = 2 * 1024 * 1024
+    strides = [page * n * buffers if contiguous else page for n in layers]
+    resident = [{0}, {0}]
+    prepared = {}
+    calls = []
+
+    async def send(rank, message, pp_rank=0):
+        assert rank == 0
+        monkeypatch.setattr(ipc.vmm_ops, "kv_mapping_page_size",
+                            lambda group_id=0: strides[pp_rank], raising=False)
+        command = message["cmd"]
+        calls.append((pp_rank, command))
+        if command in ("prepare_map_to_kv_tensors", "prepare_unmap_from_kv_tensors"):
+            assert message["group_id"] == 3
+            offsets = ipc._worker_offsets(message, 3)
+            assert offsets == [strides[pp_rank], 2 * strides[pp_rank]]
+            prepared[pp_rank] = offsets
+            if command == "prepare_map_to_kv_tensors":
+                assert not message.get("commit")
+                return {"status": "reserved", "transaction_id": message["transaction_id"]}
+            return {"status": "prepared"}
+        if command == "commit_prepared_map":
+            resident[pp_rank].update(prepared.pop(pp_rank))
+            return {"status": "committed", "transaction_id": message["transaction_id"]}
+        assert command == "commit_unmap_from_kv_tensors"
+        resident[pp_rank].difference_update(prepared.pop(pp_rank))
+        return {"status": "committed"}
+
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "2")
+    monkeypatch.setattr(ipc, "_send_and_receive_message", send)
+    offsets = [strides[0], 2 * strides[0]]
+    asyncio.run(ipc._broadcast_map_to_kv_tensors(
+        1, offsets, pp_rank=-1, group_id=3, offset_stride=strides[0]))
+    assert resident == [{0, strides[0], 2 * strides[0]},
+                        {0, strides[1], 2 * strides[1]}]
+    asyncio.run(ipc._broadcast_unmap_from_kv_tensors(
+        1, offsets, pp_rank=-1, group_id=3, offset_stride=strides[0]))
+    assert resident == [{0}, {0}]
+    assert calls[-2:] == [(0, "commit_unmap_from_kv_tensors"),
+                         (1, "commit_unmap_from_kv_tensors")]
+
+
+@pytest.mark.parametrize("abort", ["aborted", "error"])
+def test_prepare_rejection_aborts_only_reserved_peers(monkeypatch, abort):
+    from kvcached.errors import StateConsistencyError
+
+    ipc = _import_tp_ipc_util(monkeypatch)
+    calls = []
+
+    async def send(rank, message, pp_rank):
+        cmd = message["cmd"]
+        calls.append((pp_rank, cmd))
+        status = abort
+        if cmd == "prepare_map_to_kv_tensors":
+            status = "rejected" if pp_rank == 0 else "reserved"
+        return {"status": status, "transaction_id": message["transaction_id"]}
+
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "2")
+    monkeypatch.setattr(ipc, "_send_and_receive_message", send)
+    with pytest.raises(RuntimeError) as error:
+        ipc.broadcast_map_to_kv_tensors(1, [0, 32], pp_rank=-1, offset_stride=32)
+    assert isinstance(error.value, StateConsistencyError) == (abort == "error")
+    assert calls == [(0, "prepare_map_to_kv_tensors"), (1, "prepare_map_to_kv_tensors"),
+                     (1, "abort_prepared_map")]
+
+
+@pytest.mark.parametrize("stride, offsets", [(0, [0]), (-1, [0]), (32, [16]),
+                                            (32, [-32])])
+def test_worker_rejects_invalid_offset_geometry(monkeypatch, stride, offsets):
+    ipc = _import_tp_ipc_util(monkeypatch)
+    monkeypatch.setattr(ipc.vmm_ops, "kv_mapping_page_size",
+                        lambda group_id=0: 64, raising=False)
+    with pytest.raises(ValueError, match="offset"):
+        ipc._worker_offsets({"offset_stride": stride, "offsets": offsets}, 0)

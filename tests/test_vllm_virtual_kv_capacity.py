@@ -63,11 +63,16 @@ def _worker_config(*, utilization=0.9, explicit_budget=None):
     )
 
 
-def _patch_worker(patches, monkeypatch, worker_cls, *, enabled=True) -> Any:
+def _patch_worker(
+    patches, monkeypatch, worker_cls, *, enabled=True, version=None, **native_helpers
+) -> Any:
     monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
     module = types.ModuleType("mock_gpu_worker")
     setattr(module, "Worker", worker_cls)
+    for name, helper in native_helpers.items():
+        setattr(module, name, helper)
     patch = patches.GPUWorkerPatch()
+    patch.detected_version = version
     assert patch.patch_worker_init_device(module)
     assert patch.patch_worker_determine_available_memory(module)
     return getattr(module, "Worker")
@@ -115,8 +120,15 @@ def test_virtual_capacity_uses_total_memory_and_utilization(patches):
     assert patches._get_virtual_kv_capacity_bytes(snapshot, config) == 901
 
 
-def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches):
-    original_request_memory = mock.Mock(side_effect=AssertionError("must not run"))
+@pytest.mark.parametrize("extra", [(), (250,), (900,)])
+def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches, extra):
+    def request_memory(snapshot, config, external_weight_memory=0):
+        budget = snapshot.total_memory * config.gpu_memory_utilization - external_weight_memory
+        if budget <= 0:
+            raise ValueError("externally held weights exceed budget")
+        if snapshot.free_memory < budget:
+            raise ValueError("insufficient free memory")
+        return int(budget)
 
     class Worker:
         def determine_available_memory(self):
@@ -124,7 +136,7 @@ def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches):
 
     module = types.ModuleType("mock_gpu_worker")
     setattr(module, "Worker", Worker)
-    setattr(module, "request_memory", original_request_memory)
+    setattr(module, "request_memory", request_memory)
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
 
     patch = patches.GPUWorkerPatch()
@@ -134,12 +146,19 @@ def test_request_memory_uses_virtual_budget_and_warns(monkeypatch, patches):
 
     snapshot = types.SimpleNamespace(total_memory=1000, free_memory=100)
     config = _worker_config(utilization=0.9)
-    assert getattr(module, "request_memory")(snapshot, config) == 900
-    assert "whole-device startup memory guard" in warning.call_args.args[0]
-    original_request_memory.assert_not_called()
+    patched = getattr(module, "request_memory")
+    if extra == (900,):
+        with pytest.raises(ValueError, match="externally held weights"):
+            patched(snapshot, config, *extra)
+        warning.assert_not_called()
+    else:
+        assert patched(snapshot, config, *extra) == (650 if extra else 900)
+        assert "whole-device startup memory guard" in warning.call_args.args[0]
+    assert snapshot.free_memory == 100
 
 
-def test_request_memory_keeps_original_behavior_when_disabled(monkeypatch, patches):
+@pytest.mark.parametrize("kwargs", [{}, {"external_weight_memory": 250}])
+def test_request_memory_keeps_original_behavior_when_disabled(monkeypatch, patches, kwargs):
     original_request_memory = mock.Mock(return_value=123)
 
     class Worker:
@@ -156,8 +175,8 @@ def test_request_memory_keeps_original_behavior_when_disabled(monkeypatch, patch
 
     snapshot = types.SimpleNamespace(total_memory=1000, free_memory=100)
     config = _worker_config(utilization=0.9)
-    assert getattr(module, "request_memory")(snapshot, config) == 123
-    original_request_memory.assert_called_once_with(snapshot, config)
+    assert getattr(module, "request_memory")(snapshot, config, **kwargs) == 123
+    original_request_memory.assert_called_once_with(snapshot, config, **kwargs)
 
 
 def test_init_device_does_not_hide_unrelated_value_error(monkeypatch, patches):
@@ -243,31 +262,6 @@ def test_startup_memory_guard_preserves_requested_memory(monkeypatch, patches):
     report_usage.assert_called_once_with(worker.vllm_config)
 
 
-def test_legacy_init_device_persists_virtual_budget(monkeypatch, patches):
-    torch = sys.modules["torch"]
-    torch.cuda.get_device_properties.return_value = types.SimpleNamespace(
-        total_memory=1000
-    )
-
-    class Worker:
-        def __init__(self):
-            self.device = "cuda:0"
-            self.cache_config = _worker_config(utilization=0.75)
-
-        def init_device(self):
-            self.init_gpu_memory = 100
-
-        def determine_available_memory(self):
-            return 1
-
-    PatchedWorker = _patch_worker(patches, monkeypatch, Worker)
-    worker = PatchedWorker()
-    worker.init_device()
-
-    assert worker.requested_memory == 750
-    assert not hasattr(worker, "init_snapshot")
-
-
 def test_determine_available_memory_injects_automatic_virtual_budget(
     monkeypatch, patches
 ):
@@ -321,6 +315,61 @@ def test_determine_available_memory_injects_automatic_virtual_budget(
     capacity.assert_not_called()
 
 
+@pytest.mark.parametrize(("version", "randomize", "fail"), [
+    ("0.30.0", True, False), ("0.31.0", False, False), ("0.31.0", True, False),
+    ("0.31.0", True, True), ("0.32.0rc0", True, False),
+    ("0.32.0", True, False), ("0.32.0", False, True),
+])
+def test_worker_preserves_native_profile_context(monkeypatch, patches, version, randomize, fail):
+    events: list[object] = []
+    _install_memory_profiling(monkeypatch, torch_peak_increase=50, events=events)
+
+    @contextlib.contextmanager
+    def scope(name):
+        events.append(("enter", name))
+        try:
+            yield
+        finally:
+            events.append(("exit", name))
+
+    def profile_run(**kwargs):
+        events.append(("forward", kwargs))
+        if fail:
+            raise RuntimeError("profile failed")
+
+    class Worker:
+        init_device = determine_available_memory = mock.Mock(side_effect=AssertionError)
+        vllm_config = object()
+        init_snapshot = object()
+        requested_memory = 800
+        cache_config = _worker_config()
+        model_runner = types.SimpleNamespace(model_memory_usage=200, profile_run=profile_run)
+
+        def _scoped_allocator_max_split(self, *, max_split_size_mb):
+            return scope(max_split_size_mb)
+
+    if version != "0.30.0":
+        setattr(Worker, "randomize_dummy_inputs", property(lambda self: randomize))
+    worker = _patch_worker(patches, monkeypatch, Worker, version=version, set_current_vllm_config=scope)()
+    if fail:
+        with pytest.raises(RuntimeError, match="profile failed"):
+            worker.determine_available_memory()
+    else:
+        assert worker.determine_available_memory() == 550
+    expected: list[object] = ["profile_enter"]
+    if version == "0.30.0":
+        expected.append(("forward", {}))
+    else:
+        expected.append(("enter", 20))
+        if version.startswith("0.32."):
+            expected.append(("enter", worker.vllm_config))
+        expected.append(("forward", {"randomize_inputs": randomize}))
+        if version.startswith("0.32."):
+            expected.append(("exit", worker.vllm_config))
+        expected.append(("exit", 20))
+    assert events == (expected if fail else [*expected, "profile_exit"])
+
+
 def test_determine_available_memory_records_but_ignores_cudagraph_estimate(
     monkeypatch, patches
 ):
@@ -365,6 +414,7 @@ def test_determine_available_memory_records_but_ignores_cudagraph_estimate(
         types.SimpleNamespace(
             is_cuda=lambda: True,
             is_rocm=lambda: False,
+            is_cuda_alike=lambda: True,
         ),
     )
     monkeypatch.setitem(sys.modules, "vllm", vllm)
@@ -447,23 +497,36 @@ def test_warmup_accounting_preserves_process_local_capacity(
     assert worker.non_torch_memory == 0
 
 
-def test_cudagraph_profile_respects_none_mode(patches):
+@pytest.mark.parametrize(("supported", "v2", "encoder", "eager", "expected"), [
+    (False, True, True, False, False),
+    (True, True, True, False, True),
+    (True, False, True, False, False),
+    (True, True, False, False, False),
+    (True, True, True, True, False),
+])
+@pytest.mark.parametrize("rocm", [False, True])
+def test_cudagraph_profile_respects_none_mode(monkeypatch, patches, supported, v2, encoder, eager, expected, rocm):
+    platforms = types.ModuleType("vllm.platforms")
+    setattr(platforms, "current_platform", types.SimpleNamespace(
+        is_cuda=lambda: not rocm, is_rocm=lambda: rocm, is_cuda_alike=lambda: True))
+    monkeypatch.setitem(sys.modules, "vllm.platforms", platforms)
     worker = types.SimpleNamespace(
-        model_config=types.SimpleNamespace(enforce_eager=False),
+        use_v2_model_runner=v2,
+        model_config=types.SimpleNamespace(enforce_eager=eager),
         vllm_config=types.SimpleNamespace(
-            compilation_config=types.SimpleNamespace(cudagraph_mode="NONE")
+            compilation_config=types.SimpleNamespace(cudagraph_mode="NONE", cudagraph_mm_encoder=encoder)
         ),
         model_runner=types.SimpleNamespace(
             profile_cudagraph_memory=mock.Mock()
         ),
     )
 
-    assert patches._should_profile_cudagraph_memory(worker) is False
+    assert patches._should_profile_cudagraph_memory(worker, supported) is expected
 
 
 def test_cudagraph_failure_is_not_hidden(monkeypatch, patches):
     _install_memory_profiling(monkeypatch, torch_peak_increase=70)
-    monkeypatch.setattr(patches, "_should_profile_cudagraph_memory", lambda _: True)
+    monkeypatch.setattr(patches, "_should_profile_cudagraph_memory", lambda *_: True)
 
     class Worker:
         def __init__(self):
@@ -540,37 +603,169 @@ def test_determine_available_memory_propagates_profile_failure(
     assert worker.cache_config.kv_cache_memory_bytes is None
 
 
-def test_legacy_determine_available_memory_runs_profile_without_device_delta(
-    monkeypatch, patches
-):
-    profile_run = mock.Mock()
-    torch = sys.modules["torch"]
-    torch.cuda.memory_stats.return_value = {
-        "allocated_bytes.all.peak": 125
-    }
+@pytest.fixture
+def startup_worker(monkeypatch):
+    _install_memory_profiling(monkeypatch, torch_peak_increase=50)
 
     class Worker:
         def __init__(self):
-            self.cache_config = types.SimpleNamespace(gpu_memory_utilization=0.75)
+            self.cache_config = _worker_config()
+            self.init_snapshot = types.SimpleNamespace(total_memory=1000)
+            self.requested_memory = 800
+            self.model_config = types.SimpleNamespace(multimodal_config=object())
+            self.parallel_config = types.SimpleNamespace(_api_process_count=3)
             self.model_runner = types.SimpleNamespace(
-                model_memory_usage=100, profile_run=profile_run
+                model_memory_usage=200, profile_run=mock.Mock(),
             )
-            self.requested_memory = 750
 
         def init_device(self):
-            return None
+            pass
 
         def determine_available_memory(self):
             raise AssertionError("whole-device profiling must not run")
 
-    PatchedWorker = _patch_worker(patches, monkeypatch, Worker)
-    worker = PatchedWorker()
+    return Worker
 
-    assert worker.determine_available_memory() == 625
-    assert worker.available_kv_cache_memory_bytes == 625
-    torch.cuda.empty_cache.assert_called_once_with()
-    torch.cuda.reset_peak_memory_stats.assert_called_once_with()
-    profile_run.assert_called_once_with()
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_startup_plan_precedes_budget_selection(
+    patches, monkeypatch, startup_worker, accepted,
+):
+    effective_applications = []
+
+    def maybe_apply(worker):
+        if worker.cache_config.kv_cache_memory_bytes is None and accepted:
+            effective_applications.append(worker)
+            worker.cache_config.kv_cache_memory_bytes = 400
+
+    apply_plan = mock.Mock(side_effect=maybe_apply)
+    reserve = mock.Mock(side_effect=lambda capacity, *_: capacity - 100)
+
+    def native_determine(worker):
+        # Native vLLM rechecks the plan, but an already selected budget is
+        # authoritative: the second helper call must have no effective change.
+        apply_plan(worker)
+        assert worker.cache_config.kv_cache_memory_bytes == 400
+        worker.model_runner.profile_run()
+        return reserve(400, worker.model_config.multimodal_config, 3)
+
+    startup_worker.determine_available_memory = native_determine
+    worker = _patch_worker(
+        patches, monkeypatch, startup_worker,
+        maybe_apply_startup_plan=apply_plan,
+        reserve_mm_ipc_gpu_memory=reserve,
+    )()
+
+    assert worker.determine_available_memory() == (300 if accepted else 450)
+    assert effective_applications == ([worker] if accepted else [])
+    assert apply_plan.call_count == (2 if accepted else 1)
+    worker.model_runner.profile_run.assert_called_once_with()
+    reserve.assert_called_once_with(
+        400 if accepted else 550, worker.model_config.multimodal_config, 3,
+    )
+
+
+def test_startup_plan_errors_propagate(patches, monkeypatch, startup_worker):
+    apply_plan = mock.Mock(side_effect=RuntimeError("startup plan failed"))
+    worker = _patch_worker(
+        patches, monkeypatch, startup_worker,
+        maybe_apply_startup_plan=apply_plan,
+    )()
+    with pytest.raises(RuntimeError, match="startup plan failed"):
+        worker.determine_available_memory()
+    worker.model_runner.profile_run.assert_not_called()
+
+
+@pytest.mark.parametrize("explicit,enabled", [(True, True), (False, False)])
+def test_delegated_startup_calls_helpers_only_in_native_method(
+    patches, monkeypatch, startup_worker, explicit, enabled,
+):
+    apply_plan = mock.Mock()
+    reserve = mock.Mock(return_value=321)
+
+    def native_determine(worker):
+        apply_plan(worker)
+        worker.model_runner.profile_run()
+        return reserve(400, worker.model_config.multimodal_config, 3)
+
+    startup_worker.determine_available_memory = native_determine
+    worker = _patch_worker(
+        patches, monkeypatch, startup_worker, enabled=enabled,
+        maybe_apply_startup_plan=apply_plan,
+        reserve_mm_ipc_gpu_memory=reserve,
+    )()
+    if explicit:
+        worker.cache_config.kv_cache_memory_bytes = 400
+    assert worker.determine_available_memory() == 321
+    apply_plan.assert_called_once_with(worker)
+    reserve.assert_called_once_with(400, worker.model_config.multimodal_config, 3)
+    worker.model_runner.profile_run.assert_called_once_with()
+
+
+@pytest.mark.parametrize("frontend_count", [None, 1, 3])
+@pytest.mark.parametrize("remaining", [550, 450])
+def test_automatic_memory_reservation_preserves_warmup_accounting(
+    patches, monkeypatch, startup_worker, frontend_count, remaining,
+):
+    reserve = mock.Mock(return_value=remaining)
+    worker = _patch_worker(
+        patches, monkeypatch, startup_worker,
+        reserve_mm_ipc_gpu_memory=reserve,
+    )()
+    if frontend_count is None:
+        del worker.parallel_config._api_process_count
+        worker.model_config.multimodal_config = None
+    else:
+        worker.parallel_config._api_process_count = frontend_count
+
+    assert worker.determine_available_memory() == remaining
+    reserve.assert_called_once_with(
+        550, worker.model_config.multimodal_config, frontend_count or 1,
+    )
+    # Native warmup uses the pre-reservation field, not the returned budget.
+    assert worker.available_kv_cache_memory_bytes == 550
+    assert worker.total_consumed == 200
+    assert worker.peak_activation_memory == 50
+    assert worker.non_torch_memory == 0
+    worker.model_runner.profile_run.assert_called_once_with()
+
+
+def test_reservation_failure_and_retry_keep_automatic_budget(
+    patches, monkeypatch, startup_worker,
+):
+    reserve = mock.Mock(side_effect=[ValueError("no KV budget"), 450])
+    worker = _patch_worker(
+        patches, monkeypatch, startup_worker,
+        reserve_mm_ipc_gpu_memory=reserve,
+    )()
+    with pytest.raises(ValueError, match="no KV budget"):
+        worker.determine_available_memory()
+    assert worker.cache_config.kv_cache_memory_bytes is None
+    assert worker.determine_available_memory() == 450
+    assert worker.cache_config.kv_cache_memory_bytes is None
+    assert reserve.call_count == 2
+    assert worker.model_runner.profile_run.call_count == 2
+
+
+def test_dense_null_pages_retry_as_one_claim(monkeypatch, patches):
+    module = importlib.import_module("kvcached.kv_cache_manager")
+    manager = object.__new__(module.KVCacheManager)
+    manager.reserve_null_block = True
+    manager.permanent_block_ids = frozenset({4, 7})
+    manager._reserve_padding_together = True
+    manager.full_pages = {}
+    manager._lock = threading.Lock()
+    manager._shutdown_requested = threading.Event()
+    manager.available_size = mock.Mock(return_value=3)
+    manager.page_allocator = mock.Mock()
+    manager.page_allocator.get_transaction_state.return_value = {"quarantined_page_ids": []}
+    manager._alloc_exact_impl = mock.Mock(side_effect=[None, [0, 4, 7]])
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    manager._reserve_null_block()
+    assert manager.null_block == [0]
+    manager.page_allocator.trim_selected.assert_called_once_with([0, 4, 7])
+    assert manager._alloc_exact_impl.call_args_list == [
+        mock.call([0, 4, 7], apply_resize=False, initializing_null=True)] * 2
 
 
 def test_null_block_reservation_waits_for_physical_capacity(monkeypatch, patches):
@@ -679,3 +874,45 @@ def test_kvcached_disabled_keeps_original_memory_paths(monkeypatch, patches):
     assert worker.determine_available_memory() == 123
     init_device.assert_called_once()
     determine.assert_called_once()
+
+
+def test_selective_kv_release_rejects_before_native_discard(patches, monkeypatch):
+    native = mock.Mock(return_value="native release")
+
+    class EngineCore:
+        def release_kv_cache_memory(self, **kwargs):
+            return native(**kwargs)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.31.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    engine = object.__new__(EngineCore)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    with pytest.raises(patches.KVCachedConfigError, match="Selective KV memory release"):
+        engine.release_kv_cache_memory()
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    assert engine.release_kv_cache_memory(reset_connector=False) == "native release"
+    native.assert_called_once_with(reset_connector=False)
+
+
+def test_checkpoint_prepare_rejects_before_native_pause(patches, monkeypatch):
+    native = mock.Mock()
+
+    class EngineCore:
+        pass
+
+    class EngineCoreProc(EngineCore):
+        def checkpoint_prepare(self, mode):
+            return native(mode)
+
+    hook = patches.EngineCorePatch()
+    hook.detected_version = "0.34.0"
+    assert hook.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore, EngineCoreProc=EngineCoreProc))
+    engine = object.__new__(EngineCoreProc)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert "not supported" in engine.checkpoint_prepare("wait")
+    native.assert_not_called()
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: False)
+    engine.checkpoint_prepare("wait")
+    native.assert_called_once_with("wait")

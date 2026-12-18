@@ -67,10 +67,6 @@ setup_vllm_pip() {
 
     # Install requirements for kvcached first to avoid overwriting vLLM's requirements
     install_requirements
-    # vLLM-v0.9.2 requires transformers>=4.51.1 but not too new.
-    if [ "$vllm_ver" == "0.9.2" ]; then
-        uv pip install transformers==4.51.1
-    fi
     uv pip install "vllm==${vllm_ver}"
 
     install_kvcached_from_source
@@ -90,9 +86,6 @@ setup_sglang_pip() {
     # Install requirements for kvcached first to avoid overwriting sglang's requirements
     install_requirements
 
-    if [ "$sglang_ver" == "0.5.3" ]; then
-        uv pip install transformers==4.57.0
-    fi
 
     uv pip install "sglang[all]==${sglang_ver}" --prerelease=allow
 
@@ -114,9 +107,6 @@ setup_vllm_from_source() {
 
     # Install requirements for kvcached first to avoid overwriting vLLM's requirements
     install_requirements
-    if [ "$vllm_ver" == "0.9.2" ]; then
-        uv pip install transformers==4.51.1
-    fi
 
     # use specific version of precompiled wheel (best effort)
     pip download "vllm==${vllm_ver}" --no-deps -d /tmp || true
@@ -147,8 +137,11 @@ setup_sglang_from_source() {
     # Install requirements for kvcached first to avoid overwriting sglang's requirements
     install_requirements
 
-    if [ "$sglang_ver" == "0.5.3" ]; then
-        uv pip install transformers==4.57.0
+
+    # SGLang 0.5.16+ source builds compile optional Rust extensions with
+    # cargo. Without a Rust toolchain, build without them.
+    if ! command -v cargo &> /dev/null; then
+        export SGLANG_BUILD_RUST_EXTS=${SGLANG_BUILD_RUST_EXTS:-none}
     fi
 
     uv pip install -e "python[all]"  --prerelease=allow
@@ -161,7 +154,7 @@ setup_sglang_from_source() {
 
 # Dispatch helper wrappers that pick defaults when VERSION is not provided
 setup_vllm() {
-    local _default_ver="0.19.0"
+    local _default_ver="0.30.0"
     local _version=${version:-"$_default_ver"}
 
     if [[ "$method" == "source" ]]; then
@@ -172,7 +165,7 @@ setup_vllm() {
 }
 
 setup_sglang() {
-    local _version=${version:-"0.5.10"}
+    local _version=${version:-"0.5.20"}
 
     if [[ "$method" == "source" ]]; then
         setup_sglang_from_source "$_version"
@@ -192,13 +185,13 @@ ${BOLD}${CYAN}Arguments:${RESET}
   ${BOLD}--engine${RESET}            Target engine to set up (vllm, sglang) [required]
   ${BOLD}--method${RESET}            Engine installation method: pip (default) or source
   ${BOLD}--version${RESET}           Specific engine version to install. Default versions:
-        - vllm   : 0.16.0
-        - sglang : 0.5.9
+        - vllm   : 0.30.0
+        - sglang : 0.5.20
 
 ${BOLD}${CYAN}Examples:${RESET}
-  $0 --engine vllm                                     # vLLM 0.16.0 (pip) + kvcached (source)
-  $0 --engine vllm --method source --version 0.16.0    # vLLM 0.16.0 (source) + kvcached (source)
-  $0 --engine sglang --method source --version 0.5.9  # sglang 0.5.9 (source) + kvcached (source)
+  $0 --engine vllm                                     # vLLM 0.30.0 (pip) + kvcached (source)
+  $0 --engine vllm --method source --version 0.30.0    # vLLM 0.30.0 (source) + kvcached (source)
+  $0 --engine sglang --method source --version 0.5.20  # sglang 0.5.20 (source) + kvcached (source)
 EOF
 }
 

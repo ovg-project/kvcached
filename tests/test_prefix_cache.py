@@ -44,13 +44,18 @@ _vllm_pkg.interfaces = sys.modules["kvcached.integration.vllm.interfaces"]
 
 import pytest  # noqa: E402
 
+import kvcached.prefix_cache_retention as retention  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Mock classes
 # ---------------------------------------------------------------------------
 
 class MockBlockPool:
     """Minimal stand-in for vLLM's BlockPool base class."""
-    pass
+    enable_caching: bool
+
+    def native_cache_enabled(self):
+        return self.enable_caching
 
 
 class MockKVCacheBlock:
@@ -143,6 +148,49 @@ def test_set_block_hash_supports_legacy_writable_property():
     _set_block_hash(block, key)
 
     assert block.block_hash == key
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_native_pool_caching_attribute(pool_factory, enabled):
+    pool, _ = pool_factory(enable_caching=enabled)
+    assert pool.native_cache_enabled() is enabled
+    assert pool.enable_prefix_cache is enabled
+
+
+@pytest.mark.parametrize("num_cached_blocks", [0, 1])
+def test_legacy_pool_converts_fine_hashes_before_registering_blocks(
+    pool_factory, monkeypatch, num_cached_blocks
+):
+    pool, _ = pool_factory()
+    pool.hash_block_size = 4
+    blocks = pool.get_new_blocks(2)
+    req = MockRequest([f"h{i}" for i in range(8)])
+    converter = mock.Mock(return_value=["h3", "h7"])
+    utils = types.ModuleType("vllm.v1.core.kv_cache_utils")
+    setattr(utils, "BlockHashListWithBlockSize", converter)
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+
+    pool.cache_full_blocks(req, blocks, num_cached_blocks, 2, 16, 0)
+
+    converter.assert_called_once_with(req.block_hashes, 4, 16)
+    for index in range(num_cached_blocks, 2):
+        assert pool.get_cached_block(f"h{(index + 1) * 4 - 1}", [0]) == [blocks[index]]
+    assert pool.get_cached_block("h0", [0]) is None
+    assert pool.get_cached_block("h1", [0]) is None
+
+
+def test_legacy_pool_rejects_missing_hash_converter(pool_factory, monkeypatch):
+    pool, _ = pool_factory()
+    pool.hash_block_size = 4
+    blocks = pool.get_new_blocks(1)
+    utils = types.ModuleType("vllm.v1.core.kv_cache_utils")
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+
+    with pytest.raises(RuntimeError, match="heterogeneous block-hash conversion"):
+        pool.cache_full_blocks(MockRequest([f"h{i}" for i in range(4)]), blocks, 0, 1, 16, 0)
+
+    assert blocks[0].block_hash is None
+    assert not pool._cached_blocks
 
 
 # ---------------------------------------------------------------------------
@@ -310,7 +358,7 @@ class TestLazyEviction:
         _finish_request(pool, blocks)
 
         hit = pool.get_cached_block("h0", [0])[0]
-        pool.touch(([hit],))
+        pool.touch((hit,))
 
         assert hit.block_id not in pool._evictable_blocks
         assert hit.ref_cnt == 1
@@ -752,6 +800,40 @@ class TestEdgeCases:
         pool.get_new_blocks(50)
         # 50+1(null) allocated, 0 evictable -> 49 free from kvcached
         assert pool.get_usage() == pytest.approx(0.51)
+
+
+class TestRuntimeRetentionLimit:
+    def test_lower_limit_trims_already_evictable_blocks(
+            self, pool_factory, monkeypatch):
+
+        monkeypatch.setattr(
+            retention, "_policy", retention._PrefixCacheRetentionPolicy(-1))
+        pool, _ = pool_factory(20, True)
+        blocks = _simulate_request(pool, ["h0", "h1", "h2", "h3"])
+        _finish_request(pool, blocks)
+        assert len(pool._evictable_blocks) == 4
+
+        retention._policy.set_limit(32)
+
+        assert pool.max_cached_blocks == 2
+        assert len(pool._evictable_blocks) == 2
+
+    def test_active_blocks_wait_until_they_become_evictable(
+            self, pool_factory, monkeypatch):
+
+        monkeypatch.setattr(
+            retention, "_policy", retention._PrefixCacheRetentionPolicy(-1))
+        pool, manager = pool_factory(20, True)
+        initial_free = manager.available_size()
+        blocks = _simulate_request(pool, ["h0", "h1"])
+
+        retention._policy.set_limit(0)
+        assert manager.available_size() == initial_free - 2
+
+        _finish_request(pool, blocks)
+
+        assert len(pool._evictable_blocks) == 0
+        assert manager.available_size() == initial_free
 
 
 class DrainedPoolManager(MockKVCacheManager):
