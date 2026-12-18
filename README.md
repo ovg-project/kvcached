@@ -64,8 +64,8 @@ GPT-OSS support in SGLang updated to **v0.5.9**.
 | SGLang | ≥ v0.5.13 (tested up to v1.0.0) | MHA / GQA / MLA / DSA / sliding window / hybrid | DeepSeek-V3, DeepSeek-V4-Flash, GLM-5.3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it |
 | vLLM | ≥ v0.20.0 (tested up to v0.35.0) | MHA / GQA / MLA / DSA / sliding window / hybrid | DeepSeek-V3, GLM-5.3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it, Gemma-4-12B-it |
 
-vLLM 0.31–0.33 require Model Runner V2. From 0.34, vLLM ships only that runner. Leave `--enable-extensible-kv-cache` unset when using kvcached so it can manage the physical KV pages. Native CPU KV offloading with kvcached is supported on vLLM 0.29 and 0.30.
-See [#425](https://github.com/ovg-project/kvcached/issues/425) for per-model results on each engine and KV layout.
+vLLM 0.31–0.33 require Model Runner V2. From 0.34, vLLM ships only that runner. Leave `--enable-extensible-kv-cache` unset when using kvcached so it can manage the physical KV pages. Native CPU KV offloading with kvcached is supported on vLLM 0.29–0.30, and SGLang HiCache integration is supported on SGLang 0.5.18–0.5.20.
+See [#425](https://github.com/ovg-project/kvcached/issues/425) for the per-model support matrix and [#549](https://github.com/ovg-project/kvcached/issues/549) for weekly GPU correctness and performance CI results.
 
 ## Example use cases
 
