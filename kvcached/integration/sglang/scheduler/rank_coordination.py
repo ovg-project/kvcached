@@ -574,7 +574,7 @@ def installed() -> bool:
 def _skip_rank_coordination(reason: str) -> bool:
     LOG.info(
         "Skipping SGLang rank coordination (%s). "
-        "Multi-rank DeepSeek V4 and GLM DSA keep native KV storage.",
+        "Multi-rank DeepSeek V4 and resident DSA keep native KV storage.",
         reason,
     )
     return False

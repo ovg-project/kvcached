@@ -229,8 +229,9 @@ def test_scheduler_controls_use_parallel_topology(monkeypatch, legacy, tp, pp):
     assert options["can_shrink"](manager) == (tp * pp == 1)
 
 
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "deepseek_v32"])
 @pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
-def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hooks, priority, uses_native):
+def test_dsa_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, model_type, hooks, priority, uses_native):
     import torch
 
     from kvcached.integration import sglang
@@ -248,7 +249,7 @@ def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hoo
         device = "cuda"
         is_draft_worker = False
         spec_algorithm = NS(is_none=lambda: True)
-        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+        model_config = NS(hf_config=NS(model_type=model_type))
 
         def _build_dsa_kv_pool(self):
             return Pool()
@@ -269,10 +270,14 @@ def test_glm_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, hoo
     config = module.KVCacheConfigurator()
     assert config._kvcached_use_native_dsa() is uses_native
     assert getattr(config._build_dsa_kv_pool(), "_kvcached_dsa_native_allocator", False) is uses_native
+    runtime["parallel"].pp_size = 2
+    assert config._kvcached_use_native_dsa()
+    assert config._build_dsa_kv_pool()._kvcached_dsa_native_allocator
 
 
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "deepseek_v32"])
 @pytest.mark.parametrize("native_fallback", [False, True])
-def test_glm_hooks_bind_mla_and_index_on_each_rank(runtime, monkeypatch, native_fallback):
+def test_dsa_hooks_bind_mla_and_index_on_each_rank(runtime, monkeypatch, model_type, native_fallback):
     monkeypatch.setitem(sys.modules, "torch", NS(version=NS(hip=None)))
     from kvcached.integration import sglang
     from kvcached.integration.sglang import dsa_pool
@@ -308,7 +313,7 @@ def test_glm_hooks_bind_mla_and_index_on_each_rank(runtime, monkeypatch, native_
         device = "cuda"
         is_draft_worker = False
         spec_algorithm = NS(is_none=lambda: True)
-        model_config = NS(hf_config=NS(model_type="glm_moe_dsa"))
+        model_config = NS(hf_config=NS(model_type=model_type))
 
         def _build_dsa_kv_pool(self, *, dsa_pool_class, **kwargs):
             pool = dsa_pool_class()

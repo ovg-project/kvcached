@@ -12,8 +12,13 @@ from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.version_utils import VersionAwarePatch
 
 
-def is_glm_dsa(model_config):
-    return getattr(getattr(model_config, "hf_config", None), "model_type", None) == "glm_moe_dsa"
+def resident_dsa_model_name(model_config) -> str | None:
+    model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+    if model_type == "glm_moe_dsa":
+        return "GLM DSA"
+    if model_type == "deepseek_v32":
+        return "DeepSeek-V3.2"
+    return None
 
 
 class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
@@ -42,7 +47,7 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
         groups = count(30_000)
 
         def use_native_dsa(owner):
-            if not is_glm_dsa(getattr(owner, "model_config", None)):
+            if not resident_dsa_model_name(getattr(owner, "model_config", None)):
                 return False
             import torch
 
@@ -73,7 +78,7 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
 
         @wraps(build)
         def build_pool(owner, **kwargs):
-            if not enable_kvcached() or not is_glm_dsa(getattr(owner, "model_config", None)):
+            if not enable_kvcached() or not resident_dsa_model_name(getattr(owner, "model_config", None)):
                 return build(owner, **kwargs)
             if use_native_dsa(owner):
                 pool = build(owner, **kwargs)
