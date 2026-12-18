@@ -2065,17 +2065,15 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             f"(group_id={self._group_id})")
                         return
 
-                    num_pages = math.ceil(size / page_size) + 1
-                    max_block_id = None
+                    # Back the token rows and null block with whole physical pages.
+                    # Only complete logical blocks fit the native writer and SWA
+                    # mapping, even when the physical allocation includes padding.
+                    max_block_id = size // page_size + 1
+                    block_bytes = page_size * self.cell_size
+                    num_pages = backing_blocks_for_capacity(
+                        math.ceil(size / page_size) + 1, block_bytes,
+                        get_page_size_for_block(block_bytes, PAGE_SIZE))
                     qsa = getattr(self, "_kvcached_qsa_full_pool", False)
-                    if qsa or hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
-                        # The descriptor covers the configured rows. Keep the
-                        # last complete page addressable without exposing any
-                        # extra IDs created by rounding the VMM reservation.
-                        max_block_id = size // page_size + 1
-                        block_bytes = page_size * self.cell_size
-                        num_pages = backing_blocks_for_capacity(
-                            num_pages, block_bytes, get_page_size_for_block(block_bytes, PAGE_SIZE))
                     self.kvcached_allocator = kvi.get_kv_cache_manager(
                         num_pages, page_size, self.cell_size, layer_num,
                         group_id=self._group_id,

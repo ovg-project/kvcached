@@ -424,6 +424,32 @@ def _make_mha_pool(module, **kwargs):
     )
 
 
+@pytest.mark.parametrize("pool_cls", [PreSeamMHATokenToKVPool, SeamMHATokenToKVPool])
+@pytest.mark.parametrize("size,page_size,head_dim,bound,backing", [
+    (256, 1, 64, 257, 8192),  # Qwen2.5-0.5B including the null block (#592).
+    (8191, 1, 64, 8192, 8192),
+    (8192, 1, 64, 8193, 16384),
+    (8192, 64, 96, 129, 171),  # 24 KiB blocks straddle 2 MiB pages.
+    (257, 64, 64, 5, 128),  # A partial tail cannot hold another block.
+])
+def test_mha_backs_whole_pages_without_exposing_padding(
+        elastic_env, monkeypatch, pool_cls, size, page_size, head_dim, bound, backing):
+    from kvcached.integration.sglang import patches
+
+    monkeypatch.setenv("KVCACHED_PAGE_SIZE_MB", "2")
+    monkeypatch.setattr(patches, "PAGE_SIZE", 2 * 1024 * 1024)
+    pool = _inject_mha(pool_cls).ElasticMHATokenToKVPool(
+        size, page_size, torch.bfloat16, 2, head_dim, 1, "cpu", False
+    )
+
+    args, kwargs = elastic_env["get_kv_cache_manager"]
+    assert args[:3] == (backing, page_size, 2 * head_dim * 2)
+    assert kwargs["max_block_id"] == bound
+    assert pool.size == size
+    assert bound * page_size <= pool.size + page_size
+    assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (size + page_size, 2, head_dim)
+
+
 def test_asymmetric_value_width_is_rejected_before_backing(elastic_env):
     from kvcached.utils import KVCachedConfigError
 
