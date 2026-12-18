@@ -18,11 +18,94 @@ jobs:
     if: github.repository == 'ovg-project/kvcached' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    outputs:
+      target: ${{ steps.scan.outputs.target }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Check .github/compat-watch.json (manual runs only preview)
+        id: scan
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/engine_release_discovery.py
+
+  propose:
+    needs: discover
+    if: >-
+      github.event_name == 'schedule' && github.run_attempt == 1 &&
+      vars.ENGINE_COMPAT_DRAFTS == 'true' && needs.discover.outputs.target != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 8
+    outputs:
+      edits: ${{ steps.codex.outputs.final-message }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          COMPAT_TARGET: ${{ needs.discover.outputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.engine_release_draft prepare
+      - id: credentials
+        if: steps.plan.outputs.eligible == 'true'
+        env:
+          CODEX_KEY: ${{ secrets.ENGINE_COMPAT_CODEX_API_KEY }}
+        run: |
+          if [ -n "$CODEX_KEY" ]; then echo "ready=true" >> "$GITHUB_OUTPUT"; fi
+      - id: codex
+        if: steps.credentials.outputs.ready == 'true'
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1
+        with:
+          openai-api-key: ${{ secrets.ENGINE_COMPAT_CODEX_API_KEY }}
+          prompt-file: compat-input.txt
+          sandbox: read-only
+          effort: low
+          output-schema: |
+            {"type":"object","additionalProperties":false,"required":["edits"],"properties":{
+              "edits":{"type":"array","items":{"type":"object","additionalProperties":false,
+                "required":["path","before","after"],"properties":{"path":{"type":"string"},
+                  "before":{"type":"string"},"after":{"type":"string"}}}}}}
+
+  verify:
+    needs: [discover, propose]
+    if: needs.propose.outputs.edits != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt "pytest>=8,<9" packaging pyyaml numpy aiohttp
+      - env:
+          COMPAT_TARGET: ${{ needs.discover.outputs.target }}
+          COMPAT_EDITS: ${{ needs.propose.outputs.edits }}
+        run: python -m tools.engine_release_draft verify
+
+  draft:
+    needs: [discover, propose, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          COMPAT_TARGET: ${{ needs.discover.outputs.target }}
+          COMPAT_EDITS: ${{ needs.propose.outputs.edits }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m tools.engine_release_draft publish

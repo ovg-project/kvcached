@@ -6,10 +6,11 @@
 import json
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
-from tools import engine_release_discovery as watch
+from tools import engine_release_discovery as watch, engine_release_draft as draft
 
 SINCE = datetime(2026, 12, 10, tzinfo=timezone.utc)
 SOURCE = {"author": "Qwen", "known_types": ["qwen3"]}
@@ -214,3 +215,124 @@ def test_one_unavailable_source_does_not_block_other_feeds(monkeypatch, tmp_path
     with pytest.raises(RuntimeError, match="GLM"):
         watch.main()
     assert seen == ["Qwen", "Gemma"]
+
+
+def test_numeric_variants_stay_separate(monkeypatch):
+    rows = [checkpoint("Qwen4", "qwen4"), checkpoint("Qwen4.5", "qwen4_5"),
+            checkpoint("Qwen4-MoE", "qwen4_moe")]
+    monkeypatch.setattr(watch, "hub_pages", lambda *_: [rows])
+    base, newer, moe = watch.models("Qwen", SOURCE)
+    for sep in ("-", ".", "_", " "):
+        item = dict(number=1, title=f"Feature request: support Qwen4{sep}5",
+                    user={"login": "owner"}, body="")
+        assert watch.target(base, {1: item}, {}) is None
+        assert watch.target(newer, {1: item}, {}) == 1
+    for size in ("-32B", " 1.5B", "-35B-A3B", "-5.5B", " 5.5B", "_5.5B"):
+        for suffix in ("", "-4bit", "-2507", "_4bit", "-FP8", " 4-bit"):
+            for model, yes, no in (("Qwen4", base, newer), ("Qwen4.5", newer, base)):
+                item["title"] = f"Feature request: support {model}{size}{suffix}"
+                assert watch.target(yes, {1: item}, {}) == 1
+                assert watch.target(no, {1: item}, {}) is None
+    item["title"] = "Support Qwen4.35B.A3.5B.MoE"
+    assert [c for c in (base, newer, moe) if watch.target(c, {1: item}, {})] == [moe]
+    for suffix in (".32B", "-32B-2507", "_32B_4bit", "-5.5B-FP8", ".32B.2507"):
+        for model, expected in (("Qwen4", base), ("Qwen4.5", newer), ("Qwen4-MoE", moe)):
+            for end in (": inference", ", KV", " (vLLM)", "?", "."):
+                item["title"] = f"Support {model}{suffix}{end}"
+                hits = [c for c in (base, newer, moe) if watch.target(c, {1: item}, {})]
+                assert hits == [expected]
+    for sep in ("-", " ", "_"):
+        for size in ("32B", "5.5B", "35B-A3B"):
+            for quant in ("", "4bit", "4-bit", "4 bit", "4_bit", "FP8", "INT4", "2507"):
+                for parts in (("Qwen4", size, quant, "MoE"), ("Qwen4", "MoE", size, quant)):
+                    item["title"] = "Feature request: support " + sep.join(filter(None, parts))
+                    assert watch.target(moe, {1: item}, {}) == 1
+                    assert watch.target(base, {1: item}, {}) is None
+                    assert watch.target(newer, {1: item}, {}) is None
+
+
+def test_only_fresh_patch_release_is_offered_once(tracker, monkeypatch, tmp_path):
+    api, _ = tracker
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(watch, "engine_plan", lambda *_: ["Check bounds"])
+    change = watch.Change("engine:vllm:v0.35.1", "vLLM patch", "v0.35.1", "v0.35.1")
+    for publish in (False, True, True):
+        watch.sync(SETTINGS, [change], publish)
+    assert output.read_text() == "target=vllm:v0.35.1:1\n"
+    assert len(api.writes) == 2
+
+
+def test_only_small_complete_engine_diffs_reach_codex(monkeypatch):
+    file = dict(filename="vllm/v1/core/block_pool.py", status="modified", changes=8, patch="-a\n+b")
+    monkeypatch.setattr(draft, "gh", lambda *_: dict(status="ahead", files=[file]))
+    assert draft.small_diff("vllm", "0.35.0", "v0.35.1") == {file["filename"]: file["patch"]}
+    assert draft.small_diff("vllm", "0.35.0", "v0.36.0") is None
+    for bad in (dict(changes=121), dict(filename="setup.py"), dict(patch=None), dict(status="renamed")):
+        original = file.copy()
+        file.update(bad)
+        assert draft.small_diff("vllm", "0.35.0", "v0.35.1") is None
+        file.update(original)
+
+
+def test_draft_scope_and_cpu_verification(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    adapter = Path("kvcached/integration/vllm/adapter.py")
+    test = Path("tests/test_vllm_adapter.py")
+    manifest = Path("tests/manifests/cpu.txt")
+    for path in (adapter, test, manifest):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    adapter.write_text("def count(): return 1\n")
+    test.write_text("def test_count(): assert True\n")
+    manifest.write_text(test.as_posix() + "\n")
+    edit = dict(path=adapter.as_posix(), before="return 1", after="return 2")
+    check = dict(path=test.as_posix(), before="assert True",
+                 after="from kvcached.integration.vllm.adapter import count; assert count() == 2")
+    for bad in ([edit], [check], [dict(edit, path=".github/workflows/run.yml"), check],
+                [dict(edit, before="wrong"), check], [dict(edit, after="pass\n" * 81), check]):
+        with pytest.raises(ValueError):
+            draft.candidate("vllm", json.dumps(dict(edits=bad)))
+    changes = draft.candidate("vllm", json.dumps(dict(edits=[edit, check])))
+    assert "return 1" in adapter.read_text()
+    with pytest.raises(ValueError, match="did not expose"):
+        draft.verify({**changes, test.as_posix(): test.read_text() + "# unrelated\n"})
+    assert "return 1" in adapter.read_text()
+    draft.verify(changes)
+    assert "return 2" in adapter.read_text()
+
+
+def test_publisher_only_creates_fresh_draft_on_tested_base(monkeypatch):
+    writes = []
+    head = {"sha": "stale"}
+    refs = [{"ref": "refs/heads/bot/compat-vllm-v0.35.10"}]
+
+    def api(path, method="GET", **data):
+        if method == "POST":
+            writes.append((path, data))
+            if path.endswith("/refs"):
+                refs.append({"ref": data["ref"]})
+            return {"sha": "new"}
+        if "/git/ref/" in path:
+            return {"object": head}
+        if "/issues/" in path:
+            return {"state": "open"}
+        if "/git/commits/" in path:
+            return {"tree": {"sha": "tree"}}
+        if "/pulls?" in path:
+            return []
+        return refs
+
+    monkeypatch.setenv("GITHUB_REF_NAME", "main")
+    monkeypatch.setenv("GITHUB_SHA", "base")
+    monkeypatch.setattr(draft, "gh", api)
+    args = ("vllm", "v0.35.1", "123", {"kvcached/integration/vllm/patches.py": "pass\n"})
+    with pytest.raises(ValueError, match="Base changed"):
+        draft.publish(*args)
+    assert not writes
+    head["sha"] = "base"
+    draft.publish(*args)
+    draft.publish(*args)
+    assert len(writes) == 4
+    assert writes[-1][0].endswith("/pulls")
+    assert writes[-1][1]["draft"] and writes[-1][1]["base"] == "main"
+    assert "#123" in writes[-1][1]["body"]

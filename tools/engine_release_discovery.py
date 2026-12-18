@@ -115,7 +115,7 @@ def models(family, source):
         ref = f"https://huggingface.co/{model}/blob/{sha}/config.json"
         label = re.sub(r"(?<=[a-z])(?=\d)", "_", kind)
         pattern = r"(?<![a-z0-9])" + r"[ ._-]*".join(label.split("_")) + r"(?![a-z0-9_])"
-        pattern += r"(?![ .-]*(?:moe|exp|vl|next|lite|dense|omni|assistant|unified)\b|[.]\d)"
+        pattern += r"(?! *(?:moe|exp|vl|next|lite|dense|omni|assistant|unified)\b| +\d)"
         yield Change(f"model:{family.lower()}:{kind}",
                      f"Feature request: elastic KV support for {family} ({kind})",
                      f"[{model}]({ref}) declares `{arch}` (`{kind}`).", pattern)
@@ -230,6 +230,17 @@ def request_body(key, evidence):
             "Keep implementation progress in the checklist comment below.")
 
 
+def architecture_title(title):
+    """Keep architecture tokens in order, independent of checkpoint annotations."""
+    title = re.sub(r"[_-]+", " ", title.lower())
+    # Attached dots belong to versions (Qwen4.5.32B). A decimal parameter
+    # count starts a separate field (Qwen4-5.5B). Keep punctuation as a boundary.
+    title = re.sub(r"\b(?:a|(?<!\.))\d+\.\d+[bmt]\b", " ", title)
+    title = re.sub(r"\b(?:a?\d+[bmt]|\d+\s*bits?|(?:bf|fp|int|w)\d+(?:a\d+)?"
+                   r"|\d{4,8}|\d+k|awq|gptq|gguf|quantized|quantization)\b", " ", title)
+    return re.sub(r"[ .]+", " ", title)
+
+
 def target(change, issues, trackers):
     """Respect maintainer routing and previous decisions, including closed requests."""
     marker = f"<!-- kvcached:request:{change.key} -->"
@@ -241,10 +252,16 @@ def target(change, issues, trackers):
         if number not in issues:
             raise ValueError(f"Missing issue #{number} for {change.key}")
         return number
+
+    def matches_title(title):
+        if change.key.startswith("model:"):
+            title = architecture_title(title)
+        return re.search(change.match, title, re.I)
+
     matches = [i["number"] for i in issues.values()
                if i["user"]["login"] != BOT
                and re.search(r"feature request|support|compatibility", i["title"], re.I)
-               and re.search(change.match, i["title"], re.I)]
+               and matches_title(i["title"])]
     if len(matches) > 1:
         raise ValueError(f"Set trackers[{change.key}] to choose from {matches}")
     return matches[0] if matches else None
@@ -258,6 +275,7 @@ def sync(settings, changes, publish):
               if "pull_request" not in i}
     groups: dict[int | str, dict[str, Change]] = defaultdict(dict)
     errors = []
+    draft = None
     for change in changes:
         try:
             number = target(change, issues, settings["trackers"])
@@ -279,10 +297,10 @@ def sync(settings, changes, publish):
                 raise ValueError(f"Multiple tracking comments on #{number}")
             comment = plans[0] if plans else None
         previous = comment["body"] if comment else PLAN + "\n## Implementation checklist"
-        additions = [checklist(c, settings) for c in batch.values()
-                     if f"<!-- kvcached:event:{c.key} -->" not in previous]
-        if not additions:
+        missing = [c for c in batch.values() if f"<!-- kvcached:event:{c.key} -->" not in previous]
+        if not missing:
             continue
+        additions = [checklist(c, settings) for c in missing]
         updated = "\n\n".join([previous, *additions])
         if len(updated) > 65000:
             raise ValueError(f"Tracking comment for {key} needs splitting")
@@ -302,6 +320,14 @@ def sync(settings, changes, publish):
         else:
             gh(f"{ISSUES}/{number}/comments", method="POST", body=updated)
         print(f"Tracked {len(additions)} change(s) on #{number}")
+        for item in missing:
+            if item.key.startswith("engine:") and draft is None:
+                _, engine, tag = item.key.split(":")
+                if version(tag)[:2] == version(settings["engines"][engine])[:2]:
+                    draft = f"{engine}:{tag}:{number}"
+    if draft and os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"target={draft}", file=output)
     if errors:
         raise ValueError("\n".join(errors))
 
