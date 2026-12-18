@@ -38,12 +38,6 @@ class FakeTensor:
     def cpu(self):
         return self
 
-    def detach(self):
-        return self
-
-    def to(self, *, device, non_blocking):
-        return self
-
     def numpy(self):
         return self
 
@@ -212,8 +206,9 @@ def alloc_mod(monkeypatch, request):
     base = FakeLegacyBase if request.param == "legacy" else FakeModernBase
     module: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     module.BaseTokenToKVPoolAllocator = base
-    module.alloc_extend_kernel = _FakeKernel()
-    module.alloc_decode_kernel = _FakeKernel()
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_FakeKernel(), alloc_decode_kernel=_FakeKernel())
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
 
     patch = ElasticAllocatorPatch()
     assert patch.inject_elastic_allocator(module) is True
@@ -263,6 +258,28 @@ def test_token_free_still_works_outside_group(alloc_mod):
     allocator.free(FakeTensor([7, 8]))
 
     assert manager.free_calls == [[7, 8]]
+
+
+@pytest.mark.parametrize("size, copy_first", [(4096, True), (4097, False)])
+def test_paged_free_reduces_on_expected_device(alloc_mod, monkeypatch, size, copy_first):
+    allocator = _make_paged_allocator(alloc_mod)
+    indices = FakeTensor([12, 4, 13] + [4] * (size - 3))
+    copies = []
+
+    def copy_to_cpu():
+        copies.append(size)
+        return indices
+
+    monkeypatch.setattr(indices, "cpu", copy_to_cpu)
+    credits = []
+    monkeypatch.setattr("kvcached.integration.sglang.patches._sglang_budget_move",
+                        lambda manager, count: credits.append(count))
+
+    allocator.free(indices)
+
+    assert copies == ([size] if copy_first else [])
+    assert allocator.kvcached_allocator.free_calls == [[1, 3]]
+    assert credits == [2]
 
 
 def test_paged_free_page_ids_releases_exact_page_ids(alloc_mod):
@@ -349,8 +366,9 @@ def test_modern_group_defers_a_copy_of_the_tensor(
 
     module: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     module.BaseTokenToKVPoolAllocator = FakeModernBase
-    module.alloc_extend_kernel = _FakeKernel()
-    module.alloc_decode_kernel = _FakeKernel()
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_FakeKernel(), alloc_decode_kernel=_FakeKernel())
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
     patch = ElasticAllocatorPatch()
     assert patch.inject_elastic_paged_allocator(module) is True
 

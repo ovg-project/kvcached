@@ -5,7 +5,7 @@ import asyncio
 import math
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 import aiohttp
 from traffic_monitor import TrafficMonitor
@@ -26,15 +26,21 @@ class SleepConfig:
     check_interval_seconds: int = 60  # Check every minute
     auto_sleep_enabled: bool = False  # Whether to automatically put models to sleep
     wakeup_on_request: bool = True  # Whether to automatically wake models on request
-    min_sleep_duration: int = 60  # Minimum time to keep model asleep (seconds)
+    min_sleep_duration: int = 60  # Minimum awake time before auto-sleep reconsiders
+    # How long request traffic must leave an operator-slept model alone.
+    # None means "reuse min_sleep_duration".
+    manual_sleep_hold_seconds: Optional[int] = None
     vllm_sleep_mode: str = "abort"
     vllm_sleep_timeout_seconds: float = 30
+    # Return the PyTorch allocator cache of awake vLLM models once they have
+    # been idle this long (issue #713). Off by default: if a neighbor takes
+    # the memory, the model's next burst can fail to allocate.
+    idle_empty_cache_enabled: bool = False
+    idle_empty_cache_seconds: float = 30
     vllm_models_config: Dict[str, Dict[
         str,
         str]] = None  # model_name -> {"host": "localhost", "port": "8000"}
-    sglang_models_config: Dict[str, Dict[
-        str,
-        str]] = None  # model_name -> {"host": "localhost", "port": "8000"} for memory occupation control and full model recovery
+    sglang_models_config: Dict[str, Dict[str, Any]] = None
 
     def __post_init__(self):
         """Initialize default model configs if None"""
@@ -43,6 +49,11 @@ class SleepConfig:
         if (not math.isfinite(self.vllm_sleep_timeout_seconds)
                 or self.vllm_sleep_timeout_seconds <= 0):
             raise ValueError("vllm_sleep_timeout_seconds must be finite and positive")
+        if not isinstance(self.idle_empty_cache_enabled, bool):
+            raise ValueError("idle_empty_cache_enabled must be a boolean")
+        if (not math.isfinite(self.idle_empty_cache_seconds)
+                or self.idle_empty_cache_seconds <= 0):
+            raise ValueError("idle_empty_cache_seconds must be finite and positive")
         if self.vllm_models_config is None:
             self.vllm_models_config = {}
         if self.sglang_models_config is None:
@@ -59,11 +70,17 @@ class SleepManager:
         self.traffic_monitor = traffic_monitor  # Injected dependency
         self.sleeping_models: Dict[str, float] = {
         }  # model_name -> sleep_start_time
+        self._last_wakeup: Dict[str, float] = {
+        }  # model_name -> wake_up time
         self.manual_sleep_models: Set[str] = set(
         )  # Models manually put to sleep
         self._model_locks: Dict[str, asyncio.Lock] = {}
+        self._sleep_transitions: Set[str] = set()
         self._running = False
         self._monitor_task: Optional[asyncio.Task] = None
+        self._empty_cache_task: Optional[asyncio.Task] = None
+        # model_name -> last_activity_time of the idle period already handled
+        self._cache_emptied_for: Dict[str, float] = {}
         # Initialize default vLLM models config if not provided
         if self.config.vllm_models_config is None:
             self.config.vllm_models_config = {}
@@ -77,19 +94,23 @@ class SleepManager:
         if self.config.auto_sleep_enabled:
             self._monitor_task = asyncio.create_task(
                 self._monitor_idle_models())
+        if self.config.idle_empty_cache_enabled:
+            self._empty_cache_task = asyncio.create_task(
+                self._monitor_idle_cache())
         logger.info(
-            f"Sleep manager started (auto_sleep: {self.config.auto_sleep_enabled})"
-        )
+            f"Sleep manager started (auto_sleep: {self.config.auto_sleep_enabled}, "
+            f"idle_empty_cache: {self.config.idle_empty_cache_enabled})")
 
     async def stop(self):
         """Stop the sleep manager"""
         self._running = False
-        if self._monitor_task:
-            self._monitor_task.cancel()
-            try:
-                await self._monitor_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._monitor_task, self._empty_cache_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         logger.info("Sleep manager stopped")
 
     async def put_model_to_sleep(self,
@@ -114,77 +135,112 @@ class SleepManager:
             logger.info(f"Model {model_name} is already sleeping")
             return False
 
+        self._sleep_transitions.add(model_name)
         try:
-            # Use vLLM Python API to put model to sleep
-            if model_name in self.config.vllm_models_config:
-                model_config = self.config.vllm_models_config[model_name]
-                host = model_config.get("host", "localhost")
-                port = model_config.get("port", "8000")
-
-                success = await self._call_vllm_sleep_api(host, port, level=1)
-                if not success:
-                    logger.error(
-                        f"Failed to call vLLM sleep API for model {model_name}"
-                    )
+            # The candidate list is stale by now: auto-sleep must never abort
+            # traffic, manual sleep is the operator's call.
+            stats = (self.traffic_monitor.get_model_stats(model_name)
+                     if self.traffic_monitor is not None else None)
+            if stats is not None:
+                if manual:
+                    if stats.is_busy():
+                        logger.warning(
+                            f"Model {model_name} has {stats.inflight_requests} "
+                            f"in-flight request(s); manual sleep will abort them")
+                elif not stats.is_idle(self.config.idle_threshold_seconds):
+                    logger.info(f"Model {model_name} became busy or is no "
+                                f"longer idle; skipping auto-sleep")
                     return False
-            # Use SGLang Python API to release memory occupation
-            elif model_name in self.config.sglang_models_config:
-                model_config = self.config.sglang_models_config[model_name]
-                host = model_config.get("host", "localhost")
-                port = model_config.get("port", "8000")
 
-                success = await self._call_sglang_release_api(host, port)
-                if not success:
-                    logger.error(
-                        f"Failed to call SGLang release API for model {model_name}"
-                    )
+            if not manual:
+                cooldown = self._auto_sleep_cooldown(model_name)
+                if cooldown > 0:
+                    logger.info(f"Model {model_name} was woken recently; "
+                                f"keeping it awake for another "
+                                f"{cooldown:.0f}s")
                     return False
-            else:
-                logger.warning(
-                    f"No vLLM or SGLang configuration found for model {model_name}, using fallback behavior"
-                )
 
-            self.sleeping_models[model_name] = time.time()
-            if manual:
-                self.manual_sleep_models.add(model_name)
+            try:
+                # Use vLLM Python API to put model to sleep
+                if model_name in self.config.vllm_models_config:
+                    model_config = self.config.vllm_models_config[model_name]
+                    host = model_config.get("host", "localhost")
+                    port = model_config.get("port", "8000")
 
-            logger.info(f"Put model {model_name} to sleep (manual: {manual})")
-            return True
+                    success = await self._call_vllm_sleep_api(host, port, level=1)
+                    if not success:
+                        logger.error(
+                            f"Failed to call vLLM sleep API for model {model_name}"
+                        )
+                        return False
+                # Use SGLang Python API to release memory occupation
+                elif model_name in self.config.sglang_models_config:
+                    model_config = self.config.sglang_models_config[model_name]
+                    host = model_config.get("host", "localhost")
+                    port = model_config.get("port", "8000")
 
-        except Exception as e:
-            logger.error(f"Failed to put model {model_name} to sleep: {e}")
-            return False
+                    success = await self._call_sglang_release_api(host, port)
+                    if not success:
+                        logger.error(
+                            f"Failed to call SGLang release API for model {model_name}"
+                        )
+                        return False
+                else:
+                    logger.warning(
+                        f"No vLLM or SGLang configuration found for model {model_name}, using fallback behavior"
+                    )
 
-    async def wakeup_model(self, model_name: str) -> bool:
+                self.sleeping_models[model_name] = time.time()
+                if manual:
+                    self.manual_sleep_models.add(model_name)
+
+                logger.info(f"Put model {model_name} to sleep (manual: {manual})")
+                return True
+
+            except Exception as e:
+                logger.error(f"Failed to put model {model_name} to sleep: {e}")
+                return False
+        finally:
+            self._sleep_transitions.discard(model_name)
+
+    async def wakeup_model(self,
+                           model_name: str,
+                           *,
+                           respect_manual_hold: bool = False) -> bool:
         """
         Wake up a sleeping model
 
         Args:
             model_name: Name of the model to wake up
+            respect_manual_hold: Refuse while an operator-initiated sleep is
+                still inside its hold window. Only the request path sets this;
+                an explicit wake-up always overrides the hold.
 
         Returns:
             True if model was woken up, False if not sleeping or error
         """
         async with self._model_locks.setdefault(model_name, asyncio.Lock()):
-            return await self._wakeup_model(model_name)
+            return await self._wakeup_model(
+                model_name, respect_manual_hold=respect_manual_hold)
 
-    async def _wakeup_model(self, model_name: str) -> bool:
+    async def _wakeup_model(self,
+                            model_name: str,
+                            *,
+                            respect_manual_hold: bool) -> bool:
         if model_name not in self.sleeping_models:
             logger.info(f"Model {model_name} is not sleeping")
             return False
 
+        # Under the lock, so a sleep that was still in flight when the request
+        # arrived has recorded whether the operator asked for it.
+        if respect_manual_hold and self.manual_sleep_remaining(model_name) > 0:
+            logger.info(f"Model {model_name} is in an operator-initiated sleep "
+                        f"window; refusing request-driven wake-up")
+            return False
+
         try:
-            # Check minimum sleep duration
             sleep_start_time = self.sleeping_models[model_name]
             sleep_duration = time.time() - sleep_start_time
-            logger.info(
-                f"Model {model_name} has only been sleeping for {sleep_duration:.1f}s, "
-                f"minimum is {self.config.min_sleep_duration}s")
-            if sleep_duration < self.config.min_sleep_duration:
-                logger.info(
-                    f"Model {model_name} has only been sleeping for {sleep_duration:.1f}s, "
-                    f"minimum is {self.config.min_sleep_duration}s")
-                return False
 
             # Use vLLM Python API to wake up the model
             if model_name in self.config.vllm_models_config:
@@ -211,14 +267,15 @@ class SleepManager:
                     )
                     return False
 
-                # Step 2: Perform full model recovery (load new weights, update, cleanup)
-                recovery_success = await self._perform_sglang_model_recovery(
-                    model_name, model_config)
-                if not recovery_success:
-                    logger.error(
-                        f"Failed to perform full model recovery for SGLang model {model_name}"
-                    )
-                    return False
+                # CPU-backed weights are restored by resume itself.
+                if model_config.get("weights_cpu_backup") is not True:
+                    recovery_success = await self._perform_sglang_model_recovery(
+                        model_name, model_config)
+                    if not recovery_success:
+                        logger.error(
+                            f"Failed to perform full model recovery for SGLang model {model_name}"
+                        )
+                        return False
             else:
                 logger.warning(
                     f"No vLLM or SGLang configuration found for model {model_name}, using fallback behavior"
@@ -226,6 +283,7 @@ class SleepManager:
 
             del self.sleeping_models[model_name]
             self.manual_sleep_models.discard(model_name)
+            self._last_wakeup[model_name] = time.time()
 
             logger.info(
                 f"Woke up model {model_name} after {sleep_duration:.1f}s of sleep"
@@ -240,6 +298,11 @@ class SleepManager:
         """Check if a model is currently sleeping"""
         return model_name in self.sleeping_models
 
+    def is_model_sleeping_or_transitioning(self, model_name: str) -> bool:
+        """Whether a request must go through the wake path for this model."""
+        return (model_name in self.sleeping_models
+                or model_name in self._sleep_transitions)
+
     def get_sleeping_models(self) -> Dict[str, Dict]:
         """Get information about all sleeping models"""
         current_time = time.time()
@@ -252,6 +315,14 @@ class SleepManager:
             for model_name, sleep_start_time in self.sleeping_models.items()
         }
 
+    def _auto_sleep_cooldown(self, model_name: str) -> float:
+        """Seconds this model must stay awake before auto-sleep may run again."""
+        woke_at = self._last_wakeup.get(model_name)
+        if woke_at is None:
+            return 0.0
+        return max(0.0,
+                   self.config.min_sleep_duration - (time.time() - woke_at))
+
     def get_sleep_candidates(self) -> List[str]:
         """Get models that are candidates for sleep mode based on activity"""
         if self.traffic_monitor is None:
@@ -261,10 +332,25 @@ class SleepManager:
             return []
         idle_models = self.traffic_monitor.get_idle_models(
             self.config.idle_threshold_seconds)
-        # Filter out already sleeping models
-        return [
-            model for model in idle_models if model not in self.sleeping_models
-        ]
+        candidates = []
+        for model in idle_models:
+            if model in self.sleeping_models or model in self._sleep_transitions:
+                continue
+            cooldown = self._auto_sleep_cooldown(model)
+            if cooldown > 0:
+                logger.debug(f"Model {model} was woken recently; auto-sleep "
+                             f"waits another {cooldown:.0f}s")
+                continue
+            stats = self.traffic_monitor.get_model_stats(model)
+            # A sleep call kills running requests; unknown state fails closed.
+            if stats is None or stats.is_busy():
+                logger.debug(
+                    f"Model {model} is not a sleep candidate "
+                    f"(in-flight: "
+                    f"{'unknown' if stats is None else stats.inflight_requests})")
+                continue
+            candidates.append(model)
+        return candidates
 
     async def _monitor_idle_models(self):
         """Background task to automatically put idle models to sleep"""
@@ -294,6 +380,91 @@ class SleepManager:
                 logger.error(f"Error in sleep monitor: {e}")
                 await asyncio.sleep(30)  # Wait before retrying
 
+    def get_empty_cache_candidates(self) -> List[str]:
+        """Awake vLLM models idle long enough whose cache this idle period
+        has not emptied yet."""
+        if self.traffic_monitor is None:
+            return []
+        candidates = []
+        for model_name in self.config.vllm_models_config:
+            if self.is_model_sleeping_or_transitioning(model_name):
+                continue
+            stats = self.traffic_monitor.get_model_stats(model_name)
+            # No routed traffic yet means no burst cache to return.
+            if stats is None or stats.last_activity_time == 0:
+                continue
+            if not stats.is_idle(self.config.idle_empty_cache_seconds):
+                continue
+            if self._cache_emptied_for.get(
+                    model_name) == stats.last_activity_time:
+                continue
+            candidates.append(model_name)
+        return candidates
+
+    async def empty_idle_model_cache(self, model_name: str) -> bool:
+        """Ask an idle vLLM model to return its PyTorch allocator cache.
+
+        Runs once per idle period: new traffic moves last_activity_time and
+        makes the model a candidate again. A failed call is not retried until
+        then, so a model without the kvcached worker patch logs one error per
+        idle period instead of one per check.
+        """
+        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+            if self.is_model_sleeping(model_name):
+                return False
+            stats = (self.traffic_monitor.get_model_stats(model_name)
+                     if self.traffic_monitor is not None else None)
+            if stats is None or not stats.is_idle(
+                    self.config.idle_empty_cache_seconds):
+                return False
+            self._cache_emptied_for[model_name] = stats.last_activity_time
+
+            model_config = self.config.vllm_models_config[model_name]
+            results = await self._call_vllm_empty_cache_api(
+                model_config.get("host", "localhost"),
+                model_config.get("port", "8000"))
+            if results is None:
+                return False
+            freed = sum(
+                r.get("reserved_before_bytes", 0) -
+                r.get("reserved_after_bytes", 0) for r in results
+                if isinstance(r, dict))
+            logger.info(f"Emptied the PyTorch cache of idle model "
+                        f"{model_name}: returned {freed / 2**30:.2f} GiB "
+                        f"across {len(results)} worker(s)")
+            return True
+
+    async def _monitor_idle_cache(self):
+        """Background task that empties the cache of idle vLLM models."""
+        interval = min(self.config.idle_empty_cache_seconds, 5.0)
+        while self._running:
+            try:
+                await asyncio.sleep(interval)
+                for model_name in self.get_empty_cache_candidates():
+                    await self.empty_idle_model_cache(model_name)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in idle cache monitor: {e}")
+
+    def manual_sleep_remaining(self, model_name: str) -> float:
+        """Seconds request traffic must still leave this model asleep.
+
+        Only operator-initiated sleeps are held; a model the idle monitor put
+        to sleep is woken immediately, otherwise the request that woke it sees
+        a 503. Callers must hold the model's lock, because the flag this reads
+        is written at the end of a sleep transition.
+        """
+        if model_name not in self.manual_sleep_models:
+            return 0.0
+        sleep_start_time = self.sleeping_models.get(model_name)
+        if sleep_start_time is None:
+            return 0.0
+        hold = self.config.manual_sleep_hold_seconds
+        if hold is None:
+            hold = self.config.min_sleep_duration
+        return max(0.0, hold - (time.time() - sleep_start_time))
+
     async def handle_model_wakeup_on_request(self, model_name: str) -> bool:
         """
         Handle wake-up request when a request comes for a sleeping model
@@ -307,14 +478,13 @@ class SleepManager:
         if not self.config.wakeup_on_request:
             return False
 
-        if model_name not in self.sleeping_models:
-            return True  # Already awake
-
+        # An operator-initiated sleep is not undone by inference traffic.
         logger.info(
             f"Incoming request for sleeping model {model_name}, attempting to wake up"
         )
-        success = await self.wakeup_model(model_name)
-        # Another request may have woken the model while we waited for its lock.
+        # The hold is enforced under the model lock, where an in-flight sleep
+        # has already recorded itself.
+        success = await self.wakeup_model(model_name, respect_manual_hold=True)
         return success or model_name not in self.sleeping_models
 
     def update_config(self, **kwargs):
@@ -358,6 +528,32 @@ class SleepManager:
         except Exception as e:
             logger.error(f"Error calling vLLM sleep API at {url}: {e}")
             return False
+
+    async def _call_vllm_empty_cache_api(self, host: str,
+                                         port: str) -> Optional[List]:
+        """Run Worker.kvcached_empty_cache on every worker of a vLLM model.
+
+        The method is added by kvcached's vLLM autopatch. /collective_rpc,
+        like /sleep, needs VLLM_SERVER_DEV_MODE=1. Returns one result per
+        worker, or None on failure.
+        """
+        url = f"http://{host}:{port}/collective_rpc"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                        url,
+                        json={"method": "kvcached_empty_cache"},
+                        timeout=aiohttp.ClientTimeout(total=30)) as response:
+                    if response.status != 200:
+                        logger.error(
+                            f"vLLM collective_rpc returned status {response.status}: {await response.text()}"
+                        )
+                        return None
+                    body = await response.json()
+                    return body.get("results", [])
+        except Exception as e:
+            logger.error(f"Error calling vLLM collective_rpc at {url}: {e}")
+            return None
 
     async def _call_vllm_wakeup_api(self, host: str, port: str) -> bool:
         """Call vLLM's wake_up API endpoint"""
@@ -508,11 +704,13 @@ class SleepManager:
     def add_sglang_model(self,
                          model_name: str,
                          host: str = "localhost",
-                         port: str = "8000"):
-        """Add a SGLang model configuration for memory occupation control and full model recovery"""
+                         port: str = "8000",
+                         *, weights_cpu_backup: bool = False):
+        """Register a model; set weights_cpu_backup only if enabled in SGLang."""
         self.config.sglang_models_config[model_name] = {
             "host": host,
-            "port": port
+            "port": port,
+            "weights_cpu_backup": weights_cpu_backup,
         }
         logger.info(
             f"Added SGLang model configuration for memory control and recovery: {model_name} at {host}:{port}"
@@ -530,12 +728,12 @@ class SleepManager:
                 f"No SGLang memory control and recovery configuration found for model {model_name}"
             )
 
-    def get_sglang_models(self) -> Dict[str, Dict[str, str]]:
+    def get_sglang_models(self) -> Dict[str, Dict[str, Any]]:
         """Get all configured SGLang models"""
         return self.config.sglang_models_config.copy()
 
     async def _perform_sglang_model_recovery(
-            self, model_name: str, model_config: Dict[str, str]) -> bool:
+            self, model_name: str, model_config: Dict[str, Any]) -> bool:
         """
         Perform complete model recovery for SGLang models after resume_memory_occupation
 
