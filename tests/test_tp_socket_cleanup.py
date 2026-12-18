@@ -494,6 +494,63 @@ def test_disconnected_error_reply_does_not_kill_listener(socket_root, monkeypatc
     assert tp_ipc_util.stop_worker_listener_threads() is True
 
 
+@pytest.mark.parametrize("outcome", ["success", "lost", "rejected", "failed"])
+def test_single_worker_map_records_outcome_before_reply(socket_root, monkeypatch, outcome):
+    from kvcached.errors import StateConsistencyError
+
+    ipc = tp_ipc_util
+    prepare = mock.Mock(return_value={"success": outcome != "rejected"})
+    commit = mock.Mock(return_value={"success": True})
+    if outcome == "failed":
+        commit.side_effect = RuntimeError("native commit failed")
+    monkeypatch.setattr(ipc.vmm_ops, "prepare_map_to_kv_tensors", prepare, raising=False)
+    monkeypatch.setattr(ipc.vmm_ops, "commit_prepared_map", commit, raising=False)
+    send = ipc.send_msg
+    replies = []
+
+    def respond(conn, reply):
+        replies.append(reply["status"])
+        if outcome in ("lost", "failed") and len(replies) == 1:
+            return  # Close the socket without returning the result.
+        send(conn, reply)
+
+    monkeypatch.setattr(ipc, "send_msg", respond)
+    ipc.start_worker_listener_thread(0)
+    if outcome == "failed":
+        with pytest.raises(StateConsistencyError, match="unknown"):
+            ipc.broadcast_map_to_kv_tensors(1, [0], group_id=7)
+    elif outcome == "rejected":
+        with pytest.raises(RuntimeError, match="rejected") as error:
+            ipc.broadcast_map_to_kv_tensors(1, [0], group_id=7)
+        assert not isinstance(error.value, StateConsistencyError)
+    else:
+        ipc.broadcast_map_to_kv_tensors(1, [0], group_id=7)
+    prepare.assert_called_once_with(mock.ANY, [0], group_id=7)
+    if outcome == "rejected":
+        commit.assert_not_called()
+    else:
+        commit.assert_called_once_with(prepare.call_args.args[0], group_id=7)
+    assert replies == {"success": ["committed"], "lost": ["committed", "committed"],
+                       "failed": ["error", "error"], "rejected": ["rejected"]}[outcome]
+
+
+@pytest.mark.parametrize("stop_first", [False, True])
+def test_listener_cannot_forget_a_native_reservation(socket_root, monkeypatch, stop_first):
+    from kvcached.errors import StateConsistencyError
+
+    ipc = tp_ipc_util
+    monkeypatch.setattr(ipc.vmm_ops, "prepare_map_to_kv_tensors",
+                        lambda *a, **kw: {"success": True}, raising=False)
+    ipc.start_worker_listener_thread(0)
+    reply = _ask(ipc.get_worker_socket_path(0), {
+        "cmd": "prepare_map_to_kv_tensors", "transaction_id": "pending", "offsets": [0]})
+    assert reply["status"] == "reserved"
+    if stop_first:
+        assert ipc.stop_worker_listener_threads()
+    with pytest.raises(StateConsistencyError, match="IPC listener"):
+        ipc.start_worker_listener_thread(0)
+
+
 def test_worker_shutdown_stops_the_listener(monkeypatch):
     from kvcached.integration.vllm import patches
 

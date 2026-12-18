@@ -13,16 +13,17 @@ independently contiguous K/V rows: the copy kernel
 (``kernels/ops/kvcache/cache_move.py``) uses one scalar per buffer as both
 the token-address pitch and the bytes to copy, and PD transfer walks pages
 at ``ptr + page * item_len``. The default elastic layout interleaves all
-layers and K/V within each token row, so those paths are gated on actual
-view contiguity. SGLang 0.5.13 renamed the MLA sparse-attention attributes
-from ``use_nsa``/``nsa_kv_cache_store_fp8`` to
+layers and K/V within each token row, so PD transfer is refused there and
+the copy kernel gets one whole-row buffer instead of per-layer tables.
+SGLang 0.5.13 renamed the MLA sparse-attention attributes from
+``use_nsa``/``nsa_kv_cache_store_fp8`` to
 ``use_dsa``/``dsa_kv_cache_store_fp8``, and inherited write paths read the
 new spelling on every call.
 """
 
 import sys
 import types
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import pytest
 import torch
@@ -73,9 +74,16 @@ def _reference_move(k_buffers, v_buffers, tgt_loc, src_loc):
     return k_out, v_out
 
 
+# Pool events in order: ("launch", num_locs_upper) per copy-kernel launch,
+# "synchronize" per stream sync, "manager" when the kvcached manager is
+# created.
+_EVENTS: List[Any] = []
+
+
 def _make_elastic_env(monkeypatch, interleaved):
     """Stub the kvcached interfaces module and allow cpu-device pools."""
     calls: Dict[str, Any] = {}
+    _EVENTS.clear()
     stub: Any = types.ModuleType("kvcached.integration.sglang.interfaces")
 
     def init_kvcached(**kwargs):
@@ -117,6 +125,7 @@ def _make_elastic_env(monkeypatch, interleaved):
 
     def get_kv_cache_manager(*args, **kwargs):
         calls["get_kv_cache_manager"] = (args, kwargs)
+        _EVENTS.append("manager")
         return object()
 
     stub.init_kvcached = init_kvcached
@@ -135,6 +144,9 @@ def _make_elastic_env(monkeypatch, interleaved):
     monkeypatch.setattr(
         patches, "_is_supported_gpu_device", lambda device: True
     )
+    stream = types.SimpleNamespace(
+        synchronize=lambda: _EVENTS.append("synchronize"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     return calls
 
 
@@ -264,6 +276,7 @@ class SeamMHATokenToKVPool:
             "num_locs_upper": 128 if bytes_per_tile >= 512 else 256,
         }
         self.native_warmup_calls += 1
+        _EVENTS.append(("launch", self._kv_copy_config["num_locs_upper"]))
         dummy = torch.zeros(1, dtype=torch.int64)
         _emulate_copy_all_layer_kv_cache(
             [*self.k_buffer, *self.v_buffer], self.data_ptrs,
@@ -288,6 +301,12 @@ class SeamMHATokenToKVPool:
             "KV copy not initialized. Set enable_kv_cache_copy=True "
             "in __init__")
         self.native_kernel_moves += 1
+        # Same chunking as native: one launch per num_locs_upper locations,
+        # each specialized on the next power of two.
+        cap = self._kv_copy_config["num_locs_upper"]
+        for start in range(0, tgt_loc.numel(), cap):
+            n = min(cap, tgt_loc.numel() - start)
+            _EVENTS.append(("launch", 1 << (n - 1).bit_length()))
         _emulate_copy_all_layer_kv_cache(
             [*self.k_buffer, *self.v_buffer], self.data_ptrs,
             self.data_strides, tgt_loc, src_loc)
@@ -405,6 +424,32 @@ def _make_mha_pool(module, **kwargs):
     )
 
 
+def test_asymmetric_value_width_is_rejected_before_backing(elastic_env):
+    from kvcached.utils import KVCachedConfigError
+
+    class AsymmetricPool(SeamMHATokenToKVPool):
+        def _create_buffers(self):
+            self.v_head_dim = 2
+            super()._create_buffers()
+
+    with pytest.raises(KVCachedConfigError, match="equal K and V head dimensions"):
+        _make_mha_pool(_inject_mha(AsymmetricPool))
+    assert "alloc_kv_cache" not in elastic_env
+
+
+def test_hicache_uses_dense_kv_for_device_pointer_tables(monkeypatch, elastic_env):
+    class CurrentPool(SeamMHATokenToKVPool):
+        def _kv_tokens_per_row(self):
+            return 1
+
+    ctx = types.SimpleNamespace(get_memory=lambda: types.SimpleNamespace(enable_hierarchical_cache=True))
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", ctx)
+    pool = _make_mha_pool(_inject_mha(CurrentPool))
+    assert elastic_env["alloc_kv_cache"]["per_layer"]
+    assert elastic_env["get_kv_cache_manager"][1]["per_layer"]
+    assert pool.data_ptrs == [t.data_ptr() for t in (*pool.k_buffer, *pool.v_buffer)]
+
+
 def test_seam_layout_keeps_native_descriptor_tail(elastic_env):
     module = _inject_mha(SeamMHATokenToKVPool)
 
@@ -477,33 +522,23 @@ def test_pre_seam_layout_rejects_non_nhd_layouts(elastic_env):
 
 @pytest.mark.parametrize("pool_cls", [
     PreSeamMHATokenToKVPool, PreSeamMoveHookMHATokenToKVPool,
+    SeamMHATokenToKVPool,
 ])
 @pytest.mark.parametrize("interleaved", [False, True], ids=["per-layer", "interleaved"])
-def test_pre_seam_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved):
+def test_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved):
     _make_elastic_env(monkeypatch, interleaved)
-    copy_setup = []
-    native_warmup = pool_cls._init_kv_copy_and_warmup
-    interfaces: Any = sys.modules["kvcached.integration.sglang.interfaces"]
-    get_manager = interfaces.get_kv_cache_manager
-
-    def warmup(pool):
-        copy_setup.append("warmup")
-        native_warmup(pool)
-
-    def create_manager(*args, **kwargs):
-        copy_setup.append("manager")
-        return get_manager(*args, **kwargs)
-
-    stream = types.SimpleNamespace(synchronize=lambda: copy_setup.append("synchronize"))
-    monkeypatch.setattr(pool_cls, "_init_kv_copy_and_warmup", warmup)
-    monkeypatch.setattr(interfaces, "get_kv_cache_manager", create_manager)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     module = _inject_mha(pool_cls)
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
-    expected_setup = ["manager"] if interleaved else ["warmup", "synchronize", "manager"]
-    assert copy_setup == expected_setup
+    # The warmup copies slot 0, which the manager can remap as soon as it
+    # starts, so the stream must drain first. The interleaved warmup
+    # launches the capped tile that runtime moves use; this row would get
+    # the native 256-location tile.
+    upper = 64 if interleaved else 256
+    assert _EVENTS == [("launch", upper), "synchronize", "manager"]
+    assert pool._kv_copy_config["num_locs_upper"] == upper
+    _EVENTS.clear()
 
     buffers = [*pool.k_buffer, *pool.v_buffer]
     for layer, buf in enumerate(buffers):
@@ -516,13 +551,14 @@ def test_pre_seam_speculative_decode_moves_kv(monkeypatch, pool_cls, interleaved
 
     for buf, expected in zip(buffers, [*expected_k, *expected_v]):
         torch.testing.assert_close(buf, expected)
-    assert pool.native_warmup_calls == pool.native_kernel_moves == int(not interleaved)
+    assert _EVENTS == [("launch", 2)]
     if interleaved:
-        assert not hasattr(pool, "data_ptrs")
-        assert not hasattr(pool, "data_strides")
+        assert len(pool.data_ptrs) == 1
+        assert not hasattr(pool, "k_data_ptrs")
 
-    with pytest.raises(ValueError, match="move_kv_cache src_loc"):
-        pool.move_kv_cache(tgt[:1], torch.tensor([-1]))
+    if pool_cls is not SeamMHATokenToKVPool:
+        with pytest.raises(ValueError, match="move_kv_cache src_loc"):
+            pool.move_kv_cache(tgt[:1], torch.tensor([-1]))
 
 
 def test_native_stride_formula_corrupts_interleaved_copy():
@@ -577,22 +613,27 @@ def test_native_stride_formula_corrupts_interleaved_copy():
         assert torch.equal(view, expected)
 
 
-def test_seam_interleaved_pool_publishes_no_pointer_tables(
+def test_seam_interleaved_pool_publishes_one_row_table(
         interleaved_elastic_env):
     module = _inject_mha(SeamMHATokenToKVPool)
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
     elastic_k, elastic_v = interleaved_elastic_env["mha_buffers"]
+    big = interleaved_elastic_env["mha_backing"]
     assert pool.k_buffer is elastic_k
     assert pool.v_buffer is elastic_v
-    # The tables encode pitch == payload, which interleaved views break,
-    # so the pool must not publish them; consumers fail loudly instead.
-    for attr in ("data_ptrs", "data_strides", "k_data_ptrs", "v_data_ptrs"):
+    # One buffer whose pitch and payload are the whole
+    # (layers, 2, heads, dim) token row.
+    assert pool.data_ptrs.tolist() == [big.data_ptr()]
+    assert pool.data_strides.tolist() == [big[0].numel() * big.element_size()]
+    # HiCache reads these as per-layer regions; keep them unset.
+    for attr in ("k_data_ptrs", "v_data_ptrs"):
         assert not hasattr(pool, attr)
-    # No copy config and no kernel warmup over the bad tables.
-    assert pool._kv_copy_config is None
+    assert pool._kv_copy_config["num_locs_upper"] == 64
+    # The native warmup would launch the 256-location tile for this row.
     assert pool.native_warmup_calls == 0
+    assert _EVENTS[0] == ("launch", 64)
     # The layout-independent part of the tail still ran.
     assert pool._kv_buffer_descs == [
         tuple(t.shape) for t in (*elastic_k, *elastic_v)
@@ -612,6 +653,7 @@ def test_seam_interleaved_move_kv_cache_matches_reference(
     tgt = torch.tensor([6, 1], dtype=torch.int64)
     expected_k, expected_v = _reference_move(pool.k_buffer, pool.v_buffer,
                                              tgt, src)
+    _EVENTS.clear()
 
     pool.move_kv_cache(tgt, src)
 
@@ -621,8 +663,32 @@ def test_seam_interleaved_move_kv_cache_matches_reference(
     # Untouched token rows stayed intact (no neighbouring-byte writes).
     untouched = [t for t in range(big.shape[0]) if t not in (1, 6)]
     assert torch.equal(big[untouched], before[untouched])
-    # The kernel path over the pointer tables must not have run.
-    assert pool.native_kernel_moves == 0
+    # One kernel launch moved every layer.
+    assert _EVENTS == [("launch", 2)]
+
+
+def test_seam_unrecognized_views_refuse_kv_copy(monkeypatch):
+    calls = _make_elastic_env(monkeypatch, interleaved=True)
+    stub: Any = sys.modules["kvcached.integration.sglang.interfaces"]
+
+    def alloc_padded_rows(**kwargs):
+        # A spare (heads, dim) slot per layer breaks the dense row.
+        shape = tuple(kwargs["kvcache_shape"])
+        layers = kwargs["num_layers"]
+        big = torch.zeros((shape[0], layers, 3) + shape[1:], dtype=kwargs["dtype"])
+        calls["mha_backing"] = big
+        return ([big[:, i, 0] for i in range(layers)],
+                [big[:, i, 1] for i in range(layers)])
+
+    monkeypatch.setattr(stub, "alloc_kv_cache", alloc_padded_rows)
+    module = _inject_mha(SeamMHATokenToKVPool)
+
+    # Without speculative decoding the pool still builds, with no tables.
+    pool = _make_mha_pool(module)
+    assert not hasattr(pool, "data_ptrs")
+
+    with pytest.raises(NotImplementedError, match="cannot copy KV"):
+        _make_mha_pool(module, enable_kv_cache_copy=True)
 
 
 def test_seam_contiguous_move_keeps_native_kernel_path(elastic_env):
@@ -630,7 +696,7 @@ def test_seam_contiguous_move_keeps_native_kernel_path(elastic_env):
 
     pool = _make_mha_pool(module, enable_kv_cache_copy=True)
 
-    assert pool._kv_copy_config is not None
+    assert pool._kv_copy_config["num_locs_upper"] == 256
     assert pool.native_warmup_calls == 1
     for buf in (*pool.k_buffer, *pool.v_buffer):
         buf.copy_(torch.arange(buf.numel(),
@@ -778,6 +844,19 @@ def test_mla_pool_sets_renamed_dsa_attributes(elastic_env):
     assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 6)
 
 
+@pytest.mark.parametrize("replicated", [False, True])
+def test_mla_preserves_native_layout_options(elastic_env, replicated):
+    module = _inject_mla()
+    pool = module.ElasticMLATokenToKVPool(
+        8, 4, torch.float8_e4m3fn, 4, 2, 2, "cpu", False,
+        None, None, True, 8, dcp_replicated=replicated,
+    )
+    assert pool.use_dsa and pool.dsa_kv_cache_store_fp8
+    assert pool.kv_cache_dim == 8
+    assert pool.dcp_replicated is replicated
+    assert elastic_env["alloc_kv_cache"]["kvcache_shape"] == (12, 1, 8)
+
+
 def test_mla_interleaved_buf_infos_refused(interleaved_elastic_env):
     module = _inject_mla()
 
@@ -800,7 +879,7 @@ def test_mla_contiguous_buf_infos_stay_native(elastic_env):
 
 
 @pytest.mark.parametrize("size,page_size,logical,backing", [
-    (8192, 64, 129, 143), (16320, 64, 256, 285), (8192, 32, 257, 285),
+    (8192, 64, 129, 143), (16320, 64, 256, 256), (8192, 32, 257, 285),
 ])
 def test_mla_manager_capacity_uses_page_count(elastic_env, size, page_size, logical, backing):
     module = _inject_mla()
@@ -846,29 +925,14 @@ def test_mla_manager_never_hands_out_backing_padding_ids(
 
     manager_args, manager_kwargs = elastic_env["get_kv_cache_manager"]
     num_blocks, block_size, cell_size = manager_args[:3]
-    assert num_blocks > logical  # backing is padded for these geometries
-    block_mem_size = block_size * cell_size
-    physical_page = patches.get_page_size_for_block(
-        block_mem_size, patches.PAGE_SIZE)
-
-    # CPU mirror of the id handout: the manager maps whole physical pages
-    # and serves each page's free list, InternalPage::get_block_range
-    # excluding blocks that straddle a page boundary and the allocator
-    # clamping ids at max_block_id (csrc/page_allocator.cpp). The logical
-    # cap bounds how many ids go out, not which ones.
-    bound = manager_kwargs.get("max_block_id")
-    pages = (num_blocks * block_mem_size
-             + physical_page - 1) // physical_page
-    served: list[int] = []
-    for page_id in range(pages):
-        start = (page_id * physical_page
-                 + block_mem_size - 1) // block_mem_size
-        end = min((page_id + 1) * physical_page // block_mem_size,
-                  num_blocks)
-        if bound is not None:
-            start, end = min(start, bound), min(end, bound)
-        served.extend(range(start, end))
-    served = served[:manager_kwargs["logical_num_blocks"]]
+    assert num_blocks >= logical
+    block_bytes = block_size * cell_size
+    physical_page = patches.get_page_size_for_block(block_bytes, patches.PAGE_SIZE)
+    extent = num_blocks * block_bytes // physical_page * physical_page
+    assert extent >= logical * block_bytes
+    bound = manager_kwargs["max_block_id"]
+    served = range(min(bound, extent // block_bytes))
+    assert len(served) == logical
 
     # The native writers assert token indices below size + page_size
     # (memory_pool.py set_kv_buffer / set_mla_kv_buffer); block id b
@@ -880,7 +944,7 @@ def test_mla_manager_never_hands_out_backing_padding_ids(
 
 
 @pytest.mark.parametrize("block_mib,explicit_mb,backing", [
-    (4, None, 17), (2.5, None, 27), (4, 6, 26), (2.5, 10, 20),
+    (4, None, 17), (2.5, None, 20), (4, 6, 18), (2.5, 10, 20),
 ])
 def test_mla_capacity_uses_selected_physical_page(
         elastic_env, monkeypatch, block_mib, explicit_mb, backing):
