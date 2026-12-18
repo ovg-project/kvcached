@@ -76,6 +76,7 @@ _INTERLEAVED_PD_LAYOUT_ERROR = (
     "(KVCACHED_CONTIGUOUS_LAYOUT=false) or disable kvcached "
     "(ENABLE_KVCACHED=false) for disaggregation.")
 _INTERLEAVED_KV_COPY_MAX_LOCS = 64
+PAGED_FREE_CPU_UNIQUE_MAX_INDICES = 4096
 
 # SGLang jumped from 0.5.23 to 1.0.0. Keep the release windows separate so
 # intermediate source builds never pick up the shared patches by accident.
@@ -1736,11 +1737,11 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                         return
 
                     if _sglang_free_immediately(self):
-                        page_ids = torch.unique(free_index // self.page_size)
-                        try:
-                            indices: list[int] = page_ids.cpu().numpy().tolist()
-                        except Exception:
-                            indices = list(page_ids)
+                        # Avoid a CUDA reduction for small frees. For large evictions,
+                        # transfer only the unique page IDs to the host.
+                        if free_index.numel() <= PAGED_FREE_CPU_UNIQUE_MAX_INDICES:
+                            free_index = free_index.cpu()
+                        indices = torch.unique(free_index // self.page_size).tolist()
                         return _sglang_free_blocks(self.kvcached_allocator, indices)
                     else:
                         self.free_group.append(
