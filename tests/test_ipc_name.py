@@ -97,3 +97,26 @@ def test_example_launches_have_distinct_ipc_names(tmp_path, example, roles, engi
         names.extend(launched)
     assert len(set(names)) == 4
     assert all(name != "inherited-name" and 0 < len(name) <= 64 for name in names)
+
+
+def test_import_time_default_name_checks_the_shm_dir():
+    """Import kvcached.utils with the first default name already taken."""
+    script = (
+        "import os, sys, types\n"
+        "sys.modules['torch'] = types.ModuleType('torch')\n"
+        "os.environ.pop('KVCACHED_IPC_NAME', None)\n"
+        "probed = []\n"
+        "real_exists = os.path.exists\n"
+        "def exists(path):\n"
+        "    if str(path).startswith('/dev/shm/'):\n"
+        "        probed.append(os.path.basename(path))\n"
+        "        return len(probed) == 1\n"
+        "    return real_exists(path)\n"
+        "os.path.exists = exists\n"
+        "import kvcached.utils as utils\n"
+        "print(len(probed), utils.DEFAULT_IPC_NAME == probed[0] + '_1' if probed else None)\n"
+    )
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-c", script], cwd=root, check=True,
+                            capture_output=True, text=True, timeout=60)
+    assert result.stdout.split()[-2:] == ["2", "True"], result.stdout + result.stderr
