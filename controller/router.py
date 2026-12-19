@@ -319,7 +319,7 @@ class LLMRouter:
                 self.traffic_monitor.record_request_end(
                     request_stats,
                     success=False,
-                    error_message=f"HTTP {response.status}: {body}")
+                    error_message=f"HTTP {response.status}: {body}"[:2000])
                 raise UpstreamError(response.status, body, content_type)
 
             # For non-streaming requests, handle as before
@@ -342,7 +342,7 @@ class LLMRouter:
                 self.traffic_monitor.record_request_end(
                     request_stats,
                     success=False,
-                    error_message=f"HTTP {response.status}: {body}")
+                    error_message=f"HTTP {response.status}: {body}"[:2000])
                 raise UpstreamError(response.status, body, content_type)
 
         except asyncio.CancelledError:
