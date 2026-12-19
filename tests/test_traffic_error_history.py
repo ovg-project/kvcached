@@ -20,6 +20,7 @@ def test_request_history_bounds_error_message():
     stats = monitor.record_request_start("model", "/v1/completions")
     monitor.record_request_end(
         stats, success=False, error_message="HTTP 400: " + "x" * 100_000)
+    assert stats.error_message is not None
     assert len(stats.error_message) <= 2000
     assert stats.error_message.startswith("HTTP 400: ")
 
