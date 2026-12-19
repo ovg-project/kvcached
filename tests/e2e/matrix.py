@@ -83,11 +83,13 @@ MODELS = {
         extra_patches={"vllm": ("hybrid_block_size_align",),
                        "sglang": ("elastic_mamba_pool",)},
     ),
+    # vLLM 0.35.0's video encoder profiling fills a 24 GB L4 with 22 MiB allocator
+    # segments it cannot reuse; every e2e prompt is text, so the profile is skipped.
     "gemma4e2b": ModelSpec(
         "gemma4e2b", "google/gemma-4-E2B-it",
         args={
             "vllm": ("--dtype", "bfloat16", "--max-model-len", "8192", "--max-num-seqs", "16",
-                     "--gpu-memory-utilization", "0.9"),
+                     "--gpu-memory-utilization", "0.9", "--skip-mm-profiling"),
             "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
                        "--max-running-requests", "16", "--mem-fraction-static", "0.85"),
         },
