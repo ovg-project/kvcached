@@ -600,6 +600,56 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
     (out / "setup.json").write_text(json.dumps(setup, indent=1))
 
 
+def hicache_patches_apply(ct: Container) -> tuple[Optional[bool], str]:
+    """Whether the kvcached installed where the servers run patches that
+    SGLang's HiCache, with the reason; None when it cannot tell. The answer
+    comes from kvcached's own range, so it cannot differ from what the server
+    registers."""
+    code = ("import json, importlib.metadata as md\n"
+            "from kvcached.integration.sglang.hicache import HICACHE_RANGE\n"
+            "from kvcached.integration.version_utils import VersionRange\n"
+            "v = md.version('sglang')\n"
+            "print(json.dumps([VersionRange(HICACHE_RANGE).contains(v), v, HICACHE_RANGE]))")
+    unknown = "could not read SGLang's version or kvcached's HICACHE_RANGE"
+    try:
+        proc = ct.exec(f"cd /tmp && python3 -c {shlex.quote(code)}", timeout=300)
+    except subprocess.TimeoutExpired:
+        return None, f"{unknown}: timed out"
+    try:
+        applies, version, rng = json.loads(proc.stdout.decode().strip().splitlines()[-1])
+    except (TypeError, ValueError, IndexError):
+        applies = None
+    if not isinstance(applies, bool):
+        error = proc.stderr.decode(errors="replace").strip().splitlines()[-1:]
+        return None, ": ".join([unknown] + [line[-300:] for line in error])
+    where = "inside" if applies else "outside"
+    return applies, f"SGLang {version} is {where} HICACHE_RANGE {rng}"
+
+
+def check_unified_retention(ct: Container, setup: CaseResult, out: Path, command: str) -> None:
+    """Run the unified HiCache retention test where the servers run. Its
+    patch is registered only for the SGLang versions in HICACHE_RANGE: on
+    another version the check is left out and the log says why, and a range
+    that cannot be read fails the check instead of skipping it."""
+    log = out / "sglang-unified-retention.log"
+    applies, detail = hicache_patches_apply(ct)
+    if applies is None:
+        setup.add("unified_hicache_retention", False, detail)
+        return
+    if not applies:
+        log.write_text(f"Not run: {detail}\n")
+        return
+    try:
+        proc = ct.exec(f"timeout 175s bash -c {shlex.quote(command)}", timeout=180)
+        output = proc.stdout + proc.stderr
+        passed = proc.returncode == 0 and b"PASSED " in proc.stdout
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.stdout or b"") + (exc.stderr or b"") + b"\nRetention check timed out\n"
+        passed = False
+    log.write_bytes(output)
+    setup.add("unified_hicache_retention", passed, "sglang-unified-retention.log")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -662,15 +712,7 @@ def main() -> int:
                     if not a.local:
                         command = ("(python3 -c 'import pytest' || python3 -m pip install -q 'pytest>=8,<9') && "
                                    + command)
-                    try:
-                        proc = ct.exec(f"timeout 175s bash -c {shlex.quote(command)}", timeout=180)
-                        output = proc.stdout + proc.stderr
-                        passed = proc.returncode == 0 and b"PASSED " in proc.stdout
-                    except subprocess.TimeoutExpired as exc:
-                        output = (exc.stdout or b"") + (exc.stderr or b"") + b"\nRetention check timed out\n"
-                        passed = False
-                    (out / "sglang-unified-retention.log").write_bytes(output)
-                    setup.add("unified_hicache_retention", passed, "sglang-unified-retention.log")
+                    check_unified_retention(ct, setup, out, command)
                 containers[engine] = ct
                 engine_info[engine] = {"image": spec.image, "digest": ct.image_digest(),
                                        **ct.versions()}
