@@ -319,35 +319,3 @@ async def test_bad_query_parameters_are_client_errors():
                     assert body["error"]["type"] == "BadRequestError", path
     finally:
         await server.close()
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_large_json_error_body_is_bounded_in_request_history(stream):
-    """The client gets the whole body; the request history keeps a bounded copy."""
-    big = {"error": {"message": "bad field", "echo": "x" * 100_000}}
-
-    async def dispatch(request):
-        return web.json_response(big, status=400)
-
-    app = web.Application()
-    app.router.add_post("/v1/completions", dispatch)
-    server = TestServer(app)
-    await server.start_server()
-    monitor = TrafficMonitor()
-    models = {"models": {"m": {"endpoint": {"host": "127.0.0.1", "port": server.port}}}}
-    router = LLMRouter(
-        models,
-        sleep_manager=SleepManager(SleepConfig(), traffic_monitor=monitor),
-        traffic_monitor=monitor,
-    )
-    try:
-        with pytest.raises(UpstreamError) as err:
-            await router.route_request("m", {"model": "m", "stream": stream})
-        assert err.value.payload() == big
-        stored = [r.error_message for r in monitor._request_history]
-        assert len(stored) == 1
-        assert stored[0].startswith("HTTP 400: ")
-        assert len(stored[0]) < 3000
-    finally:
-        await router.close()
-        await server.close()

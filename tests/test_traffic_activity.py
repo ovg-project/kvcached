@@ -459,3 +459,16 @@ async def test_manual_sleep_hold_defaults_to_min_sleep_duration(monkeypatch):
     sleep_manager.config.manual_sleep_hold_seconds = 120
     clock["now"] = 15.0
     assert sleep_manager.manual_sleep_remaining("model") == pytest.approx(115.0)
+
+
+def test_request_history_bounds_error_message(monkeypatch):
+    _clock, monitor, _sleep_manager = _monitor_and_manager(monkeypatch)
+    stats = monitor.record_request_start("model", "/v1/completions")
+    monitor.record_request_end(
+        stats, success=False, error_message="HTTP 400: " + "x" * 100_000)
+    assert len(stats.error_message) <= 2000
+    assert stats.error_message.startswith("HTTP 400: ")
+
+    short = monitor.record_request_start("model", "/v1/completions")
+    monitor.record_request_end(short, success=False, error_message="HTTP 500: boom")
+    assert short.error_message == "HTTP 500: boom"
