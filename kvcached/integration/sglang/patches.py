@@ -2028,6 +2028,10 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         except (ImportError, AttributeError, ValueError):
                             pass
 
+                    if self._requires_dense_kv and getattr(self, "_kvcached_qsa_full_pool", False):
+                        raise KVCachedConfigError(
+                            "HiCache cannot restore the QSA compressed index; disable hierarchical caching")
+
                     super().__init__(
                         size=size,
                         page_size=page_size,
@@ -2669,6 +2673,8 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         total += t.numel() * t.element_size()
                     return total
 
+            describe_mamba = getattr(MambaPool, "get_device_pool_infos", None)
+
             class ElasticMambaPool(MambaPool):  # type: ignore[misc, valid-type]
                 """MambaPool variant whose conv + temporal state tensors are
                 backed by kvcached virtual memory.
@@ -2945,6 +2951,17 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
 
                 def clear(self) -> None:
                     self.kvcached_allocator.clear()
+
+                if describe_mamba is not None:
+                    def get_device_pool_infos(self):
+                        # Native HiCache descriptors need all checkpoint layers.
+                        # The per-layer state's public properties expose layer 0
+                        # only for attention backends that inspect the shape.
+                        if self._is_contiguous:
+                            return super().get_device_pool_infos()
+                        from kvcached.integration.sglang.hicache import StackedMambaPool
+
+                        return describe_mamba(StackedMambaPool(self))
 
                 def clear_slots(self, indices: "torch.Tensor") -> None:
                     if self._is_contiguous:

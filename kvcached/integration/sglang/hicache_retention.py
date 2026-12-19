@@ -1349,6 +1349,17 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         if group_write_back and not policy_pending and not _write_through(cache):
             enforce(limit_tokens)
 
+    # SGLang 1.0 can answer the ACK poll via SHM, bypassing _all_reduce.
+    # Use its Gloo fallback when the poll must carry a retention vote. Once
+    # ranks agree on no cap, leave the native fast path alone until an update.
+    exchange = getattr(cache, "_shm_count_exchange", None)
+    if exchange is not None:
+        @functools.wraps(exchange)
+        def shm_count_exchange() -> Any:
+            return None if count_slots else exchange()
+
+        cache._shm_count_exchange = shm_count_exchange
+
     cache._enforce_prefix_cache_retention = defer_write_through
     cache._all_reduce = reduce
     cache.check_hicache_events = poll

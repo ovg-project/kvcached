@@ -1505,3 +1505,44 @@ def test_scheduler_installs_hook_after_cache_creation(monkeypatch, enabled):
     assert patch.apply(module)
     scheduler = Scheduler()
     assert caches == ([scheduler.tree_cache] if enabled else [])
+
+
+def test_hicache_shm_poll_carries_retention_votes_only_while_capped(monkeypatch):
+    cache, evicted, _ = _priority_cache(False)
+    cache.tp_world_size = 2
+    counts = []
+    exchange = object()
+    cache._shm_count_exchange = lambda: exchange
+    cache._all_reduce = lambda data, op: counts.append(data.numel())
+    cache._enforce_prefix_cache_retention = lambda _: None
+
+    def poll():
+        # 1.0.0 returns early after an SHM allgather. Its Gloo fallback
+        # carries two completion counts and the duplicate-reclaim digest.
+        if cache._shm_count_exchange() is None:
+            cache._all_reduce(torch.zeros(4, dtype=torch.int64), dist.ReduceOp.MIN)
+
+    cache.check_hicache_events = poll
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, _engine_paused=False,
+                                is_fully_idle=lambda: False, process_input_requests=lambda _: None)
+    policy = retention.prefix_cache_retention._policy
+    monkeypatch.setattr(policy, "limit_tokens", 2)
+    monkeypatch.setattr(policy, "applied_revision", None)
+    retention.install_parallel_hicache_retention(scheduler)
+    assert cache._shm_count_exchange() is exchange
+    cache.check_hicache_events()
+    assert counts == [5]
+    assert evicted == [11]
+
+    monkeypatch.setattr(policy, "limit_tokens", -1)
+    monkeypatch.setattr(policy, "applied_revision", (1,))
+    scheduler.process_input_requests([])
+    cache.check_hicache_events()
+    assert counts == [5]
+
+    monkeypatch.setattr(policy, "limit_tokens", 1)
+    monkeypatch.setattr(policy, "applied_revision", (2,))
+    scheduler.process_input_requests([])
+    cache.check_hicache_events()
+    assert counts == [5, 5]
+    assert evicted == [11, 10]

@@ -92,6 +92,9 @@ def _pending_copy(cache, kind, *, active=False):
     ("0.5.18", True),
     ("0.5.20.post1", True),
     ("0.5.21.dev0", False),
+    ("0.5.23rc1", False),
+    ("1.0.0rc0", False),
+    ("1.0.1", False),
 ])
 def test_completion_patch_respects_hicache_range(adapter, monkeypatch, version, supported):
     patch, module, cache_cls = adapter
