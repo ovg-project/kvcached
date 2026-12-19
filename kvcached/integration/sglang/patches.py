@@ -5502,12 +5502,27 @@ def _install_prefix_cache_retention_hooks(
         return type(cache) is getattr(pure_swa, "PureSWARadixCache", None)
 
     if name == "on_release":
+        from kvcached.integration.sglang.hicache_retention import (
+            _write_through,
+            parallel_cache,
+        )
+
         def enforce_device_cache(cache: Any, limit: int) -> None:
-            # Host-tier stores can hold different locks on different ranks.
-            # Controllers and external linkers can be attached after construction.
-            if (is_builtin_cache(cache) and getattr(cache, "cache_controller", None) is None
-                    and getattr(cache, "_storage_attachment", None) is None
-                    and getattr(cache, "linker", None) is None):
+            if not is_builtin_cache(cache) or getattr(cache, "linker", None) is not None:
+                return
+            controller = getattr(cache, "cache_controller", None)
+            if controller is None:
+                if getattr(cache, "_storage_attachment", None) is None:
+                    enforce(cache, limit)
+                return
+
+            # Unified HiCache creates a storage attachment even for CPU-only
+            # backups. A single rank can use native eviction after unpinning.
+            # Distributed caches need an agreed victim set at the shared poll.
+            if (patch.target_class == "UnifiedRadixCache"
+                    and not getattr(cache, "enable_storage", True)
+                    and not getattr(controller, "enable_storage", True)
+                    and _write_through(cache) and not parallel_cache(cache)):
                 enforce(cache, limit)
 
         cache_cls._enforce_prefix_cache_retention = enforce_device_cache
