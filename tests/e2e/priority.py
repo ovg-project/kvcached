@@ -30,7 +30,6 @@ import json
 import math
 import shlex
 import statistics
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Mapping, Optional, Sequence
@@ -70,8 +69,36 @@ PRIORITY_H = 1
 # bounds a miscalibrated run, and the ballast emulates a smaller GPU.
 FILL_CONCURRENCY = 8
 FILL_CAP = 4 * ELASTIC_BATCH
-# Seconds between ledger samples; one sample is one kvctl run.
-LEDGER_POLL = 2.0
+# Seconds between ledger samples. A higher priority's demand is rewritten
+# every scheduling step, so it can be up for well under a second; the lower
+# priority's own reclaim watcher polls the ledger this often while it
+# releases (kvcached/integration/vllm/patches.py).
+LEDGER_POLL = 0.05
+# Bounds a sampler the harness failed to stop; longer than any burst.
+LEDGER_DEADLINE = 3600
+# One process next to the servers runs kvctl's `list --json` every
+# LEDGER_POLL seconds and prints one [time, output] JSON line per sample.
+# A kvctl run per sample takes about 2.3 s (docker exec, Python and kvcached
+# start-up), longer than one step's demand lasts.
+LEDGER_SAMPLER = """\
+import contextlib, io, json, sys, time
+from kvcached.cli.kvctl import cmd_list
+period, deadline = float(sys.argv[1]), time.time() + float(sys.argv[2])
+ipcs = sys.argv[3:]
+try:
+    while time.time() < deadline:
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                cmd_list(ipcs, json_out=True)
+        except Exception as error:
+            print(repr(error), file=sys.stderr, flush=True)
+            out = io.StringIO()
+        print(json.dumps([time.time(), out.getvalue()]), flush=True)
+        time.sleep(period)
+except KeyboardInterrupt:
+    pass
+"""
 
 # For setup.json (the CI results issue shows it); keep in step with run_priority.
 WORKLOAD = (
@@ -88,7 +115,8 @@ WORKLOAD = (
     f"tokens and ignore_eos, all at once, sized to {TARGET:.0%} of the free memory "
     "plus what L holds",
     "`kvctl list --json` is read once just before the burst for both servers' "
-    f"charged-bytes baseline, then sampled every {LEDGER_POLL:.0f} s during it for "
+    f"charged-bytes baseline, then sampled every {LEDGER_POLL * 1000:.0f} ms during it "
+    "by one kvctl process in the servers' container for "
     "H's shortfall, L's watermark and both charges; the charge handoff reads "
     "only samples that carry an explicit charge for both servers",
     "3 greedy probe prompts of 32 tokens on each server before and after",
@@ -161,20 +189,40 @@ def ledger_stats(text: str, ipcs: Sequence[str]) -> dict[str, dict[str, int]]:
     return stats
 
 
+def read_samples(text: str, ipcs: Sequence[str]) -> list[tuple[float, dict[str, dict[str, int]]]]:
+    """The sampler's output as (time, ledger_stats) pairs. A line that is not
+    one [time, output] pair, such as the last line cut off when the sampler
+    stopped, is skipped."""
+    samples = []
+    for line in text.splitlines():
+        try:
+            t, out = json.loads(line)
+            samples.append((float(t), ledger_stats(out, ipcs)))
+        except (TypeError, ValueError):
+            continue
+    return samples
+
+
 class Ledger:
     """Sample both servers' ledger state during the burst via `kvctl list
     --json`, run where the servers run, as `kvctl priority` is. The
-    constructor takes one synchronous sample before the thread starts: the
-    pre-burst baseline the charge checks compare against."""
+    constructor takes one synchronous sample, the pre-burst baseline the
+    charge checks compare against, then starts the sampler process and
+    returns once its first sample is in its log, `<name>/serve.log`."""
 
-    def __init__(self, ct: Container, ipcs: Sequence[str]) -> None:
+    def __init__(self, ct: Container, ipcs: Sequence[str], name: str) -> None:
         self.ct = ct
         self.ipcs = tuple(ipcs)
         self.samples: list[tuple[float, dict[str, dict[str, int]]]] = []
         self.baseline = self._sample()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        self.log = ct.out_dir / name / "serve.log"
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self._pid: Optional[str] = ct.start_server(
+            name, {}, ["python3", "-c", LEDGER_SAMPLER, str(LEDGER_POLL),
+                       str(LEDGER_DEADLINE), *self.ipcs])
+        deadline = time.time() + 120
+        while time.time() < deadline and not self._read():
+            time.sleep(0.2)
 
     def _sample(self) -> dict[str, dict[str, int]]:
         proc = self.ct.exec(f"kvctl list --json {shlex.join(self.ipcs)}", timeout=60)
@@ -183,10 +231,9 @@ class Ledger:
         self.samples.append((time.time(), stats))
         return stats
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            self._sample()
-            self._stop.wait(LEDGER_POLL)
+    def _read(self) -> list[tuple[float, dict[str, dict[str, int]]]]:
+        text = self.log.read_text(errors="replace") if self.log.exists() else ""
+        return read_samples(text, self.ipcs)
 
     def peak(self, ipc: str, field: str, since: float = 0.0) -> int:
         return max((s.get(ipc, {}).get(field, 0) for t, s in self.samples if t >= since),
@@ -209,14 +256,25 @@ class Ledger:
                 and field in s.get(right, {})]
 
     def timeline(self) -> list[dict[str, Any]]:
-        """Per-sample ledger stats in MiB, for the case log."""
-        return [{"t": round(t, 1),
-                 **{ipc: {k: v >> 20 for k, v in s.get(ipc, {}).items()}
-                    for ipc in self.ipcs}} for t, s in self.samples]
+        """Per-sample ledger stats in MiB, for the case log, keeping only the
+        samples that differ from the one before; every sample stays in the
+        sampler's own log."""
+        rows: list[dict[str, Any]] = []
+        last = None
+        for t, s in self.samples:
+            stats = {ipc: {k: v >> 20 for k, v in s.get(ipc, {}).items()}
+                     for ipc in self.ipcs}
+            if stats != last:
+                rows.append({"t": round(t, 2), **stats})
+                last = stats
+        return rows
 
     def stop(self) -> None:
-        self._stop.set()
-        self._thread.join()
+        if self._pid is None:
+            return
+        self.ct.stop_server(self._pid, timeout=10)
+        self._pid = None
+        self.samples = sorted(self.samples + self._read(), key=lambda s: s[0])
 
 
 def priority_checks(mem: Mapping[str, float], shortfall_h: int, watermark_l: int,
@@ -383,10 +441,14 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
             n_burst = min(math.ceil(
                 TARGET * (free_at_burst + (l_at_burst - l_idle)) / per_burst),
                 ELASTIC_BATCH)
-            ledger = Ledger(ct_l, (low.ipc, high.ipc))
-            t_burst = time.time()
-            results = burst(high, pool, n_burst, 20_000)
-            ledger.stop()
+            ledger = Ledger(ct_l, (low.ipc, high.ipc), f"{pair.name}-ledger")
+            try:
+                t_burst = time.time()
+                results = burst(high, pool, n_burst, 20_000)
+            finally:
+                # The sampler is a process of its own: stop it even when the
+                # burst raises.
+                ledger.stop()
             h_growth = usage.peak(high, t_burst) - h_idle
             l_after = usage.used(low)
             lat["h_burst"] = latency_ms(results)

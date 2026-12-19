@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import partial, wraps
-from math import lcm, prod
+from math import gcd, lcm, prod
 from typing import Any
 
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
@@ -425,9 +425,11 @@ def _manager_geometry_inputs(groups):
         # A projected PP group retains the global policy even when this rank
         # owns none of its layers. Only local specs consume worker storage.
         local_specs.extend(group.kv_cache_specs.values())
-    if len(token_block_sizes) != 1 or not local_specs:
-        raise KVCachedConfigError("Elastic KV backing requires local storage and one attention block size")
-    return local_specs, token_block_sizes.pop(), has_ring
+    if not token_block_sizes or not local_specs:
+        raise KVCachedConfigError("Elastic KV backing requires local storage and an attention group")
+    # With layer-outer layouts vLLM equalizes pages by scaling each group's
+    # block size, so attention groups can differ. Their gcd divides every page.
+    return local_specs, gcd(*token_block_sizes), has_ring
 
 
 def cache_geometry(config: Any) -> CacheGeometry:
