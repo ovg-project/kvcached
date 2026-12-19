@@ -758,6 +758,38 @@ def test_zero_limit_skips_decode_storage_reservation(monkeypatch):
     assert queue._build_decode_prefix_match(req, root) is native
 
 
+def test_decode_window_bound_uses_request_prefix(monkeypatch):
+    module = ModuleType("sglang.srt.disaggregation.decode")
+    setattr(module, "DecodePrefixMatch", SimpleNamespace)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cache, _, _ = _priority_cache(False)
+    cache.tp_world_size = 2
+    cache._all_reduce = cache._enforce_prefix_cache_retention = cache.check_hicache_events = lambda *_: None
+    cache.prefix_device_indices = lambda req: req.indices
+    queue = SimpleNamespace(_build_decode_prefix_match=lambda req, result, *, max_prefix_len: max_prefix_len)
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, enable_decode_hicache=True,
+                                disagg_decode_prealloc_queue=queue, _engine_paused=False, process_input_requests=lambda _: None)
+    req = SimpleNamespace(req_pool_idx=None, extend_batch_idx=0, retracted_stain=False, session=None, output_ids=[], indices=())
+    root = SimpleNamespace(last_device_node=0)
+    monkeypatch.setattr(retention, "get_prefix_cache_retention_limit", lambda: 0)
+    retention.install_parallel_hicache_retention(scheduler)
+    match = queue._build_decode_prefix_match(req, root, max_prefix_len=8)
+    assert match.prefix_indices == () and match.l2_host_hit_length == match.l3_storage_hit_length == 0
+    req.retracted_stain = True
+    assert queue._build_decode_prefix_match(req, root, max_prefix_len=8) == 8
+
+
+def test_buffer_only_pipeline_keeps_request_finish_retention():
+    calls: list[int] = []
+    cache = SimpleNamespace(cache_controller=SimpleNamespace(write_policy="write_through"), pp_size=2,
+                            host_memory_mode="buffer_only", _enforce_prefix_cache_retention=calls.append)
+    scheduler = SimpleNamespace(enable_hierarchical_cache=True, tree_cache=cache)
+    assert retention.parallel_trim_cache(scheduler) is None
+    retention.install_parallel_hicache_retention(scheduler)
+    cache._enforce_prefix_cache_retention(3)
+    assert calls == [3]
+
+
 def test_rid_based_buffer_pipeline_releases_only_cold_request_before_splice(monkeypatch):
     @dataclass
     class Match:

@@ -851,6 +851,10 @@ def parallel_trim_cache(scheduler: Any) -> Optional[Any]:
     controller = getattr(cache, "cache_controller", None)
     if controller is None or getattr(cache, "linker", None) is not None or not parallel_cache(cache):
         return None
+    if getattr(cache, "pp_size", 1) > 1 and getattr(cache, "host_memory_mode", None) == "buffer_only":
+        # Buffer-only PP counts are reduced within each stage. They cannot
+        # carry a pipeline-wide vote. Keep the request-finish enforcer.
+        return None
     if hasattr(cache, "tree_core") and not hasattr(cache.tree_core, "evictable_device_leaves"):
         # Opaque backends cannot enumerate an exact set of logical victims.
         return None
@@ -1141,14 +1145,16 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         build_match = decode_queue._build_decode_prefix_match
 
         @functools.wraps(build_match)
-        def decode_prefix(req: Any, result: Any) -> Any:
+        def decode_prefix(req: Any, result: Any, **kwargs: Any) -> Any:
             if not cold_request(req):
-                return build_match(req, result)
+                return build_match(req, result, **kwargs)
             from sglang.srt.disaggregation.decode import DecodePrefixMatch
 
             # A cold device match still has a root that can be probed for L3.
             # Reserve and advertise only the prefix the request will consume.
-            return DecodePrefixMatch(prefix_indices=result.device_indices, l2_host_hit_length=0,
+            prefix = getattr(scheduler.tree_cache, "prefix_device_indices", None)
+            indices = prefix(req) if prefix is not None else result.device_indices
+            return DecodePrefixMatch(prefix_indices=indices, l2_host_hit_length=0,
                                      l3_storage_hit_length=0, last_device_node=result.last_device_node)
 
         decode_queue._build_decode_prefix_match = decode_prefix
