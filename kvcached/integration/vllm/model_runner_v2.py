@@ -357,6 +357,22 @@ def _cache_specs(groups):
             yield spec
 
 
+def is_full_attention_group(group: Any) -> bool:
+    """Only dense full attention shares the plain reference and release contract."""
+    if hasattr(group, "manager_config"):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import AttentionSpec
+
+        return (group.manager_cls is FullAttentionManager and not group.host_resident
+                and bool(group.distinct_specs) and all(type(spec) is AttentionSpec for spec in group.distinct_specs))
+
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    specs = list(_cache_specs([group]))
+    return bool(specs) and all(type(spec) is FullAttentionSpec and spec.sliding_window is None
+                               and spec.attention_chunk_size is None for spec in specs)
+
+
 def has_qsa_ring(config) -> bool:
     groups = config.kv_cache_groups
     if not groups:
