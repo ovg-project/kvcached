@@ -6,7 +6,7 @@ import resource
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from kv_control import (
     check_unique_ipc_names,
@@ -254,14 +254,16 @@ def launch_in_tmux(
     session: str,
     window_name: str,
     cmd: List[str],
-    env_mod: Dict[str, str],
+    env_mod: Mapping[str, Optional[str]],
     inst: Dict[str, Any],
 ) -> None:
     """Launch *cmd* inside its own tmux window with optional env overrides."""
 
-    # Prepare environment exports
-    env_exports = "".join(f"export {k}={shlex.quote(str(v))}; "
-                          for k, v in env_mod.items())
+    # Prepare environment exports (None unsets stale tmux-inherited vars)
+    env_exports = "".join(
+        f"unset {k}; " if v is None else f"export {k}={shlex.quote(str(v))}; "
+        for k, v in env_mod.items()
+    )
 
     cmd_str = shlex.join(cmd)
 

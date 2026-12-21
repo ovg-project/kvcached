@@ -639,3 +639,94 @@ async def test_kv_control_client_concurrent_first_use_is_thread_safe(monkeypatch
     r1, r2 = await asyncio.gather(t1, t2)
     assert r1["available"] is True and r1["registered"] is True
     assert r2["available"] is True and r2["registered"] is True
+
+
+async def test_launcher_propagates_ledger_env_over_stale_tmux(
+    monkeypatch, tmp_path
+):
+    import launch as launch_module
+    import utils as utils_module
+
+    captured: dict[str, dict[str, str | None]] = {}
+    commands: dict[str, str] = {}
+
+    def fake_run(cmd, check=True, **kwargs):
+        if cmd[:2] == ["tmux", "new-window"]:
+            commands[cmd[cmd.index("-n") + 1]] = cmd[-1]
+
+    monkeypatch.setattr(launch_module, "ensure_tmux_session", lambda _s: True)
+    monkeypatch.setattr(utils_module.subprocess, "run", fake_run)
+
+    real_launch = utils_module.launch_in_tmux
+
+    def spy_launch(session, window_name, cmd, env_mod, inst):
+        captured[window_name] = dict(env_mod)
+        real_launch(session, window_name, cmd, env_mod, inst)
+
+    monkeypatch.setattr(launch_module, "launch_in_tmux", spy_launch)
+
+    cfg = {
+        "router": {"enable_router": True, "router_port": 8080},
+        "instances": [{
+            "name": "worker1",
+            "model": "repo/m",
+            "engine": "sglang",
+            "args": ["--port", "30000"],
+            "engine_env": [],
+            "kvcached_env": [],
+            "using_venv": False,
+            "venv_path": None,
+            "kvcached_control": {},
+        }],
+    }
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text("", encoding="utf-8")
+
+    # Case 1: launcher has current values while tmux server has stale prior values.
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "current")
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/tmp/current-dir")
+    launch_module._launch_instances(cfg["instances"], {})
+    launch_module._maybe_launch_router(cfg["router"], cfg_path)
+
+    assert captured["worker1"]["KVCACHED_IPC_NAME"] == "current"
+    assert captured["worker1"]["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"] == "/tmp/current-dir"
+    assert captured["frontend"]["KVCACHED_IPC_NAME"] == "current"
+    assert captured["frontend"]["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"] == "/tmp/current-dir"
+    assert "export KVCACHED_IPC_NAME=current;" in commands["frontend"]
+    assert "export KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=/tmp/current-dir;" in commands["frontend"]
+
+    # Replaying frontend's pane env over stale tmux env resolves 'current', not 'prior'.
+    stale_tmux = {
+        "KVCACHED_IPC_NAME": "prior",
+        "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR": "/tmp/stale-dir",
+    }
+    frontend_pane_env = {**stale_tmux, **{k: v for k, v in captured["frontend"].items() if v is not None}}
+    monkeypatch.setenv("KVCACHED_IPC_NAME", frontend_pane_env["KVCACHED_IPC_NAME"])
+    kv_instances = extract_kv_instances(cfg)
+    assert kv_instances == {"repo/m": "current"}
+
+    client = _FakeKVClient({
+        "current": {"instance": "current", "available": True, "registered": True, "status": "converged"},
+        "prior": {"instance": "prior", "available": True, "registered": True, "status": "converged"},
+    })
+    encoded = quote("repo/m", safe="")
+    async with (
+        _kv_frontend(kv_instances, client) as port,
+        aiohttp.ClientSession() as session,
+        session.get(f"http://127.0.0.1:{port}/kv/status/{encoded}") as resp,
+    ):
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["instance"] == "current"
+
+    # Case 2: launcher has neither var set -> tmux pane explicitly unsets stale vars.
+    captured.clear()
+    commands.clear()
+    monkeypatch.delenv("KVCACHED_IPC_NAME", raising=False)
+    monkeypatch.delenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", raising=False)
+    launch_module._launch_instances(cfg["instances"], {})
+    launch_module._maybe_launch_router(cfg["router"], cfg_path)
+
+    assert "unset KVCACHED_IPC_NAME;" in commands["frontend"]
+    assert "unset KVCACHED_PHYSICAL_GROWTH_LOCK_DIR;" in commands["frontend"]
+    assert "unset KVCACHED_PHYSICAL_GROWTH_LOCK_DIR;" in commands["worker1"]
