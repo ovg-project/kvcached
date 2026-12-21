@@ -207,3 +207,13 @@ python test_traffic_monitor.py
 | `/action/sleep/{model_name}` | Manually put a model to sleep |
 | `/action/wakeup/{model_name}` | Manually wake up a sleeping model |
 | `/sleep/candidates` | Models that are candidates for sleep mode |
+
+### kvcached Ledger Status
+| Endpoint | Description |
+| --- | --- |
+| `/kv/status` | Read-only kvcached ledger status for all configured instances |
+| `/kv/status/{model_name}` | Read-only kvcached ledger status for one model (URL encode model names) |
+
+An instance is managed by these endpoints when it sets `kvcached_control` or an effective `KVCACHED_IPC_NAME` in `engine_env`, `kvcached_env`, global `kvcached`, or the inherited process environment. `kvcached_control.ipc_name` takes precedence over `KVCACHED_IPC_NAME`.
+
+All managed instances must use the same `KVCACHED_PHYSICAL_GROWTH_LOCK_DIR`: YAML or instance overrides win, an absent setting inherits the process environment, and an explicit empty value resets the directory to `/dev/shm`. The frontend applies the same directory.

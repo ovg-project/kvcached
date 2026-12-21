@@ -3,15 +3,17 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml
 from aiohttp import web
+from kv_control import KVControlClient
 from router import LLMRouter, RouteError
 from sleep_manager import SleepConfig, SleepManager
 from traffic_monitor import TrafficMonitor
-from utils import extract_models_mapping, set_ulimit
+from utils import extract_kv_instances, extract_models_mapping, resolve_kv_ledger_dir, set_ulimit
 
 from kvcached.utils import get_kvcached_logger
 
@@ -201,8 +203,12 @@ def _abort_downstream_stream(request: web.Request) -> None:
 
 class MultiLLMFrontend:
 
-    def __init__(self, port: int, model_config_json: Dict[str, Any],
-                 sleep_config: SleepConfig):
+    def __init__(self,
+                 port: int,
+                 model_config_json: Dict[str, Any],
+                 sleep_config: SleepConfig,
+                 kv_instances: Optional[Dict[str, str]] = None,
+                 kv_client: Optional[KVControlClient] = None):
         # Share the sleep policy's threshold with the traffic monitor.
         self.traffic_monitor = TrafficMonitor(
             idle_threshold_seconds=sleep_config.idle_threshold_seconds)
@@ -211,6 +217,8 @@ class MultiLLMFrontend:
         self.router = LLMRouter(models_config=model_config_json,
                                 sleep_manager=self.sleep_manager,
                                 traffic_monitor=self.traffic_monitor)
+        self.kv_instances: Dict[str, str] = dict(kv_instances or {})
+        self.kv_client = kv_client or KVControlClient()
         self.port = port
         self.app = web.Application()
         self.configure_endpoints()
@@ -246,6 +254,11 @@ class MultiLLMFrontend:
                                  self.handle_model_sleep)
         self.app.router.add_post('/action/wakeup/{model_name}',
                                  self.handle_model_wakeup)
+
+        # kvcached ledger status endpoints
+        self.app.router.add_get('/kv/status', self.handle_kv_status)
+        self.app.router.add_get('/kv/status/{model_name}',
+                                self.handle_model_kv_status)
 
     async def handle_completion(self, request: web.Request) -> web.StreamResponse:
         """Handle completion requests"""
@@ -778,6 +791,33 @@ class MultiLLMFrontend:
                                 status=500,
                                 content_type='application/json')
 
+    async def handle_kv_status(self, request: web.Request) -> web.Response:
+        """Return kvcached ledger status for all configured instances."""
+        models = list(self.kv_instances)
+        statuses = await asyncio.gather(*(
+            asyncio.to_thread(self.kv_client.status, self.kv_instances[m])
+            for m in models
+        ))
+        available = (all(s.get("available", False) for s in statuses)
+                     if statuses
+                     else await asyncio.to_thread(lambda: self.kv_client.available))
+        return web.json_response({
+            "available": available,
+            "instances": dict(zip(models, statuses)),
+        })
+
+    async def handle_model_kv_status(self,
+                                     request: web.Request) -> web.Response:
+        """Return kvcached ledger status for a single configured model."""
+        model_name = request.match_info['model_name']
+        ipc_name = self.kv_instances.get(model_name)
+        if ipc_name is None:
+            return _json_error(
+                404, "NotFoundError",
+                f"Model '{model_name}' has no kvcached ledger configuration")
+        status = await asyncio.to_thread(self.kv_client.status, ipc_name)
+        return web.json_response({"model_name": model_name, **status})
+
     async def start(self):
         """Start the router server"""
         logger.info(f"Starting router server on port {self.port}")
@@ -841,11 +881,16 @@ async def main():
 
     # Build SleepConfig from YAML
     sleep_config = _extract_sleep_config(raw_cfg)
+    kv_instances = extract_kv_instances(raw_cfg)
+    ledger_dir = resolve_kv_ledger_dir(raw_cfg)
+    if ledger_dir is not None:
+        os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"] = ledger_dir
 
     server = MultiLLMFrontend(
         port=args.port,
         model_config_json=models_config,
         sleep_config=sleep_config,
+        kv_instances=kv_instances,
     )
     await server.start()
 
