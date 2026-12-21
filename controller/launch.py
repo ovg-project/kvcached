@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import os
 import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import yaml
 from utils import (
@@ -24,6 +25,12 @@ logger = get_kvcached_logger()
 
 # Tmux session name prefix for kvcached sessions
 TMUX_SESSION_PREFIX = "kvcached-"
+_LEDGER_ENV_KEYS = ("KVCACHED_IPC_NAME", "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR")
+
+
+def _launcher_ledger_env() -> Dict[str, Optional[str]]:
+    """Snapshot launcher ledger env vars (None means unset in tmux pane)."""
+    return {key: os.environ.get(key) for key in _LEDGER_ENV_KEYS}
 
 
 def _list_kvcached_sessions() -> List[str]:
@@ -187,7 +194,8 @@ def _launch_instances(instances_cfg: List[Dict[str, Any]],
             continue
 
         cmd = _build_command(inst)
-        env_mod = {
+        env_mod: Dict[str, Optional[str]] = {
+            **_launcher_ledger_env(),
             **global_env,
             **collect_env_mods(inst, global_env=global_env),
         }
@@ -235,7 +243,8 @@ def _maybe_launch_router(router_cfg: Dict[str, Any],
     ]
 
     try:
-        launch_in_tmux(frontend_session, "frontend", frontend_cmd, {}, {})
+        launch_in_tmux(frontend_session, "frontend", frontend_cmd,
+                       _launcher_ledger_env(), {})
         logger.info(
             "Launched frontend in tmux session '%s' (port %s). tmux attach -t %s  to attach",
             frontend_session, frontend_port, frontend_session)
