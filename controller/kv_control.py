@@ -368,7 +368,7 @@ class KVControlClient:
         result["accepted"] = accepted
         result["status"] = (
             "accepted" if accepted else
-            "partial" if any(outcomes) else
+            "partial" if (any(outcomes) or "partial" in statuses) else
             statuses[0]
         )
         return result

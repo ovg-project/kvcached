@@ -177,6 +177,21 @@ def test_kv_control_client_apply_combines_controls_and_partial_errors():
     assert unavail["status"] == "unavailable"
     assert retention_called is False
 
+    # Rejected controls + partial multi-GPU retention must report "partial", not "rejected".
+    client._module.set_instance_controls = (
+        lambda **kwargs: {"status": "rejected", "accepted": False}
+    )
+    client._module.set_prefix_cache_retention_limit = (
+        lambda limit_tokens, *, instance_name=None: {
+            "status": "partial",
+            "accepted": False,
+        }
+    )
+    mixed = client.apply("inst1", limit_bytes=1024, prefix_cache_retention=0)
+    assert mixed["available"] is True
+    assert mixed["accepted"] is False
+    assert mixed["status"] == "partial"
+
 
 def test_kv_control_client_lazy_load_failure(monkeypatch):
     import kvcached
@@ -384,3 +399,67 @@ async def test_kv_action_ignores_reset_env_ipc_name():
     ):
         assert resp.status == 404
         assert client.calls == []
+
+
+async def test_kv_action_targets_current_worker_over_stale_tmux(
+    monkeypatch, tmp_path
+):
+    import launch as launch_module
+
+    captured: dict[str, dict[str, str | None]] = {}
+    monkeypatch.setattr(launch_module, "ensure_tmux_session", lambda _s: True)
+    monkeypatch.setattr(
+        launch_module,
+        "launch_in_tmux",
+        lambda _s, window_name, _cmd, env_mod, _inst: captured.setdefault(
+            window_name, dict(env_mod)
+        ),
+    )
+
+    cfg = {
+        "router": {"enable_router": True, "router_port": 8080},
+        "instances": [{
+            "name": "worker1",
+            "model": "repo/m",
+            "engine": "sglang",
+            "args": ["--port", "30000"],
+            "engine_env": [],
+            "kvcached_env": [],
+            "using_venv": False,
+            "venv_path": None,
+            "kvcached_control": {},
+        }],
+    }
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "current")
+    launch_module._launch_instances(cfg["instances"], {})
+    launch_module._maybe_launch_router(cfg["router"], cfg_path)
+
+    stale_tmux = {"KVCACHED_IPC_NAME": "prior"}
+    frontend_env = {
+        **stale_tmux,
+        **{k: v for k, v in captured["frontend"].items() if v is not None},
+    }
+    monkeypatch.setenv("KVCACHED_IPC_NAME", frontend_env["KVCACHED_IPC_NAME"])
+    kv_instances = extract_kv_instances(cfg)
+    assert kv_instances == {"repo/m": "current"}
+
+    client = _FakeKVClient({
+        "instance": "current",
+        "available": True,
+        "accepted": True,
+        "status": "accepted",
+    })
+    encoded = quote("repo/m", safe="")
+    async with (
+        _kv_frontend(kv_instances, client) as port,
+        aiohttp.ClientSession() as session,
+        session.post(
+            f"http://127.0.0.1:{port}/kv/action/{encoded}",
+            json={"max": "8G"},
+        ) as resp,
+    ):
+        assert resp.status == 200
+        assert client.calls == [("current", {"limit_bytes": 8 * 1024**3})]
