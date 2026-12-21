@@ -779,7 +779,9 @@ def test_decode_window_bound_uses_request_prefix(monkeypatch):
     assert queue._build_decode_prefix_match(req, root, max_prefix_len=8) == 8
 
 
-def test_buffer_only_pipeline_keeps_request_finish_retention():
+def test_buffer_only_pp_skips_distributed_trim_and_preserves_callback():
+    # The mock records direct calls. It cannot show whether request finish
+    # actually trims the cache across pipeline stages.
     calls: list[int] = []
     cache = SimpleNamespace(cache_controller=SimpleNamespace(write_policy="write_through"), pp_size=2,
                             host_memory_mode="buffer_only", _enforce_prefix_cache_retention=calls.append)

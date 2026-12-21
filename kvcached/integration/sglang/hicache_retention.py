@@ -852,8 +852,8 @@ def parallel_trim_cache(scheduler: Any) -> Optional[Any]:
     if controller is None or getattr(cache, "linker", None) is not None or not parallel_cache(cache):
         return None
     if getattr(cache, "pp_size", 1) > 1 and getattr(cache, "host_memory_mode", None) == "buffer_only":
-        # Buffer-only PP counts are reduced within each stage. They cannot
-        # carry a pipeline-wide vote. Keep the request-finish enforcer.
+        # Buffer-only ACKs are stage-local and cannot carry a pipeline-wide
+        # vote. Skip distributed trim and leave the existing callback alone.
         return None
     if hasattr(cache, "tree_core") and not hasattr(cache.tree_core, "evictable_device_leaves"):
         # Opaque backends cannot enumerate an exact set of logical victims.
