@@ -411,8 +411,11 @@ def test_swa_module_loses_only_the_hook(platform_module):
 
 def test_paged_swa_allocator_keeps_its_dispatch_under_the_hook():
     """DSV4's paged SWA children, one with kvcache=None, keep native IDs."""
-    pytest.importorskip("sglang")
-    if importlib.metadata.version("sglang") != "1.0.0":
+    try:
+        version = importlib.metadata.version("sglang")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("Requires an installed SGLang")
+    if version != "1.0.0":
         pytest.skip("The paged allocator hook exists in SGLang 1.0.0")
     env = dict(os.environ, ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="true")
     subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_native_swa_hook.py")],
