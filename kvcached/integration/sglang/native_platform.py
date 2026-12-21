@@ -95,6 +95,32 @@ class _NativePagedAllocatorHook:
         return native_paged_allocator_cls()
 
 
+class _PlatformWithoutPagedHook:
+    """The active platform, without the paged allocator hook."""
+
+    def __init__(self, platform: Any) -> None:
+        self._platform = platform
+
+    def get_paged_allocator_cls(self) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._platform, name)
+
+
+def hide_paged_allocator_hook(module: Any) -> bool:
+    """Hide the hook from ``module``'s ``current_platform``, if it serves it.
+
+    SGLang's SWA allocator builds both sub-allocators from the hook, which
+    would bypass the dispatch kvcached installs on that module.
+    """
+    platform = getattr(module, "current_platform", None)
+    if not isinstance(platform, _NativePagedAllocatorHook):
+        return False
+    module.current_platform = _PlatformWithoutPagedHook(platform)
+    return True
+
+
 class KVCachedCudaPlatform(_NativePagedAllocatorHook, CudaSRTPlatform):  # type: ignore[misc]
     """CUDA, with SGLang's paged allocator backed by kvcached."""
 

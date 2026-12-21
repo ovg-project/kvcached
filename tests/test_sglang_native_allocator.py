@@ -8,8 +8,12 @@ until a merge sorts them back, and every free returns through
 ``_release_page_ids``. It returns page IDs instead of token indices.
 """
 
+import importlib.metadata
+import os
+import subprocess
 import sys
 import types
+from pathlib import Path
 from typing import Any, List, Optional
 
 import pytest
@@ -391,6 +395,28 @@ def test_platform_stays_default_where_sglang_picks_another_platform(
 def test_platform_stays_default_without_a_gpu(platform_module, monkeypatch):
     monkeypatch.setattr(sys.modules["torch"].cuda, "is_available", lambda: False)
     assert platform_module.activate() is None
+
+
+def test_swa_module_loses_only_the_hook(platform_module):
+    platform = platform_module.KVCachedCudaPlatform()
+    platform.device_name = "cuda"
+    module = types.SimpleNamespace(current_platform=platform)
+    assert platform_module.hide_paged_allocator_hook(module)
+    assert module.current_platform.get_paged_allocator_cls() is None
+    assert module.current_platform.device_name == "cuda"
+
+    other = types.SimpleNamespace(current_platform=types.SimpleNamespace())
+    assert not platform_module.hide_paged_allocator_hook(other)
+
+
+def test_paged_swa_allocator_keeps_its_dispatch_under_the_hook():
+    """DSV4's paged SWA children, one with kvcache=None, keep native IDs."""
+    pytest.importorskip("sglang")
+    if importlib.metadata.version("sglang") != "1.0.0":
+        pytest.skip("The paged allocator hook exists in SGLang 1.0.0")
+    env = dict(os.environ, ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="true")
+    subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_native_swa_hook.py")],
+                   env=env, check=True, timeout=300)
 
 
 def test_prefill_miss_returns_the_batch_and_the_retry_runs(monkeypatch):
