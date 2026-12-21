@@ -163,8 +163,8 @@ utils.DEFAULT_IPC_NAME = "resolved-peer"
 vmm_ops.init_kvcached("cuda:0", 2 * 1024 * 1024, False)
 assert vmm_ops.set_instance_budget_limit(0, 1) == "applied"
 print("READY", flush=True)
-expected = int(sys.stdin.readline())
-assert vmm_ops.physical_budget_state()["charged_bytes"] == expected
+sys.stdin.readline()
+assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
 vmm_ops.shutdown_kvcached()
 """
         observer = subprocess.Popen([sys.executable, "-c", observer_code],
@@ -174,6 +174,7 @@ vmm_ops.shutdown_kvcached()
             assert observer.stdout is not None and observer.stdout.readline().strip() == "READY"
             assert vmm_ops.physical_budget_state()["instance_limit_bytes"] == (1 << 64) - 1
             assert vmm_ops.map_to_kv_tensors([0], 0)
+            assert vmm_ops.physical_budget_state()["charged_bytes"] == 4 * page_size
             if case == "missing-ledger-teardown":
                 paths = list(Path(os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"]).glob("*.budget-v2"))
                 assert len(paths) == 1
@@ -183,19 +184,18 @@ vmm_ops.shutdown_kvcached()
                 driver.kvcached_fault_release_calls.restype = ctypes.c_int
                 driver.kvcached_fault_arm(0, 0, 0)
                 try:
+                    # Confirmed frees refund the held inode even while its name is absent.
                     vmm_ops.shutdown_kvcached()
                     assert driver.kvcached_fault_release_calls() == 5
                 finally:
                     retained.rename(ledger)
-                expected_charge = 4 * page_size  # Free succeeded; unconfirmed credit stays charged.
             else:
                 vmm_ops.shutdown_kvcached()
                 utils.DEFAULT_IPC_NAME = "resolved-main-second"
                 vmm_ops.init_kvcached(f"cuda:{device}", page_size, False)
                 assert vmm_ops.physical_budget_state()["instance_limit_bytes"] == (1 << 64) - 1
                 assert vmm_ops.set_instance_budget_limit(page_size, 1) == "applied"
-                expected_charge = 0
-            stdout, stderr = observer.communicate(f"{expected_charge}\n", timeout=30)
+            stdout, stderr = observer.communicate("check\n", timeout=30)
             assert observer.returncode == 0, stdout + stderr
         finally:
             if observer.poll() is None:
