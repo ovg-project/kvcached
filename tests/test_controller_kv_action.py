@@ -4,8 +4,10 @@
 """Unit tests for controller runtime kvcached control endpoint."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
@@ -69,6 +71,7 @@ async def _kv_frontend(kv_instances, kv_client):
         yield test_server.port
     finally:
         await test_server.close()
+        await server_obj.router.close()
 
 
 def test_parse_size_bytes_and_kv_action():
@@ -82,6 +85,9 @@ def test_parse_size_bytes_and_kv_action():
         parse_size_bytes(True)
     with pytest.raises(ValueError, match="not a valid size"):
         parse_size_bytes("8X")
+
+    with pytest.raises(ValueError, match="128 characters"):
+        parse_size_bytes("0" * 128 + "1")
 
     parsed = parse_kv_action({
         "max": "12G",
@@ -191,6 +197,42 @@ def test_kv_control_client_apply_combines_controls_and_partial_errors():
     assert mixed["available"] is True
     assert mixed["accepted"] is False
     assert mixed["status"] == "partial"
+
+
+def test_combined_writes_are_serialized_per_instance():
+    client = KVControlClient()
+    first_started = Event()
+    release_first = Event()
+    updates = []
+
+    def controls(*, instance_name, priority):
+        updates.append((instance_name, priority))
+        if priority == 1:
+            first_started.set()
+            assert release_first.wait(5)
+        return {"status": "accepted", "accepted": True}
+
+    def retention(tokens, *, instance_name):
+        updates.append((instance_name, tokens))
+        return {"status": "accepted", "accepted": True}
+
+    client._loaded = True
+    client._module = SimpleNamespace(
+        set_instance_controls=controls,
+        set_prefix_cache_retention_limit=retention,
+    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(client.apply, "a", priority=1, prefix_cache_retention=10)
+        try:
+            assert first_started.wait(5)
+            second = pool.submit(client.apply, "a", priority=2, prefix_cache_retention=20)
+            other = pool.submit(client.apply, "b", priority=3)
+            assert other.result(timeout=5)["accepted"]
+        finally:
+            release_first.set()
+        assert first.result(timeout=5)["accepted"]
+        assert second.result(timeout=5)["accepted"]
+    assert [v for name, v in updates if name == "a"] == [1, 10, 2, 20]
 
 
 def test_kv_control_client_lazy_load_failure(monkeypatch):

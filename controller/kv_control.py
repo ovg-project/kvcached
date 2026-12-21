@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read-only kvcached ledger client and instance-name helpers for controller."""
+"""KVCached ledger client and instance-name helpers for controller."""
 
 from __future__ import annotations
 
@@ -56,6 +56,9 @@ def parse_size_bytes(value: Any, *, field: str = "size") -> int:
         return value
     if not isinstance(value, str):
         raise TypeError(f"{field} must be an integer or a size string like '8G'")
+    # Bound work on the frontend event loop before decimal conversion.
+    if len(value) > 128:
+        raise ValueError(f"{field} size string exceeds 128 characters")
     match = _SIZE_RE.match(value.strip().upper())
     if match is None or match.group(2) not in _SIZE_UNITS:
         raise ValueError(f"{field} is not a valid size: {value!r}")
@@ -228,6 +231,7 @@ class KVControlClient:
         self._reason: str | None = None
         self._loaded = False
         self._lock = threading.Lock()
+        self._publish_locks: dict[str, threading.Lock] = {}
 
     def _control_module(self) -> Any:
         if self._loaded:
@@ -313,7 +317,13 @@ class KVControlClient:
         }
 
     def apply(self, ipc_name: str, **fields: Any) -> dict[str, Any]:
-        """Publish runtime controls and/or prefix retention for an instance."""
+        """Keep the two ledger calls in one update ordered per instance."""
+        with self._lock:
+            lock = self._publish_locks.setdefault(ipc_name, threading.Lock())
+        with lock:
+            return self._apply_locked(ipc_name, fields)
+
+    def _apply_locked(self, ipc_name: str, fields: dict[str, Any]) -> dict[str, Any]:
         module = self._control_module()
         if module is None:
             return self._unavailable(ipc_name)
