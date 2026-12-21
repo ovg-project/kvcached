@@ -29,13 +29,31 @@ def _sum_startup_group(group, value, phase, timeout):
     return sum(int(store.get(key)) for key in keys)
 
 
+def scheduler_parallel(scheduler):
+    parallel = getattr(scheduler, "ps", None)
+    if parallel is not None:
+        return parallel
+    # Older schedulers own both sizes directly, even when they have a PP group.
+    if getattr(scheduler, "pp_group", None) is None or (
+            hasattr(scheduler, "tp_size") and hasattr(scheduler, "pp_size")):
+        return scheduler
+    try:
+        from sglang.srt.runtime_context import get_parallel
+    except ImportError:
+        return scheduler
+
+    parallel = get_parallel()
+    return parallel if parallel is not None else scheduler
+
+
 def sum_pipeline_counts(scheduler, local_count, *, phase="control"):
     """Sum startup counts over each TP group, then each PP column."""
     seconds = getattr(getattr(scheduler, "server_args", None), "dist_timeout", None)
     timeout = timedelta(seconds=seconds if seconds is not None else 120)
-    if scheduler.ps.tp_size > 1:
+    parallel = scheduler_parallel(scheduler)
+    if parallel.tp_size > 1:
         local_count = _sum_startup_group(scheduler.tp_cpu_group, local_count, phase, timeout)
-    if scheduler.ps.pp_size > 1:
+    if parallel.pp_size > 1:
         local_count = _sum_startup_group(scheduler.pp_group.cpu_group, local_count, phase, timeout)
     return local_count
 
@@ -48,19 +66,20 @@ def managed_dsv4_allocator(scheduler: Any) -> Any:
 
 def select_rank_coordination(scheduler):
     """Every participating model rank votes, including ranks that built native storage."""
-    ps = getattr(scheduler, "ps", None)
-    if ps is None or ps.tp_size * ps.pp_size == 1:
+    ps = scheduler_parallel(scheduler)
+    if getattr(ps, "tp_size", 1) * getattr(ps, "pp_size", 1) == 1:
         return False
     from sglang.srt.configs.model_config import is_deepseek_v4
 
-    from kvcached.integration.sglang.dsa_pool import is_glm_dsa
+    from kvcached.integration.sglang.dsa_pool import resident_dsa_model_name
 
-    if is_glm_dsa(scheduler.model_config):
+    model = resident_dsa_model_name(scheduler.model_config)
+    if model:
         if ps.pp_size != 1:
-            return False  # Resident GLM DSA uses native storage with PP.
+            return False  # Resident DSA uses native storage with PP.
         allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
         local = getattr(allocator, "_kvcached_dsa_mla_backing", None) is not None
-        model, cache = "GLM DSA", "MLA"
+        cache = "MLA"
     elif is_deepseek_v4(scheduler.model_config.hf_config):
         local = managed_dsv4_allocator(scheduler) is not None
         model, cache = "DeepSeek-V4", "SWA"
@@ -87,7 +106,7 @@ class PipelineProgress:
     def __init__(self, scheduler, allocator=None):
         self.scheduler = scheduler
         self.allocator = allocator
-        self.size = scheduler.ps.pp_size
+        self.size = scheduler_parallel(scheduler).pp_size
         self.round = 0
         self.pending: deque[tuple[int, list[Any]]] = deque()
 
@@ -165,7 +184,7 @@ def patch_pipeline_progress(scheduler_class):
     @wraps(original_init)
     def initialize(self):
         original_init(self)
-        if self.ps.pp_size > 1 and getattr(self, "_kvcached_coordinate_ranks", False):
+        if getattr(self, "_kvcached_coordinate_ranks", False) and scheduler_parallel(self).pp_size > 1:
             allocator = managed_dsv4_allocator(self)
             from kvcached.integration.sglang.interfaces import set_pipeline_release_barrier
 

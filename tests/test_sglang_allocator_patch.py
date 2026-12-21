@@ -225,6 +225,22 @@ def test_paged_allocator_resolves_versioned_kernel_module(monkeypatch, module_na
     assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod) is True
     assert hasattr(alloc_mod, "ElasticPagedTokenToKVPoolAllocator")
 
+
+def test_request_window_pool_keeps_native_paged_allocator(monkeypatch):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch)
+    kernel = FakeTritonKernel(FakeKernelFn(("pre_lens_ptr", "page_size")))
+    alloc_mod = _make_allocator_module(monkeypatch, kernel)
+    alloc_mod.PagedTokenToKVPoolAllocator = FakeBaseTokenToKVPoolAllocator
+    patch = ElasticAllocatorPatch()
+    assert patch.inject_elastic_paged_allocator(alloc_mod)
+    assert patch.alias_paged_allocator_to_elastic(alloc_mod)
+    pool = types.SimpleNamespace(needs_paged_swa_allocator=False)
+    allocator = alloc_mod.PagedTokenToKVPoolAllocator(64, 4, object(), "cuda:0", pool)
+    assert type(allocator) is FakeBaseTokenToKVPoolAllocator
+    assert allocator.kvcache is pool
+
+
 @pytest.mark.parametrize("fixed_scan", [False, True])
 def test_alloc_extend_kernel(monkeypatch, fixed_scan):
     parameter_names: tuple[str, ...] = (

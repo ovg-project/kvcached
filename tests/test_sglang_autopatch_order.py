@@ -79,7 +79,7 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         assert patch_names.index(pool_patch) < legacy_virtual_index
         assert patch_names.index(pool_patch) < virtual_index
 
-    assert patch_versions["DeepSeekV4KVPoolPatch"] == ">=0.5.13"
+    assert patch_versions["DeepSeekV4KVPoolPatch"] == ">=0.5.20"
     assert patch_versions["DeepSeekV4SWAAllocatorPatch"] == ">=0.5.13"
     assert patch_versions["DeepSeekV4RunnerOwnershipPatch"] == ">=0.5.13"
     assert patch_versions["DeepSeekV4RequestStatePatch"] == ">=0.5.20"
