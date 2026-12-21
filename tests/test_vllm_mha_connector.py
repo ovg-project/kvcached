@@ -17,7 +17,15 @@ from kvcached.integration.vllm import model_runner_v2
 @pytest.fixture
 def adapter(monkeypatch):
     base = ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.base")
-    monkeypatch.setattr(base, "KVConnectorBase_V1", object, raising=False)
+
+    class ConnectorBase:
+        def __init__(self, config, role, cache):
+            self._kv_cache_config = cache
+
+        def bind_kv_cache_manager(self, manager):
+            self._kv_cache_manager = manager
+
+    monkeypatch.setattr(base, "KVConnectorBase_V1", ConnectorBase, raising=False)
     monkeypatch.setattr(base, "KVConnectorMetadata", object, raising=False)
     monkeypatch.setitem(sys.modules, base.__name__, base)
     monkeypatch.setattr(integration, "interfaces", SimpleNamespace(init_kvcached=None), raising=False)
@@ -29,34 +37,57 @@ def adapter(monkeypatch):
     return module
 
 
-def test_claim_keeps_live_ids_on_miss_and_only_maps_missing_ids(adapter):
-    manager = Mock(null_block=[0])
-    backing = adapter.PhysicalBacking(manager)
-    assert backing.claim([0])
-    manager.wait_ready.assert_called_once_with()
-    manager.alloc_exact.assert_not_called()
-    manager.alloc_exact.side_effect = [[7], None, [2, 5]]
-    assert backing.claim([7])
-    assert not backing.claim([2, 7, 5])
-    assert backing.mapped == {7}
+@pytest.mark.parametrize("version", ["0.33.0", "0.34.0rc1", "0.36.0"])
+def test_untested_versions_cannot_use_the_experimental_entry(adapter, monkeypatch, version):
+    monkeypatch.setattr(adapter, "version", lambda _: version)
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.setattr(adapter, "is_full_attention_group", lambda _: True)
+    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1))
+    with pytest.raises(ValueError, match="vLLM"):
+        adapter.MHAConnector(config, None, SimpleNamespace(kv_cache_groups=[object()]))
+
+
+def test_miss_and_abort_preserve_resident_blocks(adapter):
+    manager = Mock()
+    provider = adapter.PhysicalBacking(manager)
+    manager.alloc_exact.side_effect = [[7], None, [2, 5], [2, 5]]
+    provider.reserve((7,)).commit()
+    assert provider.reserve((2, 7, 5)) is None
+    assert provider.mapped == {7}
     manager.alloc_exact.assert_called_with([2, 5])
-    assert backing.claim([2, 7, 5])
-    assert backing.claim([7])
-    backing.release([2, 5])
+    manager.free.assert_not_called()
+
+    ticket = provider.reserve((2, 7, 5))
+    ticket.abort(may_be_live=False)
+    ticket.abort(may_be_live=False)
     manager.free.assert_called_once_with([2, 5])
-    backing.reset()
-    manager.free.assert_called_with([7])
-    assert not backing.mapped
+    assert provider.mapped == {7}
+    provider.reserve((2, 7, 5)).commit()
+    assert provider.mapped == {2, 5, 7}
 
 
-def test_missing_hooks_and_wrong_padding_id_fail_closed(adapter):
-    with pytest.raises(RuntimeError, match="backing hook"):
-        adapter.MHAConnector.bind_gpu_block_pool(None, object())
+def test_native_failure_quarantines_backing(adapter):
+    manager = Mock()
+    manager.alloc_exact.return_value = [1]
+    provider = adapter.PhysicalBacking(manager)
+    ticket = provider.reserve((1,))
+    ticket.commit()
+    ticket.abort(may_be_live=True)
+    ticket.abort(may_be_live=False)
+    manager.free.assert_not_called()
+    with pytest.raises(RuntimeError, match="Cannot reuse"):
+        provider.reserve((1,))
+
+
+def test_missing_or_occupied_hooks_fail_closed(adapter):
+    connector = object.__new__(adapter.MHAConnector)
+    with pytest.raises(RuntimeError, match="reserve_backing"):
+        connector.bind_kv_cache_manager(object())
+    with pytest.raises(RuntimeError, match="already"):
+        connector.bind_kv_cache_manager(SimpleNamespace(reserve_backing=Mock()))
     with pytest.raises(RuntimeError, match="allocation scope"):
         with adapter.BufferScope():
             pass
-    with pytest.raises(RuntimeError, match="padding ID"):
-        adapter.PhysicalBacking(Mock(null_block=[3])).claim([0])
 
 
 def test_scope_forwards_native_byte_request(adapter, monkeypatch):
@@ -88,14 +119,35 @@ def test_native_ids_require_whole_blocks_and_a_backed_tail(adapter, monkeypatch)
     monkeypatch.setattr(adapter, "cache_geometry", lambda _: geometry)
     create = Mock()
     monkeypatch.setattr(adapter, "create_cache_manager", create)
-    connector = SimpleNamespace(_kv_cache_config=object())
-    pool = Mock(num_gpu_blocks=65)
+    connector = object.__new__(adapter.MHAConnector)
+    connector._kv_cache_config = object()
+    pool = SimpleNamespace(num_gpu_blocks=65, null_block=SimpleNamespace(block_id=0))
+    native = SimpleNamespace(block_pool=pool, reserve_backing=None)
     with pytest.raises(ValueError, match="divide"):
-        adapter.MHAConnector.bind_gpu_block_pool(connector, pool)
+        connector.bind_kv_cache_manager(native)
     create.assert_not_called()
-    pool.bind_backing.assert_not_called()
     geometry.page_bytes = 32 * 1024
-    adapter.MHAConnector.bind_gpu_block_pool(connector, pool)
+    manager = create.return_value
+    manager.null_block = [3]
+    with pytest.raises(RuntimeError, match="padding ID"):
+        connector.bind_kv_cache_manager(native)
+    assert native.reserve_backing is None
+
+    create.reset_mock()
+    manager.null_block = [0]
+    native = SimpleNamespace(block_pool=pool, reserve_backing=None)
+    connector.bind_kv_cache_manager(native)
+    assert callable(native.reserve_backing)
     create.assert_called_once_with(128, geometry)
+    manager.wait_ready.assert_called_once_with()
     assert pool.num_gpu_blocks == 65
-    assert pool.kv_cache_manager is create.return_value
+    assert pool.kv_cache_manager is manager
+
+    # Reusing a resident ID does not allocate its backing a second time.
+    manager.alloc_exact.side_effect = [[1], [2]]
+    native.reserve_backing((1,)).commit()
+    native.reserve_backing((2,)).commit()
+    native.reserve_backing((1, 2)).commit()
+    assert manager.alloc_exact.call_count == 2
+    manager.alloc_exact.assert_called_with([2])
+    manager.free.assert_not_called()

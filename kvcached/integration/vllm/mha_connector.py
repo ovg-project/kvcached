@@ -22,36 +22,52 @@ from kvcached.integration.vllm.model_runner_v2 import (
 
 
 class PhysicalBacking:
-    """Keep mapped block numbers, never choose them or manage their refcounts."""
+    """Back vLLM's chosen IDs without owning the free queue or prefix cache."""
 
     def __init__(self, manager):
         self.manager = manager
         self.mapped: set[int] = set()
+        self.quarantined = False
 
-    def claim(self, ids):
-        if ids == [0]:
-            self.manager.wait_ready()
-            if self.manager.null_block != ids:
-                raise RuntimeError("Native padding ID differs from the mapped null block")
-            return True
+    def reserve(self, ids: tuple[int, ...]):
+        # Admission is synchronous. A cached block at refcount zero still owns
+        # its backing. Keep it until vLLM can report safe release after readers.
+        if self.quarantined:
+            raise RuntimeError("Cannot reuse backing after a native allocation failure")
         missing = [i for i in ids if i not in self.mapped]
-        if not missing:
-            return True
-        result = self.manager.alloc_exact(missing)
-        if result is None:
-            return False
-        if result != missing:
-            raise RuntimeError("Physical provider returned a different block set")
-        self.mapped.update(missing)
-        return True
+        ticket = _Reservation(self, missing)
+        if missing:
+            result = self.manager.alloc_exact(missing)
+            if result is None:
+                return None  # alloc_exact already rolled back the whole batch.
+            if result != missing:
+                self.quarantined = True
+                raise RuntimeError("Physical provider returned a different block set")
+        return ticket
 
-    def release(self, ids):
-        if ids:
-            self.manager.free(ids)
-            self.mapped.difference_update(ids)
 
-    def reset(self):
-        self.release(list(self.mapped))
+class _Reservation:
+    def __init__(self, backing: PhysicalBacking, added: list[int]):
+        self.backing = backing
+        self.added = added
+        self.aborted = False
+
+    def commit(self) -> None:
+        if self.aborted:
+            raise RuntimeError("Cannot commit an aborted reservation")
+        self.backing.mapped.update(self.added)
+
+    def abort(self, *, may_be_live: bool) -> None:
+        if self.aborted:
+            return
+        self.aborted = True
+        if may_be_live:
+            # Native adoption may have published some of these IDs. No safe
+            # release or generation notification exists in the RFC yet.
+            self.backing.quarantined = True
+        elif self.added:
+            self.backing.mapped.difference_update(self.added)
+            self.backing.manager.free(self.added)
 
 
 class BufferScope(AbstractContextManager):
@@ -82,9 +98,10 @@ class MHAConnector(KVConnectorBase_V1):
         super().__init__(vllm_config, role, kv_cache_config)
         p = vllm_config.parallel_config
         groups = kv_cache_config.kv_cache_groups
+        if Version(version("vllm")).public not in ("0.34.0", "0.35.0"):
+            raise ValueError("This integration requires vLLM 0.34.0 or 0.35.0")
         if (
-            Version(version("vllm")).public not in ("0.34.0", "0.35.0")
-            or p.tensor_parallel_size != 1
+            p.tensor_parallel_size != 1
             or p.pipeline_parallel_size != 1
             or not CONTIGUOUS_LAYOUT
             or len(groups) != 1
@@ -95,20 +112,28 @@ class MHAConnector(KVConnectorBase_V1):
     def get_mem_pool_context(self):
         return BufferScope()
 
-    def bind_gpu_block_pool(self, gpu_block_pool):
-        if not hasattr(gpu_block_pool, "bind_backing"):
-            raise RuntimeError("Missing vLLM block backing hook")
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        if not hasattr(kv_cache_manager, "reserve_backing"):
+            raise RuntimeError("Missing vLLM reserve_backing hook")
+        if kv_cache_manager.reserve_backing is not None:
+            raise RuntimeError("vLLM already has a backing provider")
+        pool = kv_cache_manager.block_pool
         geometry = cache_geometry(self._kv_cache_config)
         blocks_per_page, remainder = divmod(geometry.physical_page_size, geometry.page_bytes)
         if remainder:
             raise ValueError("Packed KV block bytes must divide the physical page size")
         # The page allocator rounds down. Cover the final native ID without
         # exposing padding IDs to vLLM's free queue.
-        count = gpu_block_pool.num_gpu_blocks
+        count = pool.num_gpu_blocks
         manager = create_cache_manager(count + (-count % blocks_per_page), geometry)
-        gpu_block_pool.bind_backing(PhysicalBacking(manager))
+        # Padding is never in a preview of new IDs. Back it before scheduling.
+        manager.wait_ready()
+        if manager.null_block != [pool.null_block.block_id]:
+            raise RuntimeError("Native padding ID differs from the mapped null block")
+        super().bind_kv_cache_manager(kv_cache_manager)
+        kv_cache_manager.reserve_backing = PhysicalBacking(manager).reserve
         # Keep the existing EngineCore control and GPU release fence.
-        gpu_block_pool.kv_cache_manager = manager
+        pool.kv_cache_manager = manager
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         return 0, False
