@@ -33,7 +33,7 @@ from kvcached.utils import KVCachedConfigError, get_kvcached_logger
 logger = get_kvcached_logger()
 
 OFFLOADING_CONNECTOR = "OffloadingConnector"
-SUPPORTED_RANGE = ">=0.29.0,<0.31.0.dev0"
+SUPPORTED_RANGE = "stable,>=0.29.0,<0.35.0 || 0.35.0"
 
 
 def _connector_names(kv_transfer_config: Any) -> list[str]:
@@ -64,7 +64,7 @@ def check_offloading_config(vllm_config: Any, version: str | None) -> None:
     if "SimpleCPUOffloadConnector" in names:
         raise KVCachedConfigError(
             "kvcached cannot pin transfers made by SimpleCPUOffloadConnector; "
-            "disable KV offloading, or use OffloadingConnector on vLLM 0.29 or 0.30 "
+            "disable KV offloading, or use OffloadingConnector on stable vLLM 0.29-0.35 "
             "with VLLM_USE_SIMPLE_KV_OFFLOAD=0"
         )
     if OFFLOADING_CONNECTOR not in names:
@@ -78,7 +78,8 @@ def check_offloading_config(vllm_config: Any, version: str | None) -> None:
     if (
         names[0] != OFFLOADING_CONNECTOR
         or not (version and VersionRange(SUPPORTED_RANGE).contains(version))
-        or not getattr(vllm_config, "use_v2_model_runner", False)
+        # vLLM removed both V1 and the runner selector in 0.34.
+        or not getattr(vllm_config, "use_v2_model_runner", VersionRange(">=0.34.0").contains(version))
         or any(int(getattr(parallel_config, name, 1)) != 1 for name in (
             "data_parallel_size", "prefill_context_parallel_size",
             "decode_context_parallel_size", "nnodes", "nnodes_within_dp"))
@@ -89,7 +90,7 @@ def check_offloading_config(vllm_config: Any, version: str | None) -> None:
     ):
         raise KVCachedConfigError(
             "kvcached supports vLLM CPU KV offloading (OffloadingConnector, "
-            "--kv-offloading-size) only as the sole connector on vLLM 0.29-0.30 "
+            "--kv-offloading-size) only as the sole connector on stable vLLM 0.29-0.35 "
             "with Model Runner V2, positive TP/PP, DP=1 and no context "
             "parallelism, on one node (mp executor for TP*PP>1); "
             "remove --kv-offloading-size or disable kvcached"
@@ -166,8 +167,10 @@ class OffloadCopyPins:
 
     def _hold_windowed_blocks(self, scheduler_output: Any) -> None:
         # The same request data the connector extends its block lists from.
-        for req_id, new_block_ids, resumed in self.yield_req_data(scheduler_output):
-            if resumed:
+        for req_id, new_block_ids, replace_table in self.yield_req_data(scheduler_output):
+            # Before 0.33 this flag meant resume. Newer releases also set
+            # it on first admission, when there are no old holds to drop.
+            if replace_table:
                 self._drop(req_id)
             if not new_block_ids:
                 continue
