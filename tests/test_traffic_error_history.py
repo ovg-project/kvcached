@@ -4,7 +4,7 @@
 """Request history keeps a bounded copy of upstream error bodies."""
 
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack
 from importlib.util import find_spec
 from types import ModuleType
 from unittest.mock import patch
@@ -12,10 +12,9 @@ from unittest.mock import patch
 
 def test_request_history_bounds_error_message():
     # Keep the torch stub and modules that import it local to this test.
-    missing_torch = "torch" not in sys.modules and find_spec("torch") is None
-    imports = (patch.dict(sys.modules, torch=ModuleType("torch"))
-               if missing_torch else nullcontext())
-    with imports:
+    with ExitStack() as stack:
+        if "torch" not in sys.modules and find_spec("torch") is None:
+            stack.enter_context(patch.dict(sys.modules, torch=ModuleType("torch")))
         from controller.traffic_monitor import TrafficMonitor
 
     monitor = TrafficMonitor()
