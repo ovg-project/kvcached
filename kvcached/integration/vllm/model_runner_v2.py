@@ -673,14 +673,9 @@ def validate_stage_mappings(configs):
         raise KVCachedConfigError("Pipeline stages map KV block IDs to different physical pages")
 
 
-def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None,
-                      *, native_allocate=None):
-    """Reserve raw native storage and let vLLM construct its configured views."""
+def _prepare_kv_allocation(config, device, layout, kernel_block_sizes):
     import torch
-    from vllm.v1.kv_cache_interface import (
-        compute_layer_kv_cache_shape_bytes,
-        create_kv_cache_views,
-    )
+    from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 
     from kvcached.integration.vllm import interfaces as kvi
 
@@ -754,16 +749,31 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
             )
         placements.append((tensor, spec, kernel_size))
 
-    if CONTIGUOUS_LAYOUT and native_allocate is not None:
-        def allocate(size):
-            return reserve_backing()[0][:size]
+    return geometry, placements, reserve_backing
 
-        native_views = native_allocate(config, device, layout, kernel_block_sizes, allocate=allocate)
-        kvi.logger.info(
-            "kvcached MRV2 native KV views: pools=%d blocks=%d layout=%s",
-            geometry.num_pools, config.num_blocks, layout.name,
-        )
-        return native_views
+
+def _allocate_packed_buffer(config, device, layout, kernel_block_sizes, size):
+    """vLLM 0.34+ calls this inside its KV pool, before creating any views."""
+    from kvcached.integration.vllm import interfaces as kvi
+
+    geometry, _, reserve = _prepare_kv_allocation(config, device, layout, kernel_block_sizes)
+    if size != config.num_blocks * geometry.page_bytes * geometry.num_pools:
+        raise KVCachedConfigError("Native KV allocation size differs from the packed KV plan")
+    buffer = reserve()[0][:size]
+    kvi.logger.info(
+        "kvcached MRV2 native KV views: pools=%d blocks=%d layout=%s",
+        geometry.num_pools, config.num_blocks, layout.name,
+    )
+    return buffer
+
+
+def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None):
+    """Older runners and per-layer pools need explicit view placement."""
+    from vllm.v1.kv_cache_interface import create_kv_cache_views
+
+    from kvcached.integration.vllm import interfaces as kvi
+
+    geometry, placements, reserve_backing = _prepare_kv_allocation(config, device, layout, kernel_block_sizes)
     raw = reserve_backing()
 
     caches: dict[str, Any] = {}
@@ -801,6 +811,8 @@ class ModelRunnerV2Patch(BasePatch):
     patch_name = "model_runner_v2"
 
     def apply(self, module) -> bool:
+        from inspect import signature
+
         from vllm.v1.worker.gpu import attn_utils
 
         from kvcached.integration.vllm.patches import _should_enable_async_sched
@@ -812,7 +824,6 @@ class ModelRunnerV2Patch(BasePatch):
             return True
         original_init = runner.__init__
         original_initialize = runner.initialize_kv_cache
-        original_allocate = attn_utils.allocate_kv_cache
         original_discovery = module.init_attn_backend
 
         @wraps(original_discovery)
@@ -859,21 +870,46 @@ class ModelRunnerV2Patch(BasePatch):
             finally:
                 _persistent_allocation.reset(token)
 
-        @wraps(original_allocate)
-        def scoped_allocate(*args, **kwargs):
-            if _persistent_allocation.get():
-                if "allocate" in kwargs:
-                    if kwargs.pop("allocate") is not None:
+        # 0.34 added the keyword-only allocate callback to init_kv_cache.
+        # Only the runner's own call needs backing. Leave the shared allocator
+        # untouched, including for other allocations during runner setup.
+        if CONTIGUOUS_LAYOUT and hasattr(module, "init_kv_cache") and (
+            "allocate" in signature(module.init_kv_cache).parameters
+        ):
+            original_cache = module.init_kv_cache
+
+            @wraps(original_cache)
+            def init_cache(forward_context, kv_cache_config, device, kernel_block_sizes,
+                           vllm_config, *args, **kwargs):
+                if _persistent_allocation.get():
+                    if kwargs.get("allocate") is not None:
                         raise KVCachedConfigError("A second allocator cannot back KVCached KV tensors")
-                    return allocate_kv_cache(*args, **kwargs, native_allocate=original_allocate)
-                return allocate_kv_cache(*args, **kwargs)
-            return original_allocate(*args, **kwargs)
+                    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+                    kwargs["allocate"] = partial(
+                        _allocate_packed_buffer, kv_cache_config, device, layout, kernel_block_sizes
+                    )
+                return original_cache(
+                    forward_context, kv_cache_config, device, kernel_block_sizes, vllm_config, *args, **kwargs
+                )
+
+            module.init_kv_cache = init_cache
+        else:
+            original_allocate = attn_utils.allocate_kv_cache
+
+            @wraps(original_allocate)
+            def scoped_allocate(*args, **kwargs):
+                if _persistent_allocation.get():
+                    if kwargs.pop("allocate", None) is not None:
+                        raise KVCachedConfigError("A second allocator cannot back KVCached KV tensors")
+                    return allocate_kv_cache(*args, **kwargs)
+                return original_allocate(*args, **kwargs)
+
+            attn_utils.allocate_kv_cache = scoped_allocate
 
         self._mark_as_patched(initialize_cache)
         runner.__init__ = initialize_worker
         runner.initialize_kv_cache = initialize_cache
         module.init_attn_backend = discover_attention
-        attn_utils.allocate_kv_cache = scoped_allocate
         return True
 
 
