@@ -23,6 +23,7 @@ from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.sglang.hicache import HICACHE_RANGE
 from kvcached.integration.sglang.rank_groups import reduce_tensor, stage_cpu_groups
+from kvcached.integration.sglang.scheduler.pipeline import scheduler_parallel
 from kvcached.integration.sglang.scheduler.rank_plan import request_slot
 from kvcached.integration.version_utils import VersionAwarePatch, version_range
 from kvcached.utils import get_kvcached_logger
@@ -959,7 +960,7 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
     if cache.pp_size > 1:
         # DP-attention replicas can enter the vote independently, while control
         # broadcasts and MLP batch gathers synchronize the entire TP stage.
-        if scheduler.ps.attn_dp_size > 1:
+        if scheduler_parallel(scheduler).attn_dp_size > 1:
             return
         # The regular loop forwards the current requests before polling the
         # cache. The P/D loops forward more control traffic after the poll.
@@ -1211,7 +1212,13 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         # Dispatch finishes before the normal and overlap loops check pause.
         dispatch = scheduler.process_input_requests
         revision = prefix_cache_retention._policy.applied_revision
-        paused = scheduler._engine_paused
+
+        def is_paused() -> bool:
+            # SGLang 1.0 tracks pauses separately from inputs held for a later step.
+            state = getattr(scheduler, "pause_state", None)
+            return state.paused if state is not None else scheduler._engine_paused
+
+        paused = is_paused()
         skipped_paused = 0
 
         @functools.wraps(dispatch)
@@ -1229,10 +1236,11 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
                 set_cold_admission(group_zero and group_write_through)
                 retry_delay = skip_votes = 0
             result = dispatch(recv_reqs)
-            if changed or paused != scheduler._engine_paused or recv_reqs:
+            now_paused = is_paused()
+            if changed or paused != now_paused or recv_reqs:
                 stamp = None
                 skipped_paused = 0
-            if scheduler._engine_paused and enabled is not False:
+            if now_paused and enabled is not False:
                 # An empty paused dispatch can close sessions and complete a
                 # deferred cache flush. Both invalidate local priority/path data.
                 # Only shared inputs and the poll counter schedule collectives.
@@ -1240,7 +1248,7 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
                     skipped_paused -= 1
                 elif trim(True) is not None:
                     skipped_paused = _RECHECK_POLLS - 1
-            paused = scheduler._engine_paused
+            paused = now_paused
             return result
 
         scheduler.process_input_requests = process_requests

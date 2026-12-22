@@ -849,7 +849,8 @@ def test_lowering_limit_terminates_only_unowned_waiting_prefetches(monkeypatch, 
 
 
 @pytest.mark.parametrize("change", ["session", "flush", "request"])
-def test_paused_continuation_refreshes_after_tree_changes(monkeypatch, change):
+@pytest.mark.parametrize("pause_fields", [dict(_engine_paused=True), dict(pause_state=SimpleNamespace(paused=True))])
+def test_paused_continuation_refreshes_after_tree_changes(monkeypatch, change, pause_fields):
     root = Leaf(-1, None)
     children = []
     for token in range(0, 32, 2):
@@ -890,8 +891,9 @@ def test_paused_continuation_refreshes_after_tree_changes(monkeypatch, change):
                     child.parent.parent = cache.root_node
 
     cache._evict_backuped = evict
-    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, _engine_paused=True,
-                                session_controller=SimpleNamespace(sessions=sessions), process_input_requests=dispatch)
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True,
+                                session_controller=SimpleNamespace(sessions=sessions),
+                                process_input_requests=dispatch, **pause_fields)
     monkeypatch.setattr(retention, "get_prefix_cache_retention_limit", lambda: 0)
     retention.install_parallel_hicache_retention(scheduler)
     scheduler.process_input_requests([])
@@ -1495,17 +1497,21 @@ def test_retention_agrees_across_attention_and_pipeline_groups(tmp_path):
     torch.multiprocessing.spawn(_exercise, args=((tmp_path / "store").as_uri(),), nprocs=4)
 
 
-def test_unlimited_pipeline_keeps_native_scheduler_and_leaf_set(monkeypatch):
+@pytest.mark.parametrize("attn_dp_size", [1, 2])
+def test_unlimited_pipeline_keeps_native_scheduler_and_leaf_set(monkeypatch, attn_dp_size):
     cache = SimpleNamespace(pp_size=4, pp_rank=0, cache_controller=SimpleNamespace(write_policy="write_through"),
                             evictable_leaves=set(), check_hicache_events=lambda: None, _all_reduce=lambda *_: None)
-    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, ps=SimpleNamespace(attn_dp_size=1),
+    # SGLang 0.5.21+ keeps the attention topology in the runtime context.
+    parallel = SimpleNamespace(attn_dp_size=attn_dp_size)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace(get_parallel=lambda: parallel))
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, pp_group=object(),
                                 disaggregation_mode=SimpleNamespace(value="null"))
     votes = []
     monkeypatch.setattr(retention, "_reduce_victims", lambda data, op: votes.append(data.tolist()))
     monkeypatch.setattr(retention, "get_prefix_cache_retention_limit", lambda: -1)
     native_cache, native_scheduler = vars(cache).copy(), vars(scheduler).copy()
     retention.install_parallel_hicache_retention(scheduler)
-    assert votes == [[0, 0, 1, 0]]
+    assert votes == ([[0, 0, 1, 0]] if attn_dp_size == 1 else [])
     assert vars(scheduler) == native_scheduler and vars(cache) == native_cache
     assert cache.evictable_leaves is native_cache["evictable_leaves"]
 
