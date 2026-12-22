@@ -417,21 +417,31 @@ def _config(connector="OffloadingConnector", tp=1, pp=1, v2=True, nested=None,
     )
 
 
-@pytest.mark.parametrize("version", ["0.29.0", "0.30.0"])
+@pytest.mark.parametrize("version", [
+    "0.29.0", "0.30.0", "0.31.0", "0.32.0", "0.33.0", "0.34.0", "0.35.0", "0.35.0+cu130",
+])
 @pytest.mark.parametrize("tp,pp", [(1, 1), (2, 1), (3, 1), (5, 1), (8, 1),
                                   (1, 2), (1, 3), (3, 2), (2, 3)])
 def test_offloading_is_allowed_where_copies_are_pinned(version, tp, pp):
     from kvcached.integration.vllm.offload_pins import check_offloading_config
 
-    check_offloading_config(_config(tp=tp, pp=pp), version)
+    config = _config(tp=tp, pp=pp)
+    if version.startswith(("0.34.", "0.35.")):
+        del config.use_v2_model_runner  # V1 and the selector were removed together.
+    check_offloading_config(config, version)
 
 
 @pytest.mark.parametrize("version,config", [
     ("0.28.0", _config()),
-    ("0.31.0", _config()),
+    ("0.36.0", _config()),
+    ("0.35.1", _config()),
+    ("0.35.0rc0", _config()),
+    ("0.30.0.post1.dev1", _config()),
     ("0.31.0rc5", _config()),
     ("0.31.0.dev10", _config()),
     ("0.30.0", _config(v2=False)),
+    ("0.33.0", _config(v2=False)),
+    ("0.35.0", _config(v2=False)),
     ("0.30.0", _config(tp=2, data_parallel_size=2)),
     ("0.30.0", _config(tp=2, prefill_context_parallel_size=2)),
     ("0.30.0", _config(tp=2, decode_context_parallel_size=2)),
@@ -454,7 +464,7 @@ def test_offloading_is_rejected_elsewhere(version, config):
         check_offloading_config(config, version)
 
 
-@pytest.mark.parametrize("version", ["0.30.0", "0.31.0"])
+@pytest.mark.parametrize("version", ["0.30.0", "0.31.0", "0.35.0"])
 def test_simple_cpu_offload_is_rejected_before_pool_creation(version):
     from kvcached.integration.vllm.offload_pins import check_offloading_config
     from kvcached.utils import KVCachedConfigError
@@ -638,14 +648,18 @@ def offload_capacity(monkeypatch):
     monkeypatch.setitem(sys.modules, native.__name__, native)
     monkeypatch.setattr(offload_config, "enable_kvcached", lambda: True)
 
-    def cache(attention=1, state=0, packed=False, padding=0):
+    def cache(attention=1, state=0, packed=False, padding=0, *, per_layer=False):
         pools = max(attention, state)
         blocks, page = 8, 16
         size = blocks * page * pools + padding
         tensors, groups = [], []
         for prefix, count, spec in (("a", attention, Attention()), ("s", state, State())):
             names = [f"{prefix}{i}" for i in range(count)]
-            groups.append(types.SimpleNamespace(layer_names=names, kv_cache_spec=spec))
+            if per_layer:
+                groups.append(types.SimpleNamespace(
+                    layer_names=names, kv_cache_specs=dict.fromkeys(names, spec)))
+            else:
+                groups.append(types.SimpleNamespace(layer_names=names, kv_cache_spec=spec))
             if names:
                 tensors.append(types.SimpleNamespace(
                     size=size, layers=names, offset=0,
@@ -664,9 +678,11 @@ def offload_capacity(monkeypatch):
 
 
 @pytest.mark.parametrize("tp,pp", [(3, 1), (1, 3), (3, 2), (2, 3)])
-def test_cpu_budget_counts_every_private_rank_copy(offload_capacity, tp, pp):
+@pytest.mark.parametrize("per_layer", [False, True], ids=["group-spec", "layer-specs"])
+def test_cpu_budget_counts_every_private_rank_copy(offload_capacity, tp, pp, per_layer):
     cap = offload_capacity
-    caches = [cap.cache(attention=1) if rank < tp else cap.cache(attention=0, state=2)
+    caches = [cap.cache(attention=1, per_layer=per_layer) if rank < tp
+              else cap.cache(attention=0, state=2, per_layer=per_layer)
               for rank in range(tp * pp)]
     per_chunk = 2 * sum(16 if rank < tp else 32 for rank in range(tp * pp))
     cfg = cap.config(tp, pp, budget=per_chunk * 7 + per_chunk - 1, chunk=2)

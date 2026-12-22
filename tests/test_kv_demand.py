@@ -189,6 +189,8 @@ def vllm_patches(monkeypatch):
 class _Coordinator:
     def __init__(self) -> None:
         self.needs: list[int] = []
+        self.allocate_new_computed_blocks = mock.Mock()
+        self.allocate_new_blocks = mock.Mock()
 
     def get_num_blocks_to_allocate(self, **kwargs: Any) -> int:
         return self.needs.pop(0)

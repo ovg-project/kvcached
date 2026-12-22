@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import partial, wraps
-from math import lcm, prod
+from math import gcd, lcm, prod
 from typing import Any
 
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
@@ -18,7 +18,6 @@ from kvcached.kv_geometry import (
     check_page_geometry,
     has_zero_capacity_pages,
     select_page_size,
-    whole_blocks_in_pages,
 )
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
@@ -108,7 +107,7 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
                     continue
                 unit = stride // pools
                 page = get_page_size_for_block(unit, PAGE_SIZE)
-                if not has_zero_capacity_pages(unit, page):
+                if unit <= page:
                     by_ratio.setdefault(Fraction(page, unit), (stride, pools))
         choices[size, count] = by_ratio
     ratios = set.intersection(*(set(options) for options in choices.values()))
@@ -137,11 +136,12 @@ def _pipeline_dsa_plan(worker_specs, available_memory, block_override, max_model
                                 for k, size in bundles.items()))
         shortfall = max(max(0, 2 * size - headroom[k], size - allowances[k]) for k, size in bundles.items())
         required = 1 + (max(0, max_model_len) + block_size - 1) // block_size
-        funded_blocks = whole_blocks_in_pages(funded, ratio.denominator, ratio.numerator)
-        whole = whole_blocks_in_pages(pages, ratio.denominator, ratio.numerator)
+        # Adjacent funded pages also back blocks straddling their boundary.
+        funded_blocks = funded * ratio.numerator // ratio.denominator
+        whole = pages * ratio.numerator // ratio.denominator
         return (all(bundles[k] <= allowances[k] for k in choices), auto_fit or whole >= required,
                 -shortfall, whole >= required, funded_blocks >= required,
-                whole_blocks_in_pages(startup, ratio.denominator, ratio.numerator),
+                startup * ratio.numerator // ratio.denominator,
                 funded_blocks,
                 whole, blocks)
 
@@ -196,10 +196,7 @@ def with_pipeline_dsa_geometry(plan):
                         raise KVCachedConfigError("Native DSA placement disagrees with the pipeline plan")
                     # The native scheduler deep-copies the worker descriptors.
                     # The tensor also survives replacement of the worker's layer groups.
-                    if hasattr(config.kv_cache_groups[0], "manager_config"):
-                        config._kvcached_dsa_pool_count = pools
-                    else:
-                        tensor._kvcached_dsa_pool_count = pools
+                    _dsa_pool_owner(config)._kvcached_dsa_pool_count = pools
                     geometry = cache_geometry(config)
                     limits.append(geometry.allocatable_blocks(config.num_blocks) * geometry.block_size * dcp)
                 limit = min(limits)
@@ -280,7 +277,7 @@ def _local_dsa_stride(specs, native_bytes, block_size):
     alignment = _dsa_stride_alignment(specs, block_size, rows)
     stride = (native_bytes + alignment - 1) // alignment * alignment
     # At the upper bound all owners divide the backing. Prefer the first
-    # smaller stride whose resulting VMM pages can each hold a whole block.
+    # smaller stride whose per-pool block fits the configured page size.
     upper = (native_bytes + alignment * owners - 1) // (alignment * owners) * alignment * owners
     while stride < upper:
         count = _packed_pool_count(stride // block_size, owners)
@@ -342,7 +339,7 @@ class CacheGeometry:
     def allocatable_blocks(self, backing_blocks: int) -> int:
         """Whole blocks available to requests after reserving the null block."""
         pages = backing_blocks * self.page_bytes // self.physical_page_size
-        whole = whole_blocks_in_pages(pages, self.page_bytes, self.physical_page_size)
+        whole = pages * self.physical_page_size // self.page_bytes
         return max(0, whole - 1)
 
 
@@ -480,9 +477,11 @@ def _manager_geometry_inputs(groups):
         # A projected PP group retains the global policy even when this rank
         # owns none of its layers. Only local specs consume worker storage.
         local_specs.extend(group.kv_cache_specs.values())
-    if len(token_block_sizes) != 1 or not local_specs:
-        raise KVCachedConfigError("Elastic KV backing requires local storage and one attention block size")
-    return local_specs, token_block_sizes.pop(), has_ring
+    if not token_block_sizes or not local_specs:
+        raise KVCachedConfigError("Elastic KV backing requires local storage and an attention group")
+    # With layer-outer layouts vLLM equalizes pages by scaling each group's
+    # block size, so attention groups can differ. Their gcd divides every page.
+    return local_specs, gcd(*token_block_sizes), has_ring
 
 
 def cache_geometry(config: Any) -> CacheGeometry:
@@ -518,7 +517,7 @@ def cache_geometry(config: Any) -> CacheGeometry:
         # A contiguous allocation has one address range. Its physical pool
         # count need not match the number of views (e.g. DSA layers that
         # share top-k). Keep the largest count that gives equal whole cells.
-        owner = config if hasattr(groups[0], "manager_config") else config.kv_cache_tensors[0]
+        owner = _dsa_pool_owner(config)
         planned_pools = getattr(owner, "_kvcached_dsa_pool_count", None)
         num_pools = planned_pools if planned_pools is not None else _packed_pool_count(cell_bytes, num_pools)
         page_bytes = packed_bytes // num_pools
@@ -623,9 +622,63 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
             )
 
 
+def _dsa_pool_owner(config):
+    # Manager-owned groups use slotted tensor descriptors.
+    return config if hasattr(config.kv_cache_groups[0], "manager_config") else config.kv_cache_tensors[0]
+
+
+def _prefer_compact_dsa_pools(configs):
+    """Subdivide packed DSA mappings without changing native strides or increasing any grant."""
+    geometries = []
+    for config in configs:
+        if len(config.kv_cache_groups) != 1:
+            return
+        group = config.kv_cache_groups[0]
+        if not hasattr(group, "manager_config"):
+            group = group.kv_cache_spec
+        layers = getattr(group, "kv_cache_specs", None)
+        if not layers:
+            return
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        specs = layers.values()
+        if not all(type(spec) is MLAAttentionSpec for spec in specs) or len({s.page_size_bytes for s in specs}) < 2:
+            return
+        geometries.append(cache_geometry(config))
+
+    first = geometries[0]
+    stride = first.page_bytes * first.num_pools
+    # At the configured page size all ranks need the same bytes per block per pool.
+    # An exact subdivision of the old compound page preserves every previously
+    # funded block, including at a tight physical quota or virtual reservation.
+    minimum = max(1, (stride + PAGE_SIZE - 1) // PAGE_SIZE)
+    for pools in range(minimum, first.num_pools + 1):
+        unit, rem = divmod(stride, pools)
+        if rem or unit % first.block_size:
+            continue
+        counts = []
+        for g in geometries:
+            count, rem = divmod(g.page_bytes * g.num_pools, unit)
+            if (rem or not 1 <= count <= g.num_pools or g.block_size != first.block_size
+                    or (g.physical_page_size * g.num_pools) % (PAGE_SIZE * count)):
+                break
+            counts.append(count)
+        else:
+            for config, count in zip(configs, counts):
+                _dsa_pool_owner(config)._kvcached_dsa_pool_count = count
+            return
+
+
 def check_worker_geometry(configs):
     """A single elastic block pool issues the same page IDs to every rank."""
-    if len(configs) < 2 or not any(cfg.kv_cache_groups for cfg in configs):
+    if not configs or not any(cfg.kv_cache_groups for cfg in configs):
+        return
+    if CONTIGUOUS_LAYOUT:
+        _prefer_compact_dsa_pools(configs)
+    if len(configs) < 2:
+        return
+    if any(hasattr(group, "manager_config") for cfg in configs for group in cfg.kv_cache_groups):
+        validate_stage_mappings(configs)
         return
 
     def blocks_per_page(config):
@@ -656,14 +709,9 @@ def validate_stage_mappings(configs):
         raise KVCachedConfigError("Pipeline stages map KV block IDs to different physical pages")
 
 
-def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None,
-                      *, native_allocate=None):
-    """Reserve raw native storage and let vLLM construct its configured views."""
+def _prepare_kv_allocation(config, device, layout, kernel_block_sizes):
     import torch
-    from vllm.v1.kv_cache_interface import (
-        compute_layer_kv_cache_shape_bytes,
-        create_kv_cache_views,
-    )
+    from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 
     from kvcached.integration.vllm import interfaces as kvi
 
@@ -678,8 +726,12 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
         per_pool_bytes = torch.cuda.get_device_properties(device).total_memory // geometry.num_pools
         page_size = geometry.physical_page_size
         per_pool_bytes = per_pool_bytes // page_size * page_size
-        if config.num_blocks * geometry.page_bytes > per_pool_bytes:
+        required = config.num_blocks * geometry.page_bytes
+        if required > per_pool_bytes:
             raise KVCachedConfigError("Configured KV blocks exceed the native virtual reservation")
+        if CONTIGUOUS_LAYOUT and hasattr(_dsa_pool_owner(config), "_kvcached_dsa_pool_count"):
+            # Include the final partially used page in the native reservation.
+            per_pool_bytes = (required + page_size - 1) // page_size * page_size
         return kvi.create_kv_tensors(
             per_pool_bytes, 1, str(device), geometry.num_pools, num_kv_buffers=1,
             unified_pool=True, page_size=page_size,
@@ -733,16 +785,31 @@ def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=
             )
         placements.append((tensor, spec, kernel_size))
 
-    if CONTIGUOUS_LAYOUT and native_allocate is not None:
-        def allocate(size):
-            return reserve_backing()[0][:size]
+    return geometry, placements, reserve_backing
 
-        native_views = native_allocate(config, device, layout, kernel_block_sizes, allocate=allocate)
-        kvi.logger.info(
-            "kvcached MRV2 native KV views: pools=%d blocks=%d layout=%s",
-            geometry.num_pools, config.num_blocks, layout.name,
-        )
-        return native_views
+
+def _allocate_packed_buffer(config, device, layout, kernel_block_sizes, size):
+    """vLLM 0.34+ calls this inside its KV pool, before creating any views."""
+    from kvcached.integration.vllm import interfaces as kvi
+
+    geometry, _, reserve = _prepare_kv_allocation(config, device, layout, kernel_block_sizes)
+    if size != config.num_blocks * geometry.page_bytes * geometry.num_pools:
+        raise KVCachedConfigError("Native KV allocation size differs from the packed KV plan")
+    buffer = reserve()[0][:size]
+    kvi.logger.info(
+        "kvcached MRV2 native KV views: pools=%d blocks=%d layout=%s",
+        geometry.num_pools, config.num_blocks, layout.name,
+    )
+    return buffer
+
+
+def allocate_kv_cache(config: Any, device: Any, layout: Any, kernel_block_sizes=None):
+    """Older runners and per-layer pools need explicit view placement."""
+    from vllm.v1.kv_cache_interface import create_kv_cache_views
+
+    from kvcached.integration.vllm import interfaces as kvi
+
+    geometry, placements, reserve_backing = _prepare_kv_allocation(config, device, layout, kernel_block_sizes)
     raw = reserve_backing()
 
     caches: dict[str, Any] = {}
@@ -780,6 +847,8 @@ class ModelRunnerV2Patch(BasePatch):
     patch_name = "model_runner_v2"
 
     def apply(self, module) -> bool:
+        from inspect import signature
+
         from vllm.v1.worker.gpu import attn_utils
 
         from kvcached.integration.vllm.patches import _should_enable_async_sched
@@ -791,7 +860,6 @@ class ModelRunnerV2Patch(BasePatch):
             return True
         original_init = runner.__init__
         original_initialize = runner.initialize_kv_cache
-        original_allocate = attn_utils.allocate_kv_cache
         original_discovery = module.init_attn_backend
 
         @wraps(original_discovery)
@@ -838,21 +906,46 @@ class ModelRunnerV2Patch(BasePatch):
             finally:
                 _persistent_allocation.reset(token)
 
-        @wraps(original_allocate)
-        def scoped_allocate(*args, **kwargs):
-            if _persistent_allocation.get():
-                if "allocate" in kwargs:
-                    if kwargs.pop("allocate") is not None:
+        # 0.34 added the keyword-only allocate callback to init_kv_cache.
+        # Only the runner's own call needs backing. Leave the shared allocator
+        # untouched, including for other allocations during runner setup.
+        if CONTIGUOUS_LAYOUT and hasattr(module, "init_kv_cache") and (
+            "allocate" in signature(module.init_kv_cache).parameters
+        ):
+            original_cache = module.init_kv_cache
+
+            @wraps(original_cache)
+            def init_cache(forward_context, kv_cache_config, device, kernel_block_sizes,
+                           vllm_config, *args, **kwargs):
+                if _persistent_allocation.get():
+                    if kwargs.get("allocate") is not None:
                         raise KVCachedConfigError("A second allocator cannot back KVCached KV tensors")
-                    return allocate_kv_cache(*args, **kwargs, native_allocate=original_allocate)
-                return allocate_kv_cache(*args, **kwargs)
-            return original_allocate(*args, **kwargs)
+                    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+                    kwargs["allocate"] = partial(
+                        _allocate_packed_buffer, kv_cache_config, device, layout, kernel_block_sizes
+                    )
+                return original_cache(
+                    forward_context, kv_cache_config, device, kernel_block_sizes, vllm_config, *args, **kwargs
+                )
+
+            module.init_kv_cache = init_cache
+        else:
+            original_allocate = attn_utils.allocate_kv_cache
+
+            @wraps(original_allocate)
+            def scoped_allocate(*args, **kwargs):
+                if _persistent_allocation.get():
+                    if kwargs.pop("allocate", None) is not None:
+                        raise KVCachedConfigError("A second allocator cannot back KVCached KV tensors")
+                    return allocate_kv_cache(*args, **kwargs)
+                return original_allocate(*args, **kwargs)
+
+            attn_utils.allocate_kv_cache = scoped_allocate
 
         self._mark_as_patched(initialize_cache)
         runner.__init__ = initialize_worker
         runner.initialize_kv_cache = initialize_cache
         module.init_attn_backend = discover_attention
-        attn_utils.allocate_kv_cache = scoped_allocate
         return True
 
 

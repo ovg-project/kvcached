@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
-from threading import Barrier, Event
+from threading import Barrier, Event, local
 from types import SimpleNamespace as NS
 from typing import Any
 
@@ -56,7 +56,7 @@ SOURCE = (
 )
 
 
-def native_class():
+def native_class(parallel):
     functions = {
         "event_loop_pp",
         "init_pp_loop_state",
@@ -68,6 +68,11 @@ def native_class():
         "_pp_recv_dict_from_prev_stage",
         "_pp_recv_proxy_tensors",
     }
+    optional = {
+        "_pp_record_comm_event",
+        "_pp_commit_proxy_send_work",
+        "_pp_send_proxy_to_next_stage",
+    }
     source = ast.parse(SOURCE.read_text(encoding="utf-8"))
     owner = next(
         n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "SchedulerPPMixin"
@@ -75,8 +80,12 @@ def native_class():
     nodes = [
         copy.deepcopy(n)
         for n in owner.body
-        if isinstance(n, ast.FunctionDef) and n.name in functions
+        if isinstance(n, ast.FunctionDef) and n.name in functions | optional
     ]
+    nodes.extend(
+        n for n in source.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_pp_exchange_outputs_before_forward"
+    )
     for node in nodes:
         node.decorator_list = []
     module = ast.Module(
@@ -86,9 +95,15 @@ def native_class():
         ],
         type_ignores=[],
     )
+    disabled = NS(get=lambda: False)
     globals_ = dict(
+        envs=NS(SGLANG_PP_COMM_OVERLAP=disabled, SGLANG_ENABLE_PP_SPEC=disabled,
+                SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=disabled),
+        CheckPhase=NS(BUSY="busy"),
+        nullcontext=nullcontext,
+        pp_spec_stable_rows_enabled=lambda: False,
         torch=NS(profiler=NS(record_function=lambda *args: nullcontext())),
-        get_parallel=lambda: NS(pp_async_batch_depth=0),
+        get_parallel=lambda: parallel.context,
         _is_npu=False,
         is_xpu=lambda: False,
         ScheduleBatch=Batch,
@@ -101,11 +116,13 @@ def native_class():
     exec(
         compile(ast.fix_missing_locations(module), "native_scheduler_pp_mixin.py", "exec"), globals_
     )
-    return type("Native", (), {name: globals_[name] for name in functions})
+    methods = {node.name: globals_[node.name] for node in nodes}
+    return type("Native", (), methods)
 
 
 def probe(size, early_flush, scenario="busy"):
-    Native: Any = native_class()
+    parallel = local()
+    Native: Any = native_class(parallel)
     wire: list[Queue] = [Queue() for _ in range(size)]
     barrier = Barrier(size, timeout=3)
     signatures: list[Any] = [None] * size
@@ -113,7 +130,10 @@ def probe(size, early_flush, scenario="busy"):
 
     class Scheduler(Native):
         def __init__(self, rank):
+            parallel.context = NS(pp_size=size, pp_rank=rank, pp_async_batch_depth=0)
             self.rank = rank
+            self.pause_state = NS(may_launch=lambda: True)
+            self.invariant_checker = NoOp()
             self.ps = NS(pp_size=size)
             self.pp_group = NS(
                 is_first_rank=rank == 0,
@@ -136,7 +156,18 @@ def probe(size, early_flush, scenario="busy"):
         def _pp_send_pyobj_to_next_stage(self, *args, **kwargs):
             return []
 
-        def _pp_commit_comm_work(self, work):
+        # No unified-memory allocator, pause or ingress traffic in this fixture.
+        _pp_ingest_requests = ingest_requests
+        increment_scheduler_iterations = _pp_apply_war_barrier = NoOp().noop
+        _pp_init_stage_capacity = _pp_mark_capacity_digest = NoOp().noop
+        _pp_check_capacity_digest = _pp_send_capacity_digest = NoOp().noop
+        _pp_answer_release_requests = NoOp().noop
+        _pp_send_reqs_to_next_stage = _pp_send_pyobj_to_next_stage
+
+        def _pp_result_done_event(self, metadata):
+            return NoOp()
+
+        def _pp_commit_comm_work(self, work, **kwargs):
             for item in work:
                 item.wait()
             work.clear()
@@ -171,7 +202,7 @@ def probe(size, early_flush, scenario="busy"):
                 } == data
             if self.pp_group.is_last_rank:
                 queue.append((NoOp(), Proxy(data)))
-            return NS(pp_hidden_states_proxy_tensors=Proxy(data)), NoOp()
+            return NS(pp_hidden_states_proxy_tensors=Proxy(data), can_run_cuda_graph=False), NoOp()
 
         def get_next_batch_to_run(self, running_batch, last_batch):
             if early_flush:

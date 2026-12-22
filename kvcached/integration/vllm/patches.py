@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional, 
 
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
+from kvcached.cross_page import block_pages
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
@@ -416,7 +417,6 @@ _MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0")
 _SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
 VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
-VLLM_028_PLUS_RANGE = f">=0.28.0,{_SUPPORTED_CEILING}"
 VLLM_MRV2_RANGE = f">=0.29.0,{_SUPPORTED_CEILING}"
 VLLM_NATIVE_LIFETIME_RANGE = f">=0.34.0,{_SUPPORTED_CEILING}"
 VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
@@ -1011,9 +1011,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     before = backing.unclaimed_pages
                     self._evict_block_ids(victims)
                     return backing.unclaimed_pages - before
-                evicted = len({self._page_eviction.page_id(bid) for bid in victims})
+                touched = {p for bid in victims for p in self._page_eviction.pages_for(bid)}
                 self._evict_block_ids(victims)
-                return evicted
+                return sum(n == 0 for n in self.kv_cache_manager.get_page_occupancy(list(touched)).values())
 
             def get_new_blocks(
                 self, num_blocks: int
@@ -1359,8 +1359,8 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
                     groups = [cfg.kv_cache_groups for cfg in kv_cache_configs]
                     manager_groups = any(hasattr(g, "manager_config") for local in groups for g in local)
-                    if manager_groups and len(groups) > 1:
-                        validate_stage_mappings(kv_cache_configs)
+                    if manager_groups:
+                        check_worker_geometry(kv_cache_configs)
 
                     # The scheduler keeps rank zero and 0.34 reduces uniform groups
                     # to one layer even on a single GPU. Check every spec first.
@@ -1410,6 +1410,15 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
+                parallel_config = vllm_config.parallel_config
+                # PCP repeats TP ranks within a pipeline stage. Those workers
+                # would share an IPC endpoint and miss KV page mappings.
+                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+                    raise KVCachedConfigError(
+                        "kvcached does not support prefill context parallelism (PCP). "
+                        "Set --prefill-context-parallel-size 1 or disable kvcached."
+                    )
+
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
                 # tensors outside kvcached's VMM path (issue #267); from 0.29
                 # its copies need the pins installed below. Reject the rest.
@@ -1452,8 +1461,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 from kvcached.integration.vllm.interfaces import init_kvcached
 
-                pp_size = int(vllm_config.parallel_config.pipeline_parallel_size)
-                parallel_config = vllm_config.parallel_config
+                pp_size = int(parallel_config.pipeline_parallel_size)
                 if (
                     getattr(parallel_config, "distributed_executor_backend", None)
                     == "external_launcher"
@@ -1477,7 +1485,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 # marks coordinator operations that must reach every stage.
                 init_kvcached(
                     tp_rank=0,
-                    world_size=vllm_config.parallel_config.tensor_parallel_size,
+                    world_size=parallel_config.tensor_parallel_size,
                     pp_rank=-1 if pp_size > 1 else 0,
                     is_worker=False,
                     async_sched=_should_enable_async_sched(vllm_config),
@@ -2661,6 +2669,8 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
                 kv_layout=kv_layout,
                 kernel_block_size=kernel_block_size,
                 return_meta=is_hetero,
+                padded_page_size_bytes=getattr(
+                    kv_cache_spec, "page_size_padded", None),
             )
 
             if attention_type == "HYBRID_LINEAR":
@@ -2694,6 +2704,8 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
                         meta["gpu_mem_bytes_per_layer_k_or_v"], meta["num_layers"],
                         kernel_block_size=gkbs,
                         kv_layout=_get_packed_kv_layout(gbackend) if packed_kv else "NHD",
+                        padded_page_size_bytes=getattr(
+                            gspec, "page_size_padded", None),
                     )
                     for pool_idx, layer_name in enumerate(
                             _tensor_backed_layer_names(grp, runner_only_attn_layers)):
@@ -3327,7 +3339,12 @@ def _align_block_size_to_kvcached_page(cache_config: Any, logger: Any) -> None:
     if aligned is None or aligned == block_size:
         return
     cache_config.block_size = aligned
-    if getattr(cache_config, "mamba_cache_mode", None) in ("align", "all"):
+    # vLLM 0.35 removed mamba_cache_mode. Preserve the block sizes it
+    # coupled when enabling prefix caching, including after page alignment.
+    mode = getattr(cache_config, "mamba_cache_mode", None)
+    if mode in ("align", "all") or (
+            mode is None and getattr(cache_config, "enable_prefix_caching", False)
+            and getattr(cache_config, "mamba_block_size", None) == block_size):
         cache_config.mamba_block_size = aligned
     cache_config.mamba_page_size_padded = aligned * bytes_per_token
     logger.info(
@@ -3381,7 +3398,7 @@ class HybridBlockSizeAlignPatch(VersionAwarePatch, BasePatch):
 class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     """Do not re-publish an old prompt boundary from a running Mamba state.
 
-    In 0.28/0.29 async decode, allocate_slots() can clamp cache publication
+    During async decode, allocate_slots() can clamp cache publication
     to the prompt length after the boundary's hash has moved to a CoW snapshot.
     Registering the running source again queues another copy on the next step,
     this time of an advanced state under the old hash. Keep the original
@@ -3394,8 +3411,9 @@ class MambaPartialTailPatch(VersionAwarePatch, BasePatch):
     target_module = "vllm.v1.core.single_type_kv_cache_manager"
     target_class = "MambaManager"
     patch_name = "mamba_partial_tail"
-    # From 0.32 the native reusable checkpoint precedes the prompt end.
-    supported_versions = ">=0.28.0,<0.32.0.dev0"
+    # 0.26 introduced partial tails. From 0.32 the native reusable checkpoint
+    # precedes the prompt end.
+    supported_versions = ">=0.26.0,<0.32.0.dev0"
 
     def apply(self, target_module: types.ModuleType) -> bool:
         if not self.initialize_version_info():
@@ -3477,7 +3495,7 @@ def _kvcached_target_pages(scheduler: Any, kv: Any, running: list) -> list:
                 if block_id <= 0:
                     continue  # the null block
                 references[block_id] = references.get(block_id, 0) + 1
-                pages = ([block_id * kv.block_mem_size // kv.page_size] if dense is None
+                pages = (block_pages(block_id, kv.block_mem_size, kv.page_size) if dense is None
                          else dense.layout.keys(block_id, block_id + 1))
                 for page in pages:
                     blocks.setdefault(page, set()).add(block_id)
@@ -3755,21 +3773,17 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
 
         logger = self.logger
 
-        repair_native_retry = self.detected_version is not None and VersionRange(
-            VLLM_028_PLUS_RANGE).contains(self.detected_version)
-
         def _patched_allocate_slots(self, *args: Any, **kwargs: Any) -> Any:
             if not enable_kvcached():
                 return original_allocate_slots(self, *args, **kwargs)
             attempt = None
             coordinator = getattr(self, "coordinator", None)
-            if coordinator is not None:
-                _record_blocks_to_allocate(coordinator)
             dense = getattr(getattr(coordinator, "block_pool", None), "_dense_blocks", None)
             step_before = dense.step_blocks if dense is not None else 0
-            if coordinator is not None and (repair_native_retry or dense is not None):
+            if coordinator is not None:
                 from kvcached.integration.vllm.allocation_attempt import AllocationAttempt
 
+                _record_blocks_to_allocate(coordinator)
                 attempt = getattr(self, "_kvcached_allocation_attempt", None)
                 if attempt is None:
                     attempt = AllocationAttempt(coordinator)
