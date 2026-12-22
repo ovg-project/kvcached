@@ -648,14 +648,18 @@ def offload_capacity(monkeypatch):
     monkeypatch.setitem(sys.modules, native.__name__, native)
     monkeypatch.setattr(offload_config, "enable_kvcached", lambda: True)
 
-    def cache(attention=1, state=0, packed=False, padding=0):
+    def cache(attention=1, state=0, packed=False, padding=0, *, per_layer=False):
         pools = max(attention, state)
         blocks, page = 8, 16
         size = blocks * page * pools + padding
         tensors, groups = [], []
         for prefix, count, spec in (("a", attention, Attention()), ("s", state, State())):
             names = [f"{prefix}{i}" for i in range(count)]
-            groups.append(types.SimpleNamespace(layer_names=names, kv_cache_spec=spec))
+            if per_layer:
+                groups.append(types.SimpleNamespace(
+                    layer_names=names, kv_cache_specs=dict.fromkeys(names, spec)))
+            else:
+                groups.append(types.SimpleNamespace(layer_names=names, kv_cache_spec=spec))
             if names:
                 tensors.append(types.SimpleNamespace(
                     size=size, layers=names, offset=0,
@@ -674,9 +678,11 @@ def offload_capacity(monkeypatch):
 
 
 @pytest.mark.parametrize("tp,pp", [(3, 1), (1, 3), (3, 2), (2, 3)])
-def test_cpu_budget_counts_every_private_rank_copy(offload_capacity, tp, pp):
+@pytest.mark.parametrize("per_layer", [False, True], ids=["group-spec", "layer-specs"])
+def test_cpu_budget_counts_every_private_rank_copy(offload_capacity, tp, pp, per_layer):
     cap = offload_capacity
-    caches = [cap.cache(attention=1) if rank < tp else cap.cache(attention=0, state=2)
+    caches = [cap.cache(attention=1, per_layer=per_layer) if rank < tp
+              else cap.cache(attention=0, state=2, per_layer=per_layer)
               for rank in range(tp * pp)]
     per_chunk = 2 * sum(16 if rank < tp else 32 for rank in range(tp * pp))
     cfg = cap.config(tp, pp, budget=per_chunk * 7 + per_chunk - 1, chunk=2)
