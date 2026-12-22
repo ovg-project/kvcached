@@ -7,6 +7,7 @@ import ast
 import functools
 import logging
 import math
+import sys
 import types
 import unittest
 from pathlib import Path
@@ -35,7 +36,7 @@ def load_source_slices():
 
     ns = dict(
         Any=Any, Callable=Callable, Optional=Optional, cast=cast,
-        types=types, functools=functools, math=math,
+        sys=sys, types=types, functools=functools, math=math,
         VersionAwarePatch=PatchBase, BasePatch=object,
         version_range=lambda *_: lambda fn: fn,
         _sglang_capacity_miss=mock.Mock(),
@@ -102,6 +103,7 @@ class TestDeepSeekV4SyncCompatibility(unittest.TestCase):
         with mock.patch.dict("sys.modules", {
             "sglang.srt.mem_cache": mem_cache,
             "kvcached.integration.sglang.dsv4_backing": types.SimpleNamespace(bind_native_swa=bind),
+            "kvcached.integration.sglang.dsv4_pools": types.SimpleNamespace(full_page_backings=lambda *_: ()),
         }):
             if alias_first:
                 self.assertTrue(ns["ElasticSWAAllocatorPatch"]().alias_swa_sub_allocators(swa))
@@ -138,7 +140,7 @@ class TestDeepSeekV4SyncCompatibility(unittest.TestCase):
             self.assertIs(managed.swa.pool, physical)
             self.assertIsNone(managed.full.pool)
             self.assertFalse(hasattr(managed_pool, "full_kv_pool"))
-            bind.assert_called_once_with(managed, physical._kvcached_dsv4_backing, None,
+            bind.assert_called_once_with(managed, physical._kvcached_dsv4_backing,
                                          full_backings=(), swa_backings=(),
                                          on_capacity_miss=ns["_sglang_capacity_miss"],
                                          on_priority_miss=mock.ANY, paged_v0520=None)

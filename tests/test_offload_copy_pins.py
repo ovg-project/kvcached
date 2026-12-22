@@ -417,21 +417,31 @@ def _config(connector="OffloadingConnector", tp=1, pp=1, v2=True, nested=None,
     )
 
 
-@pytest.mark.parametrize("version", ["0.29.0", "0.30.0"])
+@pytest.mark.parametrize("version", [
+    "0.29.0", "0.30.0", "0.31.0", "0.32.0", "0.33.0", "0.34.0", "0.35.0", "0.35.0+cu130",
+])
 @pytest.mark.parametrize("tp,pp", [(1, 1), (2, 1), (3, 1), (5, 1), (8, 1),
                                   (1, 2), (1, 3), (3, 2), (2, 3)])
 def test_offloading_is_allowed_where_copies_are_pinned(version, tp, pp):
     from kvcached.integration.vllm.offload_pins import check_offloading_config
 
-    check_offloading_config(_config(tp=tp, pp=pp), version)
+    config = _config(tp=tp, pp=pp)
+    if version.startswith(("0.34.", "0.35.")):
+        del config.use_v2_model_runner  # V1 and the selector were removed together.
+    check_offloading_config(config, version)
 
 
 @pytest.mark.parametrize("version,config", [
     ("0.28.0", _config()),
-    ("0.31.0", _config()),
+    ("0.36.0", _config()),
+    ("0.35.1", _config()),
+    ("0.35.0rc0", _config()),
+    ("0.30.0.post1.dev1", _config()),
     ("0.31.0rc5", _config()),
     ("0.31.0.dev10", _config()),
     ("0.30.0", _config(v2=False)),
+    ("0.33.0", _config(v2=False)),
+    ("0.35.0", _config(v2=False)),
     ("0.30.0", _config(tp=2, data_parallel_size=2)),
     ("0.30.0", _config(tp=2, prefill_context_parallel_size=2)),
     ("0.30.0", _config(tp=2, decode_context_parallel_size=2)),
@@ -454,7 +464,7 @@ def test_offloading_is_rejected_elsewhere(version, config):
         check_offloading_config(config, version)
 
 
-@pytest.mark.parametrize("version", ["0.30.0", "0.31.0"])
+@pytest.mark.parametrize("version", ["0.30.0", "0.31.0", "0.35.0"])
 def test_simple_cpu_offload_is_rejected_before_pool_creation(version):
     from kvcached.integration.vllm.offload_pins import check_offloading_config
     from kvcached.utils import KVCachedConfigError
