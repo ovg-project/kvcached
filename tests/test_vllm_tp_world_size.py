@@ -657,7 +657,7 @@ def test_engine_core_rejects_offloading_with_multi_rank_layouts(
         "distributed_executor_backend": "mp",
     }
     parallel.update(parallel_fields)
-    config_fields = {
+    config_fields: dict[str, Any] = {
         "parallel_config": types.SimpleNamespace(**parallel),
         "kv_transfer_config": types.SimpleNamespace(kv_connector="OffloadingConnector"),
     }
@@ -692,7 +692,7 @@ def test_engine_core_accepts_offloading_with_expert_parallel(
     patch = patches.EngineCorePatch()
     patch.detected_version = version
     assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
-    config_fields = {
+    config_fields: dict[str, Any] = {
         "parallel_config": types.SimpleNamespace(
             tensor_parallel_size=tp,
             pipeline_parallel_size=pp,
