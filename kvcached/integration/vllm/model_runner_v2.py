@@ -354,20 +354,56 @@ def _cache_specs(groups):
             yield spec
 
 
-def is_full_attention_group(group: Any) -> bool:
-    """Only dense full attention shares the plain reference and release contract."""
-    if hasattr(group, "manager_config"):
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-        from vllm.v1.kv_cache_interface import AttentionSpec
+def native_block_plan(groups) -> tuple[tuple[type, int], ...]:
+    """Return the ordered manager and token size of each group sharing the GPU pool."""
+    if not groups:
+        return ()
 
-        return (group.manager_cls is FullAttentionManager and not group.host_resident
-                and bool(group.distinct_specs) and all(type(spec) is AttentionSpec for spec in group.distinct_specs))
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
 
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    plan = []
+    for group in groups:
+        if getattr(group, "host_resident", False) or getattr(group, "role", "default") != "default":
+            return ()
+        if hasattr(group, "manager_config"):
+            from vllm.v1.kv_cache_interface import AttentionSpec
 
-    specs = list(_cache_specs([group]))
-    return bool(specs) and all(type(spec) is FullAttentionSpec and spec.sliding_window is None
-                               and spec.attention_chunk_size is None for spec in specs)
+            manager = group.manager_cls
+            if manager not in (FullAttentionManager, SlidingWindowManager, MambaManager):
+                return ()
+            expected = MambaSpec if manager is MambaManager else AttentionSpec
+            # A PP stage may have no local layers but still shares the global block table.
+            specs = group.distinct_specs
+            if not specs or any(type(spec) is not expected for spec in specs):
+                return ()
+            size = group.block_size
+        else:
+            from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+            specs = list(_cache_specs([group]))
+            if not specs:
+                return ()
+            kind, size = type(specs[0]), specs[0].block_size
+            if any(type(s) is not kind or s.block_size != size for s in specs):
+                return ()
+            if kind is FullAttentionSpec:
+                if any(s.sliding_window is not None or s.attention_chunk_size is not None for s in specs):
+                    return ()
+                manager = FullAttentionManager
+            elif kind is SlidingWindowSpec:
+                manager = SlidingWindowManager
+            elif kind is MambaSpec:
+                manager = MambaManager
+            else:
+                return ()
+        plan.append((manager, size))
+
+    return tuple(plan) if any(cls is FullAttentionManager for cls, _ in plan) else ()
 
 
 def has_qsa_ring(config) -> bool:

@@ -32,12 +32,12 @@ class _BackingQueue:
             self._pool._release_blocks(blocks, evict_first=False)
 
 
-def native_mha_pool(elastic: Any, native: Any) -> type:
+def native_lifetime_pool(elastic: Any, native: Any) -> type:
     """Use vLLM's block transitions with the page-aware queue on 0.34+."""
 
     from kvcached.utils import KVCachePoolExhausted
 
-    class ElasticMHABlockPool(elastic):
+    class ElasticNativeBlockPool(elastic):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self.free_block_queue = _BackingQueue(self)
@@ -55,7 +55,7 @@ def native_mha_pool(elastic: Any, native: Any) -> type:
                     raise
                 raise KVCachePoolExhausted(str(exc)) from exc
 
-    return ElasticMHABlockPool
+    return ElasticNativeBlockPool
 
 
 class NativeBlockPoolMixin:
