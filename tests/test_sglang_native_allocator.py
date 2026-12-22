@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import types
+import weakref
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -324,6 +325,18 @@ def test_batch_rollback_returns_what_the_native_kernels_took():
     _sglang_return_journaled_blocks(journal)
     assert manager.live == set()
     assert list(allocator.free_pages) == []
+
+
+def test_completed_prefill_drops_rollback_state_before_decode():
+    allocator, manager = make()
+    assert allocator.check_decode_capacity(num_tokens=PAGE, tree_cache=None)
+    snapshot = weakref.ref(allocator.free_pages)
+    with _sglang_batch_allocation_zone():
+        assert sorted(extend(allocator, [0], [2 * PAGE])) == [1, 2]
+
+    assert snapshot() is None
+    assert allocator.check_decode_capacity(num_tokens=PAGE, tree_cache=None)
+    assert manager.live == {1, 2, 3}
 
 
 def test_local_miss_rollback_empties_the_list():

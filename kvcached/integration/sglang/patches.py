@@ -197,10 +197,12 @@ def _sglang_batch_allocation_zone(
     previous = getattr(_SGLANG_BATCH_ALLOCATION, "active", False)
     previous_journal = getattr(_SGLANG_BATCH_ALLOCATION, "journal", None)
     previous_handoffs = getattr(_SGLANG_BATCH_ALLOCATION, "session_handoffs", None)
+    previous_supplies = getattr(_SGLANG_BATCH_ALLOCATION, "native_supplies", None)
     journal: List[Tuple[Any, Optional[List[int]]]] = []
     _SGLANG_BATCH_ALLOCATION.active = True
     _SGLANG_BATCH_ALLOCATION.journal = journal
     _SGLANG_BATCH_ALLOCATION.session_handoffs = session_handoffs
+    _SGLANG_BATCH_ALLOCATION.native_supplies = {}
     try:
         with _sglang_prefill_requests(requests):
             yield journal
@@ -208,6 +210,7 @@ def _sglang_batch_allocation_zone(
         _SGLANG_BATCH_ALLOCATION.active = previous
         _SGLANG_BATCH_ALLOCATION.journal = previous_journal
         _SGLANG_BATCH_ALLOCATION.session_handoffs = previous_handoffs
+        _SGLANG_BATCH_ALLOCATION.native_supplies = previous_supplies
 
 
 def _sglang_journal_blocks(manager: Any, block_ids: Any) -> None:
