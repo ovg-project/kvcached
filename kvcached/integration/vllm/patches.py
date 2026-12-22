@@ -1343,13 +1343,39 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     setattr(EngineCore, "_initialize_kv_caches", with_pipeline_executor(initialize))
                     setattr(engine_mod, "get_kv_cache_configs", with_pipeline_dsa_geometry(plan))
 
+                native_lifetimes = VersionRange(VLLM_NATIVE_LIFETIME_RANGE).contains(detected_version)
+
                 @wraps(scheduler_config)
                 def checked_scheduler_config(kv_cache_configs):
-                    if enable_kvcached():
-                        from kvcached.integration.vllm.model_runner_v2 import check_worker_geometry
+                    if not enable_kvcached():
+                        return scheduler_config(kv_cache_configs)
 
+                    from kvcached.integration.vllm.model_runner_v2 import (
+                        check_worker_geometry,
+                        is_full_attention_group,
+                        validate_stage_mappings,
+                    )
+
+                    groups = [cfg.kv_cache_groups for cfg in kv_cache_configs]
+                    manager_groups = any(hasattr(g, "manager_config") for local in groups for g in local)
+                    if manager_groups:
                         check_worker_geometry(kv_cache_configs)
-                    return scheduler_config(kv_cache_configs)
+
+                    # The scheduler copies rank zero, which cannot tell us what
+                    # attention groups the other pipeline stages actually own.
+                    native_mha = native_lifetimes and len(groups) > 1 and all(
+                        len(local) == 1 and is_full_attention_group(local[0]) for local in groups
+                    )
+                    if not manager_groups:
+                        # Check both tokens per block and the exact page ratio
+                        # for 0.34 MHA, just as for 0.35 manager-owned groups.
+                        validate = validate_stage_mappings if native_mha else check_worker_geometry
+                        validate(kv_cache_configs)
+
+                    config = scheduler_config(kv_cache_configs)
+                    if native_mha:
+                        config._kvcached_mha_workers = len(groups)
+                    return config
 
                 setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
 
@@ -2229,13 +2255,17 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
             block_pool_mod = importlib.import_module("vllm.v1.core.block_pool")
             ElasticBlockPool = getattr(block_pool_mod, "ElasticBlockPool")
 
-            if native_lifetimes and tp_size == pp_size == 1 and len(groups) == 1:
+            # One scheduler owns the IDs. The existing map transaction covers
+            # every TP rank in each stage before the queue hands out blocks.
+            workers = getattr(kv_cache_config, "_kvcached_mha_workers", 1)
+            if native_lifetimes and workers == tp_size * pp_size and len(groups) == 1:
                 from kvcached.integration.vllm.model_runner_v2 import is_full_attention_group
                 from kvcached.integration.vllm.native_block_pool import native_mha_pool
 
                 if is_full_attention_group(groups[0]):
                     ElasticBlockPool = native_mha_pool(ElasticBlockPool, block_pool_mod.BlockPool)
-                    logger.info("Using native vLLM block lifetimes for single-GPU full attention")
+                    logger.info("Using native vLLM block lifetimes for full attention (TP=%d, PP=%d)",
+                                tp_size, pp_size)
 
             self.block_pool = ElasticBlockPool(
                 kv_cache_config.num_blocks,
