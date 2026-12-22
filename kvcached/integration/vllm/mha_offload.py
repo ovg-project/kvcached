@@ -29,7 +29,7 @@ def compose_offload(config: Any, finalize: Any) -> Any:
     native.kv_transfer_config = None
     result = finalize(native)
     offload = native.kv_transfer_config
-    if offload.kv_connector != "OffloadingConnector":
+    if offload is None or offload.kv_connector != "OffloadingConnector":
         raise KVCachedConfigError("MHA backing requires native CPU offloading with VLLM_USE_SIMPLE_KV_OFFLOAD=0")
     multi = copy(transfer)
     multi.kv_connector = "MultiConnector"
