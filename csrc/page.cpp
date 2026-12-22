@@ -29,7 +29,10 @@ GPUPage::GPUPage(page_id_t page_id, int dev_idx, size_t page_size)
   auto prop = gpu_vmm::make_pinned_device_allocation_prop(dev_idx_);
   auto status = gpu_vmm::mem_create(&handle_, page_size_, &prop);
   if (!gpu_vmm::is_success(status)) {
-    throw gpu_error(status, "physical page allocation");
+    auto error = gpu_error(status, "physical page allocation");
+    if (gpu_vmm::is_out_of_memory(status))
+      throw PhysicalPageOutOfMemory(error.what());
+    throw error;
   }
 }
 
@@ -42,6 +45,8 @@ GPUPage::~GPUPage() {
 }
 
 void GPUPage::release() {
+  if (budget_receipt_ && budget_receipt_->resident())
+    BudgetReceipt::set_resident({budget_receipt_.get()}, false);
   if (!released_) {
     auto status = gpu_vmm::mem_release(handle_);
     if (!gpu_vmm::is_success(status)) {
@@ -71,7 +76,10 @@ bool GPUPage::map(generic_ptr_t vaddr, bool set_access) {
   auto access_desc = gpu_vmm::make_device_rw_access_desc(dev_idx_);
   auto map_status = gpu_vmm::mem_map(vaddr, page_size_, 0, handle_);
   if (!gpu_vmm::is_success(map_status)) {
-    throw gpu_error(map_status, "physical page map");
+    auto error = gpu_error(map_status, "physical page map");
+    if (gpu_vmm::is_out_of_memory(map_status))
+      throw PhysicalPageOutOfMemory(error.what());
+    throw error;
   }
   ++mappings_;
   if (set_access) {
@@ -89,6 +97,8 @@ bool GPUPage::map(generic_ptr_t vaddr, bool set_access) {
         throw StateConsistencyError(message);
       }
       record_unmap();
+      if (gpu_vmm::is_out_of_memory(access_status))
+        throw PhysicalPageOutOfMemory(message);
       throw std::runtime_error(message);
     }
   }

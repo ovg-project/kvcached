@@ -17,7 +17,7 @@ from kvcached.integration.vllm.model_runner_v2 import (
     _allocate_packed_buffer,
     cache_geometry,
     create_cache_manager,
-    is_full_attention_group,
+    native_block_plan,
 )
 
 
@@ -105,7 +105,7 @@ class MHAConnector(KVConnectorBase_V1):
             or p.pipeline_parallel_size != 1
             or not CONTIGUOUS_LAYOUT
             or len(groups) != 1
-            or not is_full_attention_group(groups[0])
+            or not native_block_plan(groups)
         ):
             raise ValueError("Expected one TP1/PP1 packed full-attention group")
 

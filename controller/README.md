@@ -207,3 +207,18 @@ python test_traffic_monitor.py
 | `/action/sleep/{model_name}` | Manually put a model to sleep |
 | `/action/wakeup/{model_name}` | Manually wake up a sleeping model |
 | `/sleep/candidates` | Models that are candidates for sleep mode |
+
+### kvcached Ledger Status & Controls
+| Endpoint | Description |
+| --- | --- |
+| `/kv/status` | Read-only kvcached ledger status for all configured instances |
+| `/kv/status/{model_name}` | Read-only kvcached ledger status for one model (URL encode model names) |
+| `/kv/action/{model_name}` | Update `max`, `min`, `priority`, `headroom`, `allow_running_reclaim`, or `prefix_cache_retention` (`POST` JSON) |
+
+The controller serves management and inference requests on the same port without authentication. Keep the listener on a trusted network and block direct access from inference clients. At the proxy, allow clients to call `POST /v1/completions` and `POST /v1/chat/completions`. Restrict `/kv/*` and `/action/*` to operators.
+
+An instance is managed by these endpoints when it sets `kvcached_control` or an effective `KVCACHED_IPC_NAME` in `engine_env`, `kvcached_env`, global `kvcached`, or the inherited process environment. `kvcached_control.ipc_name` takes precedence over `KVCACHED_IPC_NAME`.
+
+All managed instances must use the same `KVCACHED_PHYSICAL_GROWTH_LOCK_DIR`: YAML or instance overrides win, an absent setting inherits the process environment, and an explicit empty value resets the directory to `/dev/shm`. The frontend applies the same directory.
+
+`max` sets an instance's memory limit and `min` sets its reclaim floor. They are independent controls: `min` may exceed `max`, and the native ledger clamps the effective floor to the limit.

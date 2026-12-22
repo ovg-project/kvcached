@@ -14,7 +14,11 @@ if importlib.metadata.version("vllm").split("+")[0] not in ("0.35.0rc0", "0.35.0
 
 import torch
 from vllm.v1.core import kv_cache_planning as planning
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
@@ -65,6 +69,48 @@ def test_projected_group_uses_only_its_stage_storage(monkeypatch, contiguous):
         assert _count_prefix_cacheable_groups(local) == 1
         configs.append(config)
     adapter.validate_stage_mappings(configs)
+
+
+def _attention_layers(sliding_block_size, full_head_size):
+    # Gemma-4 E2B's 15 layers with storage: four sliding-window layers, then a
+    # full-attention layer with twice the bytes per token, three times over.
+    sliding = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=sliding_block_size, num_kv_heads=1, head_size=256,
+                      dtype=torch.bfloat16), sliding_window=512)
+    full = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=64, num_kv_heads=1, head_size=full_head_size, dtype=torch.bfloat16))
+    return {f"layer{i}": full if i % 5 == 4 else sliding for i in range(15)}
+
+
+def test_layer_outer_groups_with_different_block_sizes(monkeypatch):
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", False)
+    engine = _engine(KVCacheLayout.LBNHC)
+    engine.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
+    groups = planning.get_kv_cache_groups(engine, _attention_layers(64, 512))
+    # vLLM doubles the sliding-window block size to give every layer one page size.
+    assert [group.block_size for group in groups] == [128, 128, 128, 128, 64]
+    assert {spec.page_size_bytes for group in groups for spec in group.kv_cache_specs.values()} == {131072}
+    config = planning.get_kv_cache_config_from_groups(engine, groups, 64)
+    scheduler = adapter.cache_geometry(config)
+    assert (scheduler.block_size, scheduler.page_bytes, scheduler.num_pools) == (64, 131072, 3)
+    # The worker adds layers 15-34, which borrow the KV of layers 13 and 14.
+    borrowers = {f"layer{i}": "layer14" if i % 5 == 4 else "layer13" for i in range(15, 35)}
+    add_kv_sharing_layers_to_kv_cache_groups(borrowers, config.kv_cache_groups)
+    assert sorted(len(group.layer_names) for group in config.kv_cache_groups) == [3, 3, 3, 7, 19]
+    assert adapter.cache_geometry(config) == scheduler
+
+
+def test_layer_outer_groups_with_different_page_sizes_are_rejected(monkeypatch):
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", False)
+    # Block sizes 128 and 64 again, but the full-attention page is twice the other.
+    layers = _attention_layers(128, 1024)
+    groups = [KVCacheGroup.from_layers({name: layers[name]}) for name in ("layer0", "layer4")]
+    assert [group.block_size for group in groups] == [128, 64]
+    tensors = [SimpleNamespace(layers=[name], size=64 * layers[name].spec.page_size_bytes)
+               for name in ("layer0", "layer4")]
+    config = SimpleNamespace(kv_cache_groups=groups, kv_cache_tensors=tensors, num_blocks=64)
+    with pytest.raises(adapter.KVCachedConfigError, match=r"uniform pages.*\[131072, 262144\]"):
+        adapter.cache_geometry(config)
 
 
 def test_private_ring_on_another_stage_keeps_its_policy():
@@ -156,7 +202,10 @@ def test_retry_without_hit_discards_abandoned_mamba_parent():
 
 
 def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
+
+    from kvcached.integration.vllm import patches
 
     monkeypatch.setenv("ENABLE_KVCACHED", "true")
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
@@ -191,11 +240,24 @@ def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
 
     executor = SimpleNamespace(collective_rpc=lambda method: [(2**30, 2**30, 2**30)] * 2)
     stages = initialize(SimpleNamespace(model_executor=executor))
+    hooks = SimpleNamespace(
+        EngineCore=type("EngineCore", (), {}),
+        generate_scheduler_kv_cache_config=generate_scheduler_kv_cache_config,
+    )
+    patch = patches.EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    assert patch.patch_engine_init(hooks)
+    # Manager-owned groups must compact before vLLM copies the worker config.
+    scheduler = hooks.generate_scheduler_kv_cache_config(stages)
     for stage in stages:
         tensor = stage.kv_cache_tensors[0]
         assert tensor.block_stride % mla.state_content_size_bytes == 0
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
         geometry = adapter.cache_geometry(stage)
-        assert stage._kvcached_dsa_pool_count == geometry.num_pools
-        assert adapter.cache_geometry(generate_scheduler_kv_cache_config([stage])) == geometry
+        assert stage._kvcached_dsa_pool_count == geometry.num_pools == 1
+        assert adapter.cache_geometry(scheduler) == geometry
+
+    single = planning.get_kv_cache_config_from_groups(engine_config, groups, 128)
+    assert adapter.cache_geometry(single).num_pools > 1
+    scheduler = hooks.generate_scheduler_kv_cache_config([single])
+    assert single._kvcached_dsa_pool_count == 1
+    assert adapter.cache_geometry(scheduler) == adapter.cache_geometry(single)

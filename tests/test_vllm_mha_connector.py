@@ -41,7 +41,7 @@ def adapter(monkeypatch):
 def test_untested_versions_cannot_use_the_experimental_entry(adapter, monkeypatch, version):
     monkeypatch.setattr(adapter, "version", lambda _: version)
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
-    monkeypatch.setattr(adapter, "is_full_attention_group", lambda _: True)
+    monkeypatch.setattr(adapter, "native_block_plan", lambda _: ((object, 16),))
     config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1))
     with pytest.raises(ValueError, match="vLLM"):
         adapter.MHAConnector(config, None, SimpleNamespace(kv_cache_groups=[object()]))

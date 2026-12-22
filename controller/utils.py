@@ -6,7 +6,15 @@ import resource
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
+
+from kv_control import (
+    check_unique_ipc_names,
+    effective_instance_env,
+    extract_env_ipc_name,
+    parse_instance_env,
+    resolve_ipc_name,
+)
 
 from kvcached.utils import get_kvcached_logger
 
@@ -78,6 +86,89 @@ def extract_models_mapping(
     return models_mapping
 
 
+def extract_global_kvcached_env(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Extract upper-cased global ``kvcached`` env vars, skipping null values."""
+    global_cfg = raw_cfg.get("kvcached") or {}
+    if not isinstance(global_cfg, dict):
+        return {}
+    return {
+        str(key).upper(): str(value)
+        for key, value in global_cfg.items()
+        if value is not None
+    }
+
+
+_LEDGER_DIR_ENV = "KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"
+_DEFAULT_LEDGER_DIR = "/dev/shm"
+
+
+def resolve_kv_ledger_dir(
+        raw_cfg: Dict[str, Any],
+        *,
+        managed_models: Optional[List[str]] = None) -> Optional[str]:
+    """Return the single ledger directory required by managed workers.
+
+    Returns ``None`` when no instance is managed by the controller. Raises
+    ``ValueError`` if managed instances resolve to different directories, since
+    the frontend can only inspect one ledger directory.
+    """
+    if managed_models is None:
+        managed_models = list(extract_kv_instances(raw_cfg))
+    managed = set(managed_models)
+    if not managed:
+        return None
+
+    global_env = extract_global_kvcached_env(raw_cfg)
+    dirs: Dict[str, str] = {}
+    for inst in raw_cfg.get("instances", []):
+        model = inst["model"]
+        if model not in managed:
+            continue
+        env = effective_instance_env(inst, global_env=global_env)
+        directory = env.get(_LEDGER_DIR_ENV) or _DEFAULT_LEDGER_DIR
+        dirs.setdefault(directory, model)
+
+    if len(dirs) > 1:
+        details = ", ".join(
+            f"{_LEDGER_DIR_ENV}={directory!r} ({model})"
+            for directory, model in sorted(dirs.items()))
+        raise ValueError(
+            f"managed instances require multiple {_LEDGER_DIR_ENV} values: "
+            f"{details}")
+    return next(iter(dirs), None)
+
+
+def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Map model name to its kvcached ledger IPC name for configured instances.
+
+    Includes instances that define ``kvcached_control`` or have an effective
+    ``KVCACHED_IPC_NAME`` in ``engine_env`` / ``kvcached_env`` / global
+    ``kvcached``, rejects ambiguous duplicate ``model`` entries when any
+    instance opts in, and rejects IPC name collisions.
+    """
+    global_env = extract_global_kvcached_env(raw_cfg)
+    raw_instances = list(raw_cfg.get("instances", []))
+
+    model_counts: Dict[str, int] = {}
+    for inst in raw_instances:
+        model = inst["model"]
+        model_counts[model] = model_counts.get(model, 0) + 1
+
+    instances: Dict[str, str] = {}
+    for inst in raw_instances:
+        env_ipc = extract_env_ipc_name(inst, global_env=global_env)
+        if inst.get("kvcached_control") is not None or env_ipc is not None:
+            model = inst["model"]
+            if model_counts[model] > 1:
+                raise ValueError(
+                    f"ambiguous model {model!r}: multiple instances share "
+                    "this model name")
+            instances[model] = resolve_ipc_name(inst, global_env=global_env)
+    check_unique_ipc_names(instances)
+    resolve_kv_ledger_dir(raw_cfg, managed_models=list(instances))
+    return instances
+
+
 # Ensure this process has a sufficiently high file-descriptor limit.
 def set_ulimit(target_soft_limit=1048576):
     try:
@@ -146,16 +237,15 @@ def ensure_tmux_session(session: str) -> bool:
     return True
 
 
-def collect_env_mods(inst: Dict[str, Any]) -> Dict[str, str]:
+def collect_env_mods(inst: Dict[str, Any],
+                     *,
+                     global_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """Collect environment overrides from an *instance* configuration dict."""
+    env = parse_instance_env(inst)
 
-    env: Dict[str, str] = {}
-
-    for kv in inst.get("engine_env", []) + inst.get("kvcached_env", []):
-        if "=" not in kv:
-            raise ValueError(f"Invalid env entry (expected KEY=VALUE): {kv}")
-        key, value = kv.split("=", 1)
-        env[key] = value
+    if inst.get("kvcached_control") is not None:
+        env["KVCACHED_IPC_NAME"] = resolve_ipc_name(
+            inst, global_env=global_env)
 
     return env
 
@@ -164,14 +254,16 @@ def launch_in_tmux(
     session: str,
     window_name: str,
     cmd: List[str],
-    env_mod: Dict[str, str],
+    env_mod: Mapping[str, Optional[str]],
     inst: Dict[str, Any],
 ) -> None:
     """Launch *cmd* inside its own tmux window with optional env overrides."""
 
-    # Prepare environment exports
-    env_exports = "".join(f"export {k}={shlex.quote(str(v))}; "
-                          for k, v in env_mod.items())
+    # Prepare environment exports (None unsets stale tmux-inherited vars)
+    env_exports = "".join(
+        f"unset {k}; " if v is None else f"export {k}={shlex.quote(str(v))}; "
+        for k, v in env_mod.items()
+    )
 
     cmd_str = shlex.join(cmd)
 

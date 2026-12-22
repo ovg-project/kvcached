@@ -8,6 +8,8 @@ tests/test_ci_report.py
 tests/test_clear_null_page.py
 tests/test_control_segment.py
 tests/test_controller_errors.py
+tests/test_controller_kv_action.py
+tests/test_controller_kv_status.py
 tests/test_dsa_index_k_geometry.py
 tests/test_e2e_harness.py
 tests/test_exact_block_ids.py
@@ -22,6 +24,7 @@ tests/test_kv_demand.py
 tests/test_kv_geometry.py
 tests/test_kvcache_manager_post_init.py
 tests/test_kvcache_manager_retired_pages.py
+tests/test_kvctl_parse_size.py
 tests/test_lifecycle_readiness.py
 tests/test_make_cache_key.py
 tests/test_memory_limit_control.py
@@ -31,6 +34,7 @@ tests/test_owner_sigterm.py
 tests/test_page_allocator_device.py
 tests/test_page_aware_eviction.py
 tests/test_patch_version_guard.py
+tests/test_pool_registry.py
 tests/test_pool_segment_names.py
 tests/test_prefix_cache.py
 tests/test_prefix_cache_retention.py
@@ -61,6 +65,8 @@ tests/test_sglang_local_pool_ownership.py
 tests/test_sglang_mamba_pool_compat.py
 tests/test_sglang_mamba_slot_allocator.py
 tests/test_sglang_mem_pool_seam.py
+tests/test_sglang_metrics.py
+tests/test_sglang_native_allocator.py
 tests/test_sglang_page_aware_eviction.py
 tests/test_sglang_pipeline_gloo.py
 tests/test_sglang_pipeline_native.py
@@ -90,6 +96,7 @@ tests/test_tp_listener_device.py
 tests/test_tp_socket_cleanup.py
 tests/test_tp_socket_dir_owner.py
 tests/test_traffic_activity.py
+tests/test_traffic_error_history.py
 tests/test_vllm_allocation_attempt.py
 tests/test_vllm_async_unmap_ordering.py
 tests/test_vllm_dense_dsa.py
@@ -104,6 +111,7 @@ tests/test_vllm_model_runner_v2_028.py
 tests/test_vllm_native_block_lifetimes.py
 tests/test_vllm_native_block_pool_versions.py
 tests/test_vllm_nixl_compat.py
+tests/test_vllm_padded_page_size.py
 tests/test_vllm_pool_exhaustion.py
 tests/test_vllm_pp_fanout.py
 tests/test_vllm_tp_world_size.py

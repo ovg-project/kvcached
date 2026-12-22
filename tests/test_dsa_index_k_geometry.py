@@ -46,7 +46,7 @@ def test_index_k_block_geometry_is_pinned():
 
 def test_index_k_pages_hold_whole_blocks_but_straddle_boundaries():
     # Page 0 contains blocks 0..247. Page 1 starts at block 249 because block
-    # 248 crosses the page boundary and belongs to neither page.
+    # 248 is shared by both pages and absent from their whole-slot lists.
     assert _block_range(0) == (0, 248)
     assert _block_range(1) == (249, 496)
     assert [_page_capacity(page) for page in range(3)] == [248, 247, 247]
@@ -57,7 +57,7 @@ def test_index_k_pages_hold_whole_blocks_but_straddle_boundaries():
 
 
 def test_index_k_backing_extent_covers_logical_blocks():
-    # 256 logical blocks fit in two pages (495 usable blocks), but the
+    # 256 logical blocks fit in two pages (496 usable blocks), but the
     # allocator's block extent is 497 because it rounds the backing byte range
     # up to whole blocks.
     assert backing_blocks_for_capacity(256, BLOCK_BYTES, PAGE_BYTES) == 497
@@ -66,7 +66,7 @@ def test_index_k_backing_extent_covers_logical_blocks():
 
 
 @pytest.mark.parametrize("logical,expected", [
-    (0, 0), (1, 249), (248, 249), (249, 497), (495, 497), (496, 745),
+    (0, 0), (1, 249), (248, 249), (249, 497), (495, 497), (496, 497), (497, 745),
 ])
 def test_index_k_backing_extent_boundaries(logical: int, expected: int):
     assert backing_blocks_for_capacity(logical, BLOCK_BYTES, PAGE_BYTES) == expected
