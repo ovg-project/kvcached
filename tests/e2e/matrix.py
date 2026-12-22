@@ -31,7 +31,7 @@ OFFLINE = (("HF_HUB_OFFLINE", "1"),)
 ENGINES = {
     "vllm": EngineSpec(
         name="vllm",
-        image="vllm/vllm-openai:v0.30.0",
+        image="vllm/vllm-openai:v0.35.0",
         patched_re=r"Successfully patched vllm: (.*)",
         required_patches=("elastic_block_pool", "model_runner_v2", "kv_layout_v2"),
         capacity_re=r"Using kvcached process-local KV capacity: .*available=(\d+) bytes",
@@ -42,7 +42,7 @@ ENGINES = {
     ),
     "sglang": EngineSpec(
         name="sglang",
-        image="lmsysorg/sglang:v0.5.20",
+        image="lmsysorg/sglang:v1.0.0",
         patched_re=r"Successfully patched sglang: (.*)",
         required_patches=("elastic_allocator", "elastic_memory_pool"),
         capacity_re=r"max_total_num_tokens=(\d+)",
@@ -80,14 +80,16 @@ MODELS = {
             "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
                        "--max-running-requests", "16", "--mem-fraction-static", "0.85"),
         },
-        extra_patches={"vllm": ("mamba_partial_tail", "hybrid_block_size_align"),
+        extra_patches={"vllm": ("hybrid_block_size_align",),
                        "sglang": ("elastic_mamba_pool",)},
     ),
+    # vLLM 0.35.0's video encoder profiling fills a 24 GB L4 with 22 MiB allocator
+    # segments it cannot reuse; every e2e prompt is text, so the profile is skipped.
     "gemma4e2b": ModelSpec(
         "gemma4e2b", "google/gemma-4-E2B-it",
         args={
             "vllm": ("--dtype", "bfloat16", "--max-model-len", "8192", "--max-num-seqs", "16",
-                     "--gpu-memory-utilization", "0.9"),
+                     "--gpu-memory-utilization", "0.9", "--skip-mm-profiling"),
             "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
                        "--max-running-requests", "16", "--mem-fraction-static", "0.85"),
         },
@@ -101,7 +103,7 @@ MODELS = {
             "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
                        "--max-running-requests", "16", "--mem-fraction-static", "0.85"),
         },
-        extra_patches={"vllm": ("mamba_partial_tail", "hybrid_block_size_align"),
+        extra_patches={"vllm": ("hybrid_block_size_align",),
                        "sglang": ("elastic_mamba_pool",)},
     ),
     "dsv2lite": ModelSpec(
@@ -130,7 +132,7 @@ MODELS = {
             "vllm": ("--dtype", "bfloat16", "--max-model-len", "8192", "--max-num-seqs", "16",
                      "--gpu-memory-utilization", "0.92"),
         },
-        extra_patches={"vllm": ("mamba_partial_tail", "hybrid_block_size_align")},
+        extra_patches={"vllm": ("hybrid_block_size_align",)},
     ),
 }
 

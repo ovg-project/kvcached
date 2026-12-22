@@ -123,8 +123,11 @@ namespace kvcached {
 // gpu_vmm::mem_get_info, except that on an integrated GPU free is MemAvailable
 // (unified_memory.hpp).
 inline auto device_mem_info(int dev_idx, size_t *free_bytes,
-                            size_t *total_bytes) {
+                            size_t *total_bytes,
+                            size_t *driver_free = nullptr) {
   const auto status = gpu_vmm::mem_get_info(free_bytes, total_bytes);
+  if (driver_free && gpu_vmm::is_success(status))
+    *driver_free = *free_bytes;
   int integrated = 0;
   if (gpu_vmm::is_success(status) &&
       gpu_vmm::is_success(

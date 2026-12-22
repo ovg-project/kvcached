@@ -83,7 +83,17 @@ def test_patch_manager_rejects_unknown_version(monkeypatch):
     ("sglang", "0.5.13", True),
     ("sglang", "0.5.20.post1", True),
     ("sglang", "0.5.21.dev3+gabc1234", False),
-    ("sglang", "0.5.21", False),
+    ("sglang", "0.5.21", True),
+    ("sglang", "0.5.22", True),
+    ("sglang", "0.5.23rc1", False),
+    ("sglang", "0.5.23", True),
+    ("sglang", "0.5.24.dev1", False),
+    ("sglang", "0.5.24", False),
+    ("sglang", "1.0.0rc1", False),
+    ("sglang", "1.0.0", True),
+    ("sglang", "1.0.0+cu130", True),
+    ("sglang", "1.0.1.dev0", False),
+    ("sglang", "1.0.1", False),
 ])
 def test_supported_range_bounds(monkeypatch, library, detected_version, supported):
     supported_range = {"vllm": VLLM_ALL_RANGE, "sglang": SGLANG_ALL_RANGE}[library]
@@ -118,3 +128,4 @@ def test_autopatches_guard_versions_before_constructing_manager():
 def test_pinned_release_keeps_its_local_build_constraint():
     assert VersionRange("==0.5.20").contains("0.5.20")
     assert not VersionRange("==0.5.20").contains("0.5.20+vendor")
+    assert not VersionRange("<0.5.20 || ==1.0.0").contains("1.0.0+vendor")
