@@ -79,6 +79,8 @@ class NativeBlockPoolMixin:
         from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 
         self._native_block_pool = BlockPool
+        # 0.36 tracks same-step prefix hits until the next forward.
+        self._unmaterialized_block_ids: set[int] = set()
         self.blocks = self.kv_block_pool
         self.enable_caching = self.enable_prefix_cache
         if hasattr(BlockHashToBlockMap, "clear"):  # vLLM 0.34 stores block IDs
@@ -111,11 +113,12 @@ class NativeBlockPoolMixin:
         block_size: int,
         kv_cache_group_id: int,
         block_mask: list[bool] | None = None,
+        **kwargs: Any,
     ) -> None:
         if self.enable_prefix_cache:
             self._native_block_pool.cache_full_blocks(
                 self, request, blocks, num_cached_blocks, num_full_blocks,
-                block_size, kv_cache_group_id, block_mask,
+                block_size, kv_cache_group_id, block_mask, **kwargs,
             )
 
     def _insert_block_hash(
@@ -222,6 +225,7 @@ class NativeBlockPoolMixin:
                 self.cached_block_hash_to_block.clear()
             else:
                 self.cached_block_hash_to_block = type(self.cached_block_hash_to_block)()
+            self._unmaterialized_block_ids.clear()
             self.cached_block_hashes_by_block.clear()
             self._block_id_to_key.clear()
             self._cached_blocks.clear()

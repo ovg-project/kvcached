@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("vllm")
-if importlib.metadata.version("vllm").split("+")[0] not in ("0.35.0rc0", "0.35.0"):
-    pytest.skip("requires vLLM 0.35.0 manager-owned groups", allow_module_level=True)
+if importlib.metadata.version("vllm").split("+")[0] not in ("0.35.0rc0", "0.35.0", "0.36.0rc1", "0.36.0"):
+    pytest.skip("requires vLLM 0.35–0.36 manager-owned groups", allow_module_level=True)
 
 import torch
 from vllm.v1.core import kv_cache_planning as planning
@@ -25,6 +25,12 @@ from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
 
 from kvcached.integration.vllm import model_runner_v2 as adapter
 from kvcached.integration.vllm.patches import _count_prefix_cacheable_groups
+
+
+def _project(groups, layers):
+    if hasattr(KVCacheGroup, "for_layers"):
+        return [group.for_layers(layers) for group in groups]
+    return planning._project_kv_cache_groups_to_worker(groups, layers)
 
 
 def _engine(layout):
@@ -60,7 +66,7 @@ def test_projected_group_uses_only_its_stage_storage(monkeypatch, contiguous):
     configs = []
 
     for names in (["a", "b"], ["c"]):
-        local = planning._project_kv_cache_groups_to_worker(groups, dict.fromkeys(names, layer))
+        local = _project(groups, dict.fromkeys(names, layer))
         config = planning.get_kv_cache_config_from_groups(engine, local, 64)
         add_kv_sharing_layers_to_kv_cache_groups({"borrower": names[0]}, local)
         assert adapter._with_owner_spec_lookup(config, {"borrower": names[0]}) is config
@@ -118,7 +124,7 @@ def test_private_ring_on_another_stage_keeps_its_policy():
     owner = FullAttentionManager.layer_config(spec)
     ring = CircularBufferManager.layer_config(spec)
     groups = [KVCacheGroup.from_layers({"a": owner}), KVCacheGroup.from_layers({"ring": ring})]
-    local = planning._project_kv_cache_groups_to_worker(groups, {"a": owner})
+    local = _project(groups, {"a": owner})
     assert not local[1].layer_names
     assert _count_prefix_cacheable_groups(local) == 1
     with pytest.raises(adapter.KVCachedConfigError, match="whole-block admission"):
@@ -202,7 +208,7 @@ def test_retry_without_hit_discards_abandoned_mamba_parent():
 
 
 def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from vllm.v1.core import kv_cache_utils
     from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
     from kvcached.integration.vllm import patches
@@ -240,15 +246,21 @@ def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
 
     executor = SimpleNamespace(collective_rpc=lambda method: [(2**30, 2**30, 2**30)] * 2)
     stages = initialize(SimpleNamespace(model_executor=executor))
-    hooks = SimpleNamespace(
-        EngineCore=type("EngineCore", (), {}),
-        generate_scheduler_kv_cache_config=generate_scheduler_kv_cache_config,
-    )
+    hooks = SimpleNamespace(EngineCore=type("EngineCore", (), {}))
+    unified = hasattr(planning, "plan_kv_cache")
+    if unified:
+        hooks.plan_kv_cache = lambda *args: (replace(stages[0], kv_cache_tensors=[]), stages)
+    else:
+        hooks.generate_scheduler_kv_cache_config = kv_cache_utils.generate_scheduler_kv_cache_config
     patch = patches.EngineCorePatch()
     patch.detected_version = importlib.metadata.version("vllm")
     assert patch.patch_engine_init(hooks)
-    # Manager-owned groups must compact before vLLM copies the worker config.
-    scheduler = hooks.generate_scheduler_kv_cache_config(stages)
+    if unified:
+        engine_config.parallel_config.pipeline_parallel_size = 1
+        scheduler, _ = hooks.plan_kv_cache(engine_config, [layers] * 2, [2**30] * 2, groups)
+        assert scheduler.kv_cache_tensors == []
+    else:
+        scheduler = hooks.generate_scheduler_kv_cache_config(stages)
     for stage in stages:
         tensor = stage.kv_cache_tensors[0]
         assert tensor.block_stride % mla.state_content_size_bytes == 0
@@ -258,6 +270,98 @@ def test_manager_dsa_pipeline_uses_layer_config_specs(monkeypatch):
 
     single = planning.get_kv_cache_config_from_groups(engine_config, groups, 128)
     assert adapter.cache_geometry(single).num_pools > 1
-    scheduler = hooks.generate_scheduler_kv_cache_config([single])
+    if unified:
+        stages = [single]
+        scheduler, _ = hooks.plan_kv_cache(engine_config, [layers], [2**30], groups)
+    else:
+        scheduler = hooks.generate_scheduler_kv_cache_config([single])
     assert single._kvcached_dsa_pool_count == 1
     assert adapter.cache_geometry(scheduler) == adapter.cache_geometry(single)
+
+
+@pytest.mark.skipif(not hasattr(planning, "plan_kv_cache"), reason="unified planner since 0.36")
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_unified_plan_preserves_worker_offload_payloads(monkeypatch, contiguous):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+        validate_extra_config,
+    )
+
+    from kvcached.integration.vllm import patches
+    from kvcached.integration.vllm.offload_config import declared_payload
+
+    class EngineCore:
+        def _initialize_kv_caches(self, config):
+            pass
+
+    hooks = SimpleNamespace(EngineCore=EngineCore, plan_kv_cache=planning.plan_kv_cache)
+    patch = patches.EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    assert patch.patch_engine_init(hooks)
+    assert not getattr(EngineCore._initialize_kv_caches, "_kvcached_offload_init", False)
+
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", contiguous)
+    monkeypatch.setattr(adapter, "enable_kvcached", lambda: True)
+    layout = KVCacheLayout.BLNHC if contiguous else KVCacheLayout.LBNHC
+    engine = _engine(layout)
+    engine.cache_config.enable_extensible_kv_cache = False
+    engine.cache_config.kv_cache_layout = layout
+    engine.cache_config.num_gpu_blocks_override = 1024
+    engine.max_in_flight_tokens = 64
+    engine.model_config = SimpleNamespace(max_model_len=128, original_max_model_len=128)
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float16)
+    layer = FullAttentionManager.layer_config(spec)
+    first, last = {"a": layer, "b": layer}, {"c": layer}
+    group = KVCacheGroup.from_layers({**first, **last})
+    engine.parallel_config = SimpleNamespace(
+        tensor_parallel_size=2, pipeline_parallel_size=2, decode_context_parallel_size=1,
+        rank=0, local_world_size=4, world_size=4, prefill_context_parallel_size=1,
+        data_parallel_index=0, data_parallel_size=1, data_parallel_rank_local=0)
+    engine.model_config.model = "test"
+    engine.model_config.use_mla = False
+    engine.cache_config.block_size = 16
+    engine.cache_config.prefix_match_unit = None
+    engine.cache_config.cache_dtype = "float16"
+    engine.kv_events_config = None
+    engine.kv_transfer_config = SimpleNamespace(
+        kv_connector="OffloadingConnector", engine_id="test",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 26})
+    scheduler, workers = hooks.plan_kv_cache(engine, [first, first, last, last], [2**30] * 4, [group])
+    for config in (scheduler, *workers):
+        offload = build_offloading_config(engine, config)
+        validate_extra_config(offload)
+        assert offload.worker_kv_bytes_per_block == 2 * spec.page_size_bytes
+        assert not offload.replicated_layout
+
+    assert not scheduler.kv_cache_tensors and scheduler.kv_cache_groups == [group]
+    assert scheduler._kvcached_native_workers == 4
+    assert adapter.cache_geometry(scheduler) == adapter.cache_geometry(workers[0])
+    assert [declared_payload(worker) for worker in workers] == [
+        n * spec.page_size_bytes for n in (2, 2, 1, 1)]
+
+
+@pytest.mark.skipif(not hasattr(planning, "plan_kv_cache"), reason="0.36 transfer job contract")
+def test_native_job_keeps_copy_pins_until_all_workers_report():
+    from unittest.mock import Mock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+        TransferJob,
+    )
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+    from kvcached.integration.vllm.offload_pins import OffloadCopyPins
+
+    held = {}
+    manager = Mock()
+    manager.pin_copy_job.side_effect = lambda job, ids: held.update({job: list(ids)})
+    manager.unpin_copy_job.side_effect = held.pop
+    pins = OffloadCopyPins(manager, 4, GPULoadStoreSpec, ())
+    gpu = GPULoadStoreSpec([7, 8], [2], [0])
+    meta = OffloadingConnectorMetadata(load_jobs={1: TransferJob("load", Mock(), gpu)},
+                                       store_jobs={2: TransferJob("store", gpu, Mock())})
+    pins.after_build(None, meta)
+    pins.completed({1: 3, 2: 2})
+    assert held == {1: [7, 8], 2: [7, 8]}
+    pins.completed({1: 1, 2: 2})
+    assert not held

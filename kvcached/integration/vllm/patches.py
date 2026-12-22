@@ -413,7 +413,7 @@ def _reshape_mamba_contiguous(
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-_MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0")
+_MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0", "0.36.0rc1", "0.36.0")
 _SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
 VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
@@ -670,7 +670,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         native_kv_events = bool(
             self.detected_version
-            and VersionRange(">=0.30.0,<0.36.0.dev0").contains(self.detected_version)
+            and VersionRange(f">=0.30.0,{_SUPPORTED_CEILING}").contains(self.detected_version)
         )
 
         class ElasticBlockPool(BlockPool):  # type: ignore
@@ -704,7 +704,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 if enable_kv_cache_events and not native_kv_events:
                     raise KVCachedConfigError(
-                        "Elastic KV cache events require vLLM 0.30.x through 0.35.x")
+                        "Elastic KV cache events require vLLM 0.30.x through 0.36.0")
 
                 self.num_gpu_blocks = num_gpu_blocks
                 self._qsa_allocatable_blocks = (
@@ -1233,7 +1233,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.36.0.dev0").contains(self.detected_version):
+        if self.detected_version and VersionRange(f">=0.26.0,{_SUPPORTED_CEILING}").contains(self.detected_version):
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
@@ -1289,9 +1289,12 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         original_init = EngineCore.__init__
         detected_version = self.detected_version
-        from kvcached.integration.vllm.offload_config import patch_offload_initialization
+        # With the unified planner every rank, including the scheduler,
+        # receives the maximum stage stride for native CPU offload sizing.
+        if not hasattr(engine_mod, "plan_kv_cache"):
+            from kvcached.integration.vllm.offload_config import patch_offload_initialization
 
-        patch_offload_initialization(EngineCore)
+            patch_offload_initialization(EngineCore)
 
         release = getattr(EngineCore, "release_kv_cache_memory", None)
         if release is not None:
@@ -1316,7 +1319,8 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         if detected_version and VersionRange(VLLM_MRV2_RANGE).contains(detected_version):
             scheduler_config = getattr(engine_mod, "generate_scheduler_kv_cache_config", None)
-            if scheduler_config is not None:
+            unified = hasattr(engine_mod, "plan_kv_cache")
+            if unified or scheduler_config is not None:
                 if VersionRange(">=0.33.0.dev0").contains(detected_version):
                     from vllm.v1.core import kv_cache_planning as planning
                 else:
@@ -1332,7 +1336,8 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
                     self._mark_as_patched(aligned_block_bytes, "packed_dsa")
                     planning._get_kv_cache_bytes_per_block = aligned_block_bytes
-                plan = getattr(engine_mod, "get_kv_cache_configs", None)
+                entry = "plan_kv_cache" if unified else "get_kv_cache_configs"
+                plan = getattr(engine_mod, entry, None)
                 initialize = getattr(EngineCore, "_initialize_kv_caches", None)
                 if plan is not None and block_bytes is not None and initialize is not None:
                     from kvcached.integration.vllm.model_runner_v2 import (
@@ -1341,7 +1346,15 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
 
                     setattr(EngineCore, "_initialize_kv_caches", with_pipeline_executor(initialize))
-                    setattr(engine_mod, "get_kv_cache_configs", with_pipeline_dsa_geometry(plan))
+                    plan = with_pipeline_dsa_geometry(plan)
+                if unified:
+                    from kvcached.integration.vllm.model_runner_v2 import with_scheduler_geometry
+
+                    plan = with_scheduler_geometry(plan)
+                if plan is not None:
+                    setattr(engine_mod, entry, plan)
+
+            if not unified and scheduler_config is not None:
 
                 native_lifetimes = VersionRange(VLLM_NATIVE_LIFETIME_RANGE).contains(detected_version)
 
@@ -3225,6 +3238,9 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                     )
                     with self._scoped_allocator_max_split(max_split_size_mb=20), config_scope:
                         self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+                        reserve = getattr(self, "_reserve_dbo_workspaces", None)
+                        if reserve is not None:
+                            reserve()
                 else:
                     self.model_runner.profile_run()
 

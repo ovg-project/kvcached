@@ -9,7 +9,8 @@ from typing import Any
 _MISSING = object()
 _REQUEST_MAPS = (
     "num_cached_block", "_partial_hit_reqs", "last_state_block_idx",
-    "_producer_partial_tail_reqs", "_num_checkpoint_blocks", "_req_hit",
+    "_producer_partial_tail_reqs", "_num_checkpoint_blocks", "_req_hit", "_req_tip",
+    "_pending_prefill_checkpoints", "_mid_block_states",
 )
 _APPEND_LISTS = (
     "new_block_ids", "_pending_cow_copies", "_pending_partial_tail_offloads",
@@ -30,6 +31,8 @@ class _GroupState:
             name: getattr(manager, name).get(request_id, _MISSING)
             for name in _REQUEST_MAPS if hasattr(manager, name)
         }
+        if "_mid_block_states" in self.maps and self.maps["_mid_block_states"] is not _MISSING:
+            self.maps["_mid_block_states"] = self.maps["_mid_block_states"].copy()
         self.lengths = {
             name: len(getattr(manager, name))
             for name in _APPEND_LISTS if hasattr(manager, name)
@@ -37,10 +40,12 @@ class _GroupState:
         self.allocated = request_id in getattr(manager, "_allocated_block_reqs", ())
         partial = self.maps.get("_partial_hit_reqs", _MISSING)
         self.producer_source = partial[1] if self.allocated and partial is not _MISSING else None
-        self.cached_this_step = (
-            self.producer_source.block_hash in manager.cached_blocks_this_step
-            if self.producer_source is not None else False
-        )
+        self.cached_this_step = False
+        if self.producer_source is not None:
+            if hasattr(manager, "cached_blocks_this_step"):
+                self.cached_this_step = self.producer_source.block_hash in manager.cached_blocks_this_step
+            else:
+                self.cached_this_step = manager.block_pool.is_block_unmaterialized(self.producer_source)
 
     def restore(self) -> None:
         manager, request_id = self.manager, self.request_id
@@ -64,12 +69,23 @@ class _GroupState:
         released = [by_id[bid] for bid, count in (owned - wanted).items()
                     for _ in range(count)]
 
+        # A detached Mamba checkpoint is retained outside the request table.
+        pending = getattr(manager, "_pending_prefill_checkpoints", {}).get(request_id)
+        prior = self.maps.get("_pending_prefill_checkpoints", _MISSING)
+        if pending is not None and (prior is _MISSING or pending[1] is not prior[1]):
+            checkpoint = pending[1]
+            manager.block_pool._maybe_evict_cached_block(checkpoint)
+            released.append(checkpoint)
+
         for source, destination in copies:
             if source is self.producer_source:
                 moved_hash = destination.block_hash
                 manager.block_pool.move_block_hashes(destination, source)
                 if not self.cached_this_step:
-                    manager.cached_blocks_this_step.discard(moved_hash)
+                    if hasattr(manager, "cached_blocks_this_step"):
+                        manager.cached_blocks_this_step.discard(moved_hash)
+                    else:
+                        manager.block_pool._unmaterialized_block_ids.discard(source.block_id)
 
         if self.present:
             manager.req_to_blocks[request_id] = desired

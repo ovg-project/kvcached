@@ -184,8 +184,9 @@ def with_pipeline_dsa_geometry(plan):
             (model.max_model_len + dcp - 1) // dcp, model.original_max_model_len == -1)
         token = _pipeline_dsa_strides.set(strides)
         try:
-            configs = plan(vllm_config, kv_cache_specs, available_memory, *args, **kwargs)
+            result = plan(vllm_config, kv_cache_specs, available_memory, *args, **kwargs)
             if strides:
+                configs = result[1] if isinstance(result, tuple) else result
                 limits = []
                 for config, specs in zip(configs, worker_specs):
                     if not specs:
@@ -206,7 +207,7 @@ def with_pipeline_dsa_geometry(plan):
                     )
                 if model.original_max_model_len == -1:
                     model.max_model_len = min(model.max_model_len, limit)
-            return configs
+            return result
         finally:
             _pipeline_dsa_strides.reset(token)
 
@@ -217,6 +218,30 @@ def _packed_pool_count(cells, owners):
     while cells % owners:
         owners -= 1
     return owners
+
+
+def with_scheduler_geometry(plan):
+    """0.36 returns a descriptor-free scheduler plan and rank-local backing."""
+    @wraps(plan)
+    def wrapped(vllm_config, *args, **kwargs):
+        scheduler, workers = plan(vllm_config, *args, **kwargs)
+        if not enable_kvcached() or not scheduler.kv_cache_groups:
+            return scheduler, workers
+        if not workers or any(cfg.num_blocks != scheduler.num_blocks for cfg in workers):
+            raise KVCachedConfigError("Inconsistent scheduler and worker KV block counts")
+
+        check_worker_geometry(workers)
+        # The scheduler owns logical IDs only. Keep its global groups intact.
+        # Ratios were checked across PP stages, so any worker can represent
+        # their common page numbering. IPC translates byte strides per rank.
+        scheduler._kvcached_geometry = cache_geometry(workers[0])
+        plan_groups = native_block_plan(scheduler.kv_cache_groups)
+        compatible = bool(plan_groups) and all(
+            native_block_plan(cfg.kv_cache_groups) == plan_groups for cfg in workers)
+        scheduler._kvcached_native_workers = len(workers) if compatible else 0
+        return scheduler, workers
+
+    return wrapped
 
 
 def with_packed_dsa_block_bytes(native):
@@ -378,7 +403,7 @@ def native_block_plan(groups) -> tuple[tuple[type, int], ...]:
                 return ()
             expected = MambaSpec if manager is MambaManager else AttentionSpec
             # A PP stage may have no local layers but still shares the global block table.
-            specs = group.distinct_specs
+            specs = getattr(group, "distinct_specs", None) or group.kv_cache_specs.values()
             if not specs or any(type(spec) is not expected for spec in specs):
                 return ()
             size = group.block_size
@@ -469,7 +494,7 @@ def _manager_geometry_inputs(groups):
     for group in groups:
         manager = group.manager_cls
         allowed = layouts.get(manager, ())
-        if group.host_resident or not allowed or any(type(spec) not in allowed for spec in group.distinct_specs):
+        if group.host_resident or not allowed or any(type(spec) not in allowed for spec in group.kv_cache_specs.values()):
             raise KVCachedConfigError(f"Unsupported KV cache group for elastic GPU backing: {manager.__name__}")
         if manager in attention_managers:
             token_block_sizes.add(group.block_size)
@@ -486,6 +511,9 @@ def _manager_geometry_inputs(groups):
 
 def cache_geometry(config: Any) -> CacheGeometry:
     """Derive the same physical block units in coordinator and worker."""
+    planned = getattr(config, "_kvcached_geometry", None)
+    if planned is not None:
+        return planned
     groups = config.kv_cache_groups
     if not groups:
         raise KVCachedConfigError("kvcached MRV2 requires an attention group")
