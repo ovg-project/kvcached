@@ -622,6 +622,96 @@ def test_engine_core_prefill_context_parallelism(
             initialize.assert_not_called()
 
 
+@pytest.mark.parametrize("version", ["0.30.0", "0.35.0"])
+@pytest.mark.parametrize("parallel_fields,error_match", [
+    ({"data_parallel_size": 2}, "--kv-offloading-size"),
+    ({"data_parallel_size": 2, "enable_expert_parallel": True,
+      "tensor_parallel_size": 1}, "--kv-offloading-size"),
+    ({"data_parallel_size": 2, "enable_expert_parallel": True}, "--kv-offloading-size"),
+    ({"prefill_context_parallel_size": 2}, "--kv-offloading-size"),
+    ({"decode_context_parallel_size": 2}, "--kv-offloading-size"),
+    ({"nnodes": 2}, "--kv-offloading-size"),
+    ({"nnodes_within_dp": 2}, "--kv-offloading-size"),
+], ids=["dp", "dp-ep", "dp-tp-ep", "pcp", "dcp", "multinode",
+        "nnodes_within_dp"])
+def test_engine_core_rejects_offloading_with_multi_rank_layouts(
+    monkeypatch, vllm_modules, version, parallel_fields, error_match
+):
+    """CPU offloading refuses unsupported layouts before worker startup (#758)."""
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "7")
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    original_init = mock.Mock(return_value=None)
+
+    class EngineCore:
+        __init__ = original_init
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    parallel = {
+        "tensor_parallel_size": 2,
+        "pipeline_parallel_size": 1,
+        "distributed_executor_backend": "mp",
+    }
+    parallel.update(parallel_fields)
+    config_fields = {
+        "parallel_config": types.SimpleNamespace(**parallel),
+        "kv_transfer_config": types.SimpleNamespace(kv_connector="OffloadingConnector"),
+    }
+    if version == "0.30.0":
+        # vLLM removed the runner selector in 0.34.
+        config_fields["use_v2_model_runner"] = True
+    config = types.SimpleNamespace(**config_fields)
+    with pytest.raises(patches.KVCachedConfigError, match=error_match):
+        EngineCore(config)
+    initialize.assert_not_called()
+    original_init.assert_not_called()
+    assert os.environ["KVCACHED_PP_SIZE"] == "7"
+
+
+@pytest.mark.parametrize("version", ["0.30.0", "0.35.0"])
+@pytest.mark.parametrize("tp,pp", [(2, 1), (2, 2)])
+def test_engine_core_accepts_offloading_with_expert_parallel(
+    monkeypatch, vllm_modules, version, tp, pp
+):
+    """TP+EP and TP+PP+EP (DP=1) still initialize with the TP world size."""
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(patches, "_should_enable_async_sched", lambda cfg: False)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "7")
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    original_init = mock.Mock(return_value=None)
+
+    class EngineCore:
+        __init__ = original_init
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    config_fields = {
+        "parallel_config": types.SimpleNamespace(
+            tensor_parallel_size=tp,
+            pipeline_parallel_size=pp,
+            data_parallel_size=1,
+            enable_expert_parallel=True,
+            distributed_executor_backend="mp",
+        ),
+        "kv_transfer_config": types.SimpleNamespace(kv_connector="OffloadingConnector"),
+    }
+    if version == "0.30.0":
+        config_fields["use_v2_model_runner"] = True
+    EngineCore(types.SimpleNamespace(**config_fields))
+    initialize.assert_called_once()
+    assert initialize.call_args.kwargs["world_size"] == tp
+    assert initialize.call_args.kwargs["pp_rank"] == (-1 if pp > 1 else 0)
+    assert os.environ["KVCACHED_PP_SIZE"] == str(pp)
+    original_init.assert_called_once()
+
+
 def test_engine_core_rejects_hisparse(monkeypatch, vllm_modules):
     # HiSparse allocates through vLLM's own allocator on 0.30.
     interfaces, patches = vllm_modules
