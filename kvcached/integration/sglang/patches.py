@@ -197,10 +197,12 @@ def _sglang_batch_allocation_zone(
     previous = getattr(_SGLANG_BATCH_ALLOCATION, "active", False)
     previous_journal = getattr(_SGLANG_BATCH_ALLOCATION, "journal", None)
     previous_handoffs = getattr(_SGLANG_BATCH_ALLOCATION, "session_handoffs", None)
-    journal: List[Tuple[Any, List[int]]] = []
+    previous_supplies = getattr(_SGLANG_BATCH_ALLOCATION, "native_supplies", None)
+    journal: List[Tuple[Any, Optional[List[int]]]] = []
     _SGLANG_BATCH_ALLOCATION.active = True
     _SGLANG_BATCH_ALLOCATION.journal = journal
     _SGLANG_BATCH_ALLOCATION.session_handoffs = session_handoffs
+    _SGLANG_BATCH_ALLOCATION.native_supplies = {}
     try:
         with _sglang_prefill_requests(requests):
             yield journal
@@ -208,6 +210,7 @@ def _sglang_batch_allocation_zone(
         _SGLANG_BATCH_ALLOCATION.active = previous
         _SGLANG_BATCH_ALLOCATION.journal = previous_journal
         _SGLANG_BATCH_ALLOCATION.session_handoffs = previous_handoffs
+        _SGLANG_BATCH_ALLOCATION.native_supplies = previous_supplies
 
 
 def _sglang_journal_blocks(manager: Any, block_ids: Any) -> None:
@@ -231,17 +234,34 @@ def _sglang_free_blocks(manager: Any, block_ids: List[int]) -> None:
     _sglang_budget_move(manager, len(block_ids))
 
 
-def _sglang_return_journaled_blocks(journal: List[Tuple[Any, List[int]]]) -> None:
+def _sglang_journal_undo(undo: Callable[[], None]) -> None:
+    """Record a rollback step that is more than giving blocks back.
+
+    For an allocator that keeps pages of its own, such as SGLang's native
+    free list, a rollback must also reset that list. Runs in the same
+    newest-first order as the block entries.
+    """
+    if not getattr(_SGLANG_BATCH_ALLOCATION, "active", False):
+        return
+    journal = getattr(_SGLANG_BATCH_ALLOCATION, "journal", None)
+    if journal is not None:
+        journal.append((undo, None))
+
+
+def _sglang_return_journaled_blocks(journal: List[Tuple[Any, Optional[List[int]]]]) -> None:
     """Give journaled blocks back to the managers that handed them out.
 
     Newest first, at the manager level, with the ids the manager returned:
     nothing has bound them yet, so no allocator-side bookkeeping exists to
-    undo, and a free group cannot defer them.
+    undo, and a free group cannot defer them. An entry without ids is an
+    undo step from ``_sglang_journal_undo``.
     """
     while journal:
-        manager, block_ids = journal.pop()
-        if block_ids:
-            _sglang_free_blocks(manager, block_ids)
+        owner, block_ids = journal.pop()
+        if block_ids is None:
+            owner()
+        elif block_ids:
+            _sglang_free_blocks(owner, block_ids)
 
 
 def _sglang_group_capacity_miss(local_miss: bool) -> bool:

@@ -13,13 +13,17 @@ import os
 import subprocess
 import sys
 import types
+import weakref
 from pathlib import Path
 from typing import Any, List, Optional
 
 import pytest
 
 from kvcached.integration.sglang import native_allocator
-from kvcached.integration.sglang.patches import _sglang_batch_allocation_zone
+from kvcached.integration.sglang.patches import (
+    _sglang_batch_allocation_zone,
+    _sglang_return_journaled_blocks,
+)
 from kvcached.utils import KVCachePoolExhausted
 
 PAGE = 4
@@ -286,6 +290,66 @@ def test_decode_gate_fails_when_the_budget_overstates_supply(monkeypatch, demand
     assert demand_round.need == 2
 
 
+def test_decode_gate_empties_the_list_when_a_peer_misses(monkeypatch):
+    # This rank supplied its pages; a TP peer could not. Keeping them would
+    # leave this rank's available_size() above its peer's.
+    allocator, manager = make(budget=6)
+    monkeypatch.setattr(native_allocator, "_sglang_group_capacity_miss", lambda local: True)
+    assert not allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert list(allocator.free_pages) == []
+    assert manager.live == set()
+    assert allocator.available_size() == 6 * PAGE
+
+
+def test_decode_gate_keeps_the_supply_when_every_rank_fits(monkeypatch):
+    allocator, manager = make(budget=6)
+    monkeypatch.setattr(native_allocator, "_sglang_group_capacity_miss", lambda local: local)
+    assert allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert manager.live == {1, 2}
+    assert Pages.reads == 0
+
+
+def test_batch_rollback_returns_what_the_native_kernels_took():
+    """A TP peer's miss rolls back a batch this rank allocated. The native
+    kernels took pages from the list, including ones a decode gate had left
+    there, and kvcached must get all of them back."""
+    allocator, manager = make()
+    assert allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert manager.live == {1, 2}
+
+    with _sglang_batch_allocation_zone() as journal:
+        assert sorted(extend(allocator, [0], [4 * PAGE])) == [1, 2, 3, 4]
+        assert sorted(extend(allocator, [0], [PAGE])) == [5]
+    assert Pages.reads == 0
+    # The manager asserts no page is freed twice.
+    _sglang_return_journaled_blocks(journal)
+    assert manager.live == set()
+    assert list(allocator.free_pages) == []
+
+
+def test_completed_prefill_drops_rollback_state_before_decode():
+    allocator, manager = make()
+    assert allocator.check_decode_capacity(num_tokens=PAGE, tree_cache=None)
+    snapshot = weakref.ref(allocator.free_pages)
+    with _sglang_batch_allocation_zone():
+        assert sorted(extend(allocator, [0], [2 * PAGE])) == [1, 2]
+
+    assert snapshot() is None
+    assert allocator.check_decode_capacity(num_tokens=PAGE, tree_cache=None)
+    assert manager.live == {1, 2, 3}
+
+
+def test_local_miss_rollback_empties_the_list():
+    allocator, manager = make(budget=3)
+    assert allocator.check_decode_capacity(num_tokens=PAGE, tree_cache=None)
+    with _sglang_batch_allocation_zone() as journal:
+        with pytest.raises(KVCachePoolExhausted):
+            extend(allocator, [0], [4 * PAGE])
+        _sglang_return_journaled_blocks(journal)
+    assert manager.live == set()
+    assert list(allocator.free_pages) == []
+
+
 def test_clear_returns_every_page():
     allocator, manager = make()
     extend(allocator, [0], [2 * PAGE])
@@ -312,15 +376,15 @@ class Subclass(Standalone):
     pass
 
 
-@pytest.mark.parametrize("kvcache,size,world,expected", [
+@pytest.mark.parametrize("kvcache,size,stages,expected", [
     (Standalone(), 64, 1, True),
-    (Standalone(), 64, 2, False),
+    (Standalone(), 64, 2, False),   # A pipeline keeps the native decode gate.
     (Standalone(), 128, 1, False),  # HiSparse widens the logical size.
     (Subclass(), 64, 1, False),     # QSA and other specialized pools.
     (types.SimpleNamespace(allocation_label="SWA", kvcached_allocator=object(), size=64), 64, 1, False),
 ])
-def test_eligibility(kvcache, size, world, expected):
-    assert native_allocator.native_backing_eligible(size, kvcache, Standalone, world) is expected
+def test_eligibility(kvcache, size, stages, expected):
+    assert native_allocator.native_backing_eligible(size, kvcache, Standalone, stages) is expected
 
 
 def test_zero_layer_pool_is_not_eligible():
@@ -460,3 +524,57 @@ def test_prefill_miss_returns_the_batch_and_the_retry_runs(monkeypatch):
     assert pipeline.scheduler.waiting_queue == [reqs[1]]
     assert manager.free_ids == list(range(5, 17))
     assert list(allocator.free_pages) == []
+
+
+def test_tp_peer_miss_unwinds_the_native_allocator(monkeypatch):
+    """Two ranks on native allocators; only rank 1's supply misses. Both
+    requeue, rank 0 gets back the pages its native kernels took, and both
+    lists end empty, so the ranks count the same capacity on the retry."""
+    from test_sglang_capacity_miss import (
+        FakeGloo,
+        FakeManager,
+        FakeReq,
+        Pipeline,
+        _install_queue_groups,
+        _run_ranks,
+    )
+
+    from kvcached.integration.sglang import patches
+
+    monkeypatch.setattr(patches, "_is_supported_gpu_device", lambda device: True)
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    gloo = FakeGloo(2)
+    _install_queue_groups(monkeypatch, gloo, world_size=2)
+    cls = native_allocator.build_native_paged_allocator_cls(
+        NativePaged, lambda: Fallback, lambda size, kvcache: True)
+    ranks = []
+    for supply in (16, 2):
+        manager = FakeManager(supply)
+        pool = types.SimpleNamespace(kvcached_allocator=manager, size=16)
+        allocator = cls(16, page_size=1, dtype=None, device="cuda", kvcache=pool, need_sort=False)
+        ranks.append(Pipeline(monkeypatch, rows=4, mamba_slots=None, tokens=0,
+                              token_allocator=(allocator, manager)))
+    reqs = [[FakeReq("a"), FakeReq("b")] for _ in ranks]
+    for rank, rank_reqs in zip(ranks, reqs):
+        rank.enqueue(*rank_reqs)
+    before = [rank.free_state() for rank in ranks]
+
+    results = _run_ranks([rank.round for rank in ranks])
+
+    states = [rank.state(rank_reqs, result)
+              for rank, rank_reqs, result in zip(ranks, reqs, results)]
+    assert states[0] == states[1]
+    assert states[0]["has_batch"] is False
+    assert states[0]["queued"] == ["a", "b"]
+    assert [rank.free_state() for rank in ranks] == before
+    assert gloo.rounds == [[0, 1]]
+    assert sorted(ranks[0].token_manager.free_ids) == list(range(1, 17))
+    assert [list(rank.token_allocator.free_pages) for rank in ranks] == [[], []]
+
+    ranks[1].token_manager.free_ids = list(range(1, 17))
+    results = _run_ranks([rank.round for rank in ranks])
+    states = [rank.state(rank_reqs, result)
+              for rank, rank_reqs, result in zip(ranks, reqs, results)]
+    assert states[0] == states[1]
+    assert states[0]["batch"] == ["a"]
+    assert gloo.rounds == [[0, 1], [0, 0]]
