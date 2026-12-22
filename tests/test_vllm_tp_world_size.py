@@ -552,16 +552,38 @@ def test_engine_checks_qsa_worker_plans(monkeypatch, vllm_modules, version, pp, 
     assert validate.call_args_list == ([mock.call(engine, configs)] if checked else [])
 
 
-@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled", [
-    ("0.20.0", 1, 1, 2, 1, True),
-    ("0.28.0", 2, 1, 2, 1, True),
-    ("0.35.0", 1, 1, 2, 1, True),
-    ("0.35.0", 2, 2, 2, 1, True),
-    ("0.35.0", 2, 1, 1, 2, True),
-    ("0.35.0", 1, 1, 2, 1, False),
+@pytest.mark.parametrize("tp,pcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_stage_ranks_are_unique_across_pcp(monkeypatch, vllm_modules, tp, pcp):
+    _, patches = vllm_modules
+    config = types.SimpleNamespace(prefill_context_parallel_size=pcp)
+    parallel_state = types.SimpleNamespace(get_tensor_model_parallel_world_size=lambda: tp)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", parallel_state)
+
+    ranks = []
+    for pcp_rank in range(pcp):
+        parallel_state.get_pcp_group = lambda rank=pcp_rank: types.SimpleNamespace(rank_in_group=rank)
+        for tp_rank in range(tp):
+            parallel_state.get_tensor_model_parallel_rank = lambda rank=tp_rank: rank
+            rank, size = patches.stage_rank_and_size(config)
+            assert size == tp * pcp
+            ranks.append(rank)
+    assert ranks == list(range(tp * pcp))
+
+
+@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled,supported", [
+    ("0.20.0", 1, 1, 2, 1, True, False),
+    ("0.27.0", 1, 1, 2, 1, True, False),
+    ("0.28.0", 2, 1, 2, 1, True, True),
+    ("0.35.0", 1, 1, 2, 1, True, True),
+    ("0.35.0", 2, 1, 2, 1, True, True),
+    ("0.28.0", 2, 2, 2, 1, True, False),
+    ("0.35.0", 2, 2, 2, 1, True, False),
+    ("0.35.0", 2, 2, 1, 1, True, True),
+    ("0.35.0", 2, 1, 1, 2, True, True),
+    ("0.35.0", 2, 2, 2, 1, False, True),
 ])
 def test_engine_core_prefill_context_parallelism(
-    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled
+    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled, supported
 ):
     interfaces, patches = vllm_modules
     monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
@@ -583,7 +605,7 @@ def test_engine_core_prefill_context_parallelism(
             prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp,
         ),
     )
-    if enabled and pcp > 1:
+    if not supported:
         with pytest.raises(patches.KVCachedConfigError, match="--prefill-context-parallel-size 1"):
             EngineCore(config)
         initialize.assert_not_called()
@@ -594,7 +616,8 @@ def test_engine_core_prefill_context_parallelism(
         original_init.assert_called_once()
         if enabled:
             initialize.assert_called_once()
-            assert initialize.call_args.kwargs["world_size"] == tp
+            assert initialize.call_args.kwargs["world_size"] == tp * pcp
+            assert initialize.call_args.kwargs["pp_rank"] == (-1 if pp > 1 else 0)
         else:
             initialize.assert_not_called()
 
