@@ -150,15 +150,19 @@ def test_qsa_watermark_and_utilization_exclude_unallocatable_ids(native_pool_fac
 def test_qsa_ring_keeps_one_private_block_until_request_free(native_pool_factory):
     pool, physical = native_pool_factory(size=3)
     kv = importlib.import_module("vllm.v1.kv_cache_interface")
-    if not hasattr(kv, "CircularBufferSpec"):
+    if not hasattr(kv, "CircularBufferSpec") and not hasattr(kv, "KVCacheGroup"):
         pytest.skip("vLLM does not provide the QSA ring manager")
     import torch
     from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
+    if hasattr(kv, "KVCacheGroup"):
+        spec = kv.AttentionSpec(block_size=4, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        ring = kv.KVCacheGroup.from_layers({"ring": CircularBufferManager.layer_config(spec)})
+    else:
+        ring = kv.CircularBufferSpec(block_size=4, num_kv_heads=1, head_size=128,
+                                     head_size_v=0, dtype=torch.bfloat16)
     manager = CircularBufferManager(
-        kv.CircularBufferSpec(block_size=4, num_kv_heads=1, head_size=128,
-                              head_size_v=0, dtype=torch.bfloat16),
-        pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=16,
+        ring, pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=16,
     )
     first, = manager.allocate_new_blocks("first", 16, 16)
     assert manager.allocate_new_blocks("first", 128, 128) == []
