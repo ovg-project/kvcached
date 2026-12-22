@@ -21,7 +21,7 @@ from copy import copy
 from functools import wraps
 from itertools import chain
 from queue import Queue
-from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Mapping, Optional, Sequence
 
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
@@ -418,6 +418,7 @@ _SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
 VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"
 VLLM_MRV2_RANGE = f">=0.29.0,{_SUPPORTED_CEILING}"
+VLLM_NATIVE_LIFETIME_RANGE = f">=0.34.0,{_SUPPORTED_CEILING}"
 VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
 
 
@@ -1023,6 +1024,14 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                     raise KVCachePoolExhausted(
                         f"Cannot get {num_blocks} free blocks from the pool")
 
+                blocks = []
+                for bid in self._allocate_block_ids(num_blocks):
+                    block = self.kv_block_pool[bid]
+                    block.ref_cnt = 1
+                    blocks.append(block)
+                return blocks
+
+            def _allocate_block_ids(self, num_blocks: int) -> list[int]:
                 block_ids: Optional[list[int]] = None
                 for attempt in range(2):
                     if self._dense_blocks is not None:
@@ -1073,12 +1082,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 if self._page_eviction is not None:
                     self._page_eviction.changed(block_ids)
 
-                blocks = []
-                for bid in block_ids:
-                    block = self.kv_block_pool[bid]
-                    block.ref_cnt = 1
-                    blocks.append(block)
-                return blocks
+                return block_ids
 
             def touch(
                 self, blocks: Iterable[KVCacheBlock]
@@ -1110,24 +1114,30 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         self._block_allocator.free(block_ids)
                     return
 
+                self._release_blocks(ordered_blocks, evict_first, drop_ref=True)
+
+            def _release_blocks(self, ordered_blocks: Iterable[KVCacheBlock],
+                                evict_first: bool, *, drop_ref: bool = False) -> None:
+                # The native queue receives only blocks whose last reference
+                # vLLM has already dropped. Older pools still drop it here.
                 uncached_to_free: list[int] = []
                 priority_ids: list[int] = []
                 for block in ordered_blocks:
-                    if block is None or getattr(block, "is_null", False):
-                        continue
-                    block.ref_cnt -= 1
-                    if block.ref_cnt == 0:
-                        if block.block_id in self._block_id_to_key:
-                            # Cached block: retain for cross-request reuse
-                            self._evictable_blocks[block.block_id] = block
-                            if evict_first:
-                                priority_ids.append(block.block_id)
-                            if self._page_eviction is not None:
-                                self._page_eviction.add(block.block_id)
-                        else:
-                            # Uncached block (e.g. partial): free immediately
-                            block.reset_hash()
-                            uncached_to_free.append(block.block_id)
+                    if drop_ref:
+                        if block is None or getattr(block, "is_null", False):
+                            continue
+                        block.ref_cnt -= 1
+                        if block.ref_cnt != 0:
+                            continue
+                    if block.block_id in self._block_id_to_key:
+                        self._evictable_blocks[block.block_id] = block
+                        if evict_first:
+                            priority_ids.append(block.block_id)
+                        if self._page_eviction is not None:
+                            self._page_eviction.add(block.block_id)
+                    else:
+                        block.reset_hash()
+                        uncached_to_free.append(block.block_id)
                 for block_id in reversed(priority_ids):
                     self._early_evictions[block_id] = None
                     self._early_evictions.move_to_end(block_id, last=False)
@@ -2111,6 +2121,10 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
         original_init = KVCacheCoordinator.__init__
         logger = self.logger  # Capture logger in closure
+        native_lifetimes = bool(
+            self.detected_version
+            and VersionRange(VLLM_NATIVE_LIFETIME_RANGE).contains(self.detected_version)
+        )
         use_mrv2_geometry = bool(
             self.detected_version
             and VersionRange(VLLM_MRV2_RANGE).contains(self.detected_version)
@@ -2150,7 +2164,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
             kv_cache_config = getattr(self, "kv_cache_config")
             geometry = None
-            groups = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
+            groups: Sequence[Any] = getattr(kv_cache_config, "kv_cache_groups", ()) or ()
             retention_groups = _count_prefix_cacheable_groups(groups)
             dense_layout = getattr(kv_cache_config, "_kvcached_dense_layout", None)
             if dense_layout is not None:
@@ -2214,6 +2228,14 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
             block_pool_mod = importlib.import_module("vllm.v1.core.block_pool")
             ElasticBlockPool = getattr(block_pool_mod, "ElasticBlockPool")
+
+            if native_lifetimes and tp_size == pp_size == 1 and len(groups) == 1:
+                from kvcached.integration.vllm.model_runner_v2 import is_full_attention_group
+                from kvcached.integration.vllm.native_block_pool import native_mha_pool
+
+                if is_full_attention_group(groups[0]):
+                    ElasticBlockPool = native_mha_pool(ElasticBlockPool, block_pool_mod.BlockPool)
+                    logger.info("Using native vLLM block lifetimes for single-GPU full attention")
 
             self.block_pool = ElasticBlockPool(
                 kv_cache_config.num_blocks,

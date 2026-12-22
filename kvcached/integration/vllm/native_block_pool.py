@@ -7,7 +7,55 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
-from weakref import ref
+from weakref import proxy, ref
+
+
+class _BackingQueue:
+    """Translate vLLM's free queue operations into elastic backing changes."""
+
+    def __init__(self, pool: Any) -> None:
+        self._pool = proxy(pool)
+
+    def popleft_n(self, count: int) -> list[Any]:
+        pool = self._pool
+        return [pool.blocks[bid] for bid in pool._allocate_block_ids(count)]
+
+    def remove(self, block: Any) -> None:
+        self._pool._remove_evictable(block.block_id)
+
+    def prepend_n(self, blocks: list[Any]) -> None:
+        if blocks:
+            self._pool._release_blocks(blocks, evict_first=True)
+
+    def append_n(self, blocks: list[Any]) -> None:
+        if blocks:
+            self._pool._release_blocks(blocks, evict_first=False)
+
+
+def native_mha_pool(elastic: Any, native: Any) -> type:
+    """Use vLLM's block transitions with the page-aware queue on 0.34+."""
+
+    from kvcached.utils import KVCachePoolExhausted
+
+    class ElasticMHABlockPool(elastic):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.free_block_queue = _BackingQueue(self)
+
+        touch = native.touch
+        free_blocks = native.free_blocks
+
+        def get_new_blocks(self, num_blocks: int) -> list[Any]:
+            try:
+                return native.get_new_blocks(self, num_blocks)
+            except ValueError as exc:
+                # vLLM checks the queue length before popping. A concurrent
+                # quota decrease must take the same retry path as a map miss.
+                if exc.args != (f"Cannot get {num_blocks} free blocks from the pool",):
+                    raise
+                raise KVCachePoolExhausted(str(exc)) from exc
+
+    return ElasticMHABlockPool
 
 
 class NativeBlockPoolMixin:
