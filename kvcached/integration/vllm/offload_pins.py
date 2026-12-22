@@ -196,6 +196,11 @@ def install_offload_copy_pins(engine_core: Any, manager: Any) -> bool:
     connector = getattr(scheduler, "connector", None)
     if connector is None or type(connector).__name__ != OFFLOADING_CONNECTOR:
         return False
+    return _pin_connector(engine_core, manager, connector)
+
+
+def _pin_connector(engine_core: Any, manager: Any, connector: Any) -> bool:
+    """Install the fence where native job metadata and completions are visible."""
     try:
         from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (

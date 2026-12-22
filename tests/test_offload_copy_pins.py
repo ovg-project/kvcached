@@ -564,6 +564,78 @@ def offload_engine(monkeypatch):
     return make
 
 
+@pytest.mark.parametrize("version", ["0.34.0", "0.35.0"])
+def test_only_experimental_mha_accepts_the_native_copy_child(version):
+    from kvcached.integration.vllm import mha_offload, offload_pins
+    from kvcached.utils import KVCachedConfigError
+
+    config = _config("MultiConnector", nested=["MHAConnector", "OffloadingConnector"])
+    del config.use_v2_model_runner
+    with pytest.raises(KVCachedConfigError):
+        offload_pins.check_offloading_config(config, version)
+    mha_offload.check_offloading_config(config, version)
+    assert config.kv_transfer_config.kv_connector == "MultiConnector"
+    for fields in (dict(tp=2), dict(pp=2), dict(data_parallel_size=2),
+                   dict(prefill_context_parallel_size=2), dict(nnodes=2)):
+        with pytest.raises(KVCachedConfigError):
+            mha_offload.check_offloading_config(
+                _config("MultiConnector", nested=["MHAConnector", "OffloadingConnector"], **fields), version)
+    for names in (["OffloadingConnector"], ["NixlConnector", "OffloadingConnector"],
+                  ["MHAConnector", "SimpleCPUOffloadConnector"],
+                  ["MHAConnector", "OffloadingConnector", "OffloadingConnector"]):
+        with pytest.raises(KVCachedConfigError):
+            mha_offload.check_offloading_config(_config("MultiConnector", nested=names), version)
+    with pytest.raises(KVCachedConfigError):
+        mha_offload.check_offloading_config(config, "0.33.0")
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][1]["kv_connector_module_path"] = "other"
+    with pytest.raises(KVCachedConfigError):
+        mha_offload.check_offloading_config(config, version)
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_mha_offload_pins_the_transfer_child(monkeypatch, offload_engine, load):
+    from kvcached.integration.vllm import mha_offload
+    from kvcached.utils import KVCachedConfigError
+
+    engine = offload_engine(1, 1, 1)
+    leaf = engine.scheduler.connector
+    if load:
+        leaf.build_connector_meta.return_value = FakeMeta(load_jobs={9: FakeJob(object(), FakeGPUSpec([10]))})
+
+    class MHAConnector:
+        pass
+
+    class MultiConnector:
+        sub_connectors = [MHAConnector(), leaf]
+
+    for path, cls in (
+        ("kvcached.integration.vllm.mha_connector", MHAConnector),
+        ("vllm.distributed.kv_transfer.kv_connector.v1.multi_connector", MultiConnector),
+        ("vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector", type(leaf)),
+    ):
+        module = types.ModuleType(path)
+        setattr(module, cls.__name__, cls)
+        monkeypatch.setitem(sys.modules, path, module)
+
+    engine.scheduler.connector = MultiConnector()
+    engine.vllm_config = _config("MultiConnector", nested=["MHAConnector", "OffloadingConnector"])
+    manager = _manager({1: [10]})
+    assert mha_offload.install_offload_copy_pins(engine, manager)
+    manager.free([10])
+    leaf.build_connector_meta(FakeSchedulerOutput())
+    _release(manager)
+    assert manager.page_allocator.freed_pages == []
+    assert leaf.has_pending_push_work()
+    leaf.update_connector_output(types.SimpleNamespace(
+        kv_connector_worker_meta=types.SimpleNamespace(completed_jobs={9: 1})))
+    _release(manager)
+    assert manager.page_allocator.freed_pages == [1]
+    assert not leaf.has_pending_push_work()
+    MultiConnector.sub_connectors.reverse()
+    with pytest.raises(KVCachedConfigError):
+        mha_offload.install_offload_copy_pins(engine, manager)
+
+
 @pytest.mark.parametrize("workers", [2, 4])
 def test_installed_wrapper_drains_only_after_all_workers(offload_engine, workers):
     from kvcached.integration.vllm.offload_pins import install_offload_copy_pins

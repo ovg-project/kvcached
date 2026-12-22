@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental single-group connector. Requires vLLM backing hooks and mha_bootstrap."""
 
+import time
 from contextlib import AbstractContextManager
 from importlib.metadata import version
 
@@ -19,6 +20,12 @@ from kvcached.integration.vllm.model_runner_v2 import (
     create_cache_manager,
     native_block_plan,
 )
+from kvcached.utils import get_kvcached_logger
+
+logger = get_kvcached_logger(__name__)
+
+# The prototype has no safe release hook to make progress on its own.
+_BACKING_STALL_SECONDS = 10.0
 
 
 class PhysicalBacking:
@@ -28,6 +35,7 @@ class PhysicalBacking:
         self.manager = manager
         self.mapped: set[int] = set()
         self.quarantined = False
+        self.stalls: dict[int, tuple[float, float]] = {}
 
     def reserve(self, ids: tuple[int, ...]):
         # Admission is synchronous. A cached block at refcount zero still owns
@@ -39,6 +47,17 @@ class PhysicalBacking:
         if missing:
             result = self.manager.alloc_exact(missing)
             if result is None:
+                # Competing engines can take headroom after the startup check.
+                # Give transient misses a retry window without blocking the scheduler.
+                now = time.monotonic()
+                # vLLM may select the same ID after cancellation. A full
+                # window without a retry must not count as sustained pressure.
+                since, last = self.stalls.get(missing[0], (now, now))
+                if now - last >= _BACKING_STALL_SECONDS:
+                    since = now
+                self.stalls[missing[0]] = (since, now)
+                if now - since >= _BACKING_STALL_SECONDS:
+                    raise TimeoutError("MHA backing exhausted without progress. Reduce the native KV pool size.")
                 return None  # alloc_exact already rolled back the whole batch.
             if result != missing:
                 self.quarantined = True
@@ -56,6 +75,8 @@ class _Reservation:
         if self.aborted:
             raise RuntimeError("Cannot commit an aborted reservation")
         self.backing.mapped.update(self.added)
+        if self.added:
+            self.backing.stalls.clear()
 
     def abort(self, *, may_be_live: bool) -> None:
         if self.aborted:
@@ -100,17 +121,33 @@ class MHAConnector(KVConnectorBase_V1):
         groups = kv_cache_config.kv_cache_groups
         if Version(version("vllm")).public not in ("0.34.0", "0.35.0"):
             raise ValueError("This integration requires vLLM 0.34.0 or 0.35.0")
+        # native_block_plan requires at least one full-attention group. With a
+        # single group this excludes MLA, sliding windows and recurrent state.
         if (
             p.tensor_parallel_size != 1
             or p.pipeline_parallel_size != 1
+            or getattr(p, "data_parallel_size", 1) != 1
+            or getattr(p, "prefill_context_parallel_size", 1) != 1
+            or getattr(p, "decode_context_parallel_size", 1) != 1
+            or getattr(p, "nnodes", 1) != 1
+            or getattr(p, "nnodes_within_dp", 1) != 1
             or not CONTIGUOUS_LAYOUT
             or len(groups) != 1
             or not native_block_plan(groups)
         ):
-            raise ValueError("Expected one TP1/PP1 packed full-attention group")
+            raise ValueError("Expected one packed full-attention group on a single GPU")
 
     def get_mem_pool_context(self):
         return BufferScope()
+
+    @property
+    def requires_kv_delivery(self):
+        # This child provides memory only. The offloading child owns transfers.
+        return False
+
+    @property
+    def supports_transfer_polling(self):
+        return True
 
     def bind_kv_cache_manager(self, kv_cache_manager):
         if not hasattr(kv_cache_manager, "reserve_backing"):
@@ -130,10 +167,45 @@ class MHAConnector(KVConnectorBase_V1):
         manager.wait_ready()
         if manager.null_block != [pool.null_block.block_id]:
             raise RuntimeError("Native padding ID differs from the mapped null block")
+        # Until native release notifications exist, every ID can stay mapped.
+        # Check headroom for all remaining IDs before publishing the provider.
+        manager.invalidate_physical_capacity()
+        if manager.available_size() < count - 1:
+            raise RuntimeError("The MHA connector needs capacity for the full native block pool")
         super().bind_kv_cache_manager(kv_cache_manager)
         kv_cache_manager.reserve_backing = PhysicalBacking(manager).reserve
         # Keep the existing EngineCore control and GPU release fence.
         pool.kv_cache_manager = manager
+        self._next_sample = 0.0
+
+    def get_kv_connector_stats(self):
+        # Only the scheduler owns the logical block table and its backing.
+        # Workers must not report another copy of the same pool.
+        if self._kv_cache_manager is None:
+            return None
+        now = time.monotonic()
+        if now < self._next_sample:
+            return None
+        self._next_sample = now + 1.0
+        try:
+            from kvcached.integration.vllm.mha_metrics import sample_pool
+
+            return sample_pool(self._kv_cache_manager.block_pool)
+        except Exception:
+            logger.warning("Could not collect MHA pool metrics", exc_info=True)
+            return None
+
+    @classmethod
+    def build_kv_connector_stats(cls, data=None):
+        from kvcached.integration.vllm.mha_metrics import MHAStats
+
+        return MHAStats(data=dict(data or {}))
+
+    @classmethod
+    def build_prom_metrics(cls, vllm_config, metric_types, labelnames, per_engine_labelvalues):
+        from kvcached.integration.vllm.mha_metrics import MHAPromMetrics
+
+        return MHAPromMetrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         return 0, False
