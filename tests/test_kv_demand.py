@@ -135,6 +135,16 @@ def test_demand_is_written_only_when_the_level_changes(manager_module):
     assert demand.call_args_list == [mock.call(32, 0), mock.call(0, 0)]
 
 
+def test_sibling_demand_is_exact_and_clears_independently(manager_module):
+    module, demand = manager_module
+    manager = _manager(module)
+    manager.post_demand(2, extra_bytes=12)
+    manager.post_demand(2, extra_bytes=12)
+    manager.post_demand(2)
+    manager.post_demand(0)
+    assert demand.call_args_list == [mock.call(44, 0), mock.call(32, 0), mock.call(0, 0)]
+
+
 @pytest.fixture
 def native(monkeypatch):
     import kvcached
@@ -155,6 +165,10 @@ def test_worker_ledgers_get_the_demand_in_their_page_size(
     manager.post_demand(2)
     assert native.publish_instance_demand.call_args_list == [
         mock.call("gpu0", "model", 7, 32), mock.call("gpu1", "model", 8, 48)]
+    native.publish_instance_demand.reset_mock()
+    manager.post_demand(2, extra_bytes=12)
+    assert native.publish_instance_demand.call_args_list == [
+        mock.call("gpu0", "model", 7, 44), mock.call("gpu1", "model", 8, 60)]
     assert not demand.called
 
 

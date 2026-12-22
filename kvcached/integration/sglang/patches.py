@@ -286,6 +286,105 @@ def _sglang_group_capacity_miss(local_miss: bool) -> bool:
 _SGLANG_BUDGET = threading.local()
 
 
+class _HybridPrefillBudget:
+    """Price pending attention blocks and Mamba slots against one GPU grant.
+
+    A group preallocation is temporary. Count only slots handed to requests
+    (the round's delta) and slots still to be bound by alloc_req_slots.
+    """
+
+    def __init__(self, pool: Any, managers: Sequence[Any], counts: Sequence[int]) -> None:
+        self.token, self.mamba = managers
+        self.token_free, self.slot_free, self.headroom = counts
+        self.pool = pool
+        self.reclaim: Optional[Tuple[Any, int, int]] = None
+        self.tracking = getattr(pool, "mamba_initial_tracking_slots", 0)
+        if not hasattr(pool, "mamba_initial_tracking_slots") and pool.enable_mamba_extra_buffer:
+            self.tracking = (1 if pool.enable_mamba_extra_buffer_lazy
+                             else pool.mamba_ping_pong_track_buffer_size)
+
+    def pending_slots(self, req: Any) -> int:
+        native = getattr(getattr(self.pool, "state", None), "pending_request_slots", None)
+        if native is not None:  # SGLang 1.0
+            return native(self.pool, req)
+        slots = int(not req.kv.holds_mamba)
+        if req.kv.mamba_ping_pong_track_buffer is None:
+            slots += self.tracking
+        return slots
+
+    @staticmethod
+    def growth(manager: Any, missing: int) -> int:
+        per_page = manager.page_size // manager.block_mem_size
+        return -(-max(0, missing) // per_page) * manager._memory_limit_page_bundle_bytes()
+
+    def fits(self, adder: Any, req: Any, blocks: int, page_size: int,
+             budget: "_SGLangBudgetRound") -> bool:
+        # Native unified allocators already price the state in token units.
+        if getattr(adder, "_mamba_slot_cost", 0):
+            return True
+        if not adder.can_run_list:
+            # MIN can combine a token shortage on one rank and a slot
+            # shortage on another. Never strand the queue on that estimate:
+            # a single TP request can still use the agreed rollback path.
+            if budget.agreed:
+                return True
+            # A lone request need only back its first chunk, not a forecast
+            # of its entire decode. Never rebill a partial prefix page.
+            fill = len(req.full_untruncated_fill_ids)
+            prefix = getattr(req, "prefix_len", None)
+            if prefix is None:
+                prefix = len(req.prefix_indices)
+            if adder.rem_chunk_tokens is not None:
+                fill = min(fill, prefix + adder.rem_chunk_tokens)
+            blocks = max(0, -(-fill // page_size) - -(-prefix // page_size))
+        # Track only newly selected requests, including a continuation which
+        # add_chunked_req may have selected before the first add_one_req.
+        selected = adder.can_run_list
+        count, pending = getattr(adder, "_kvcached_pending_slots", (0, 0))
+        while count < len(selected):
+            pending += self.pending_slots(selected[count])
+            count += 1
+        adder._kvcached_pending_slots = count, pending
+        slots = pending + self.pending_slots(req) + getattr(req, "mamba_host_hit_length", 0)
+        token_need = blocks - self.token_free - budget.delta[id(self.token)]
+        slot_need = slots - self.slot_free - budget.delta[id(self.mamba)]
+        if slot_need <= 0 or token_need <= 0:
+            return True  # No competition between pools.
+        token_bytes = self.growth(self.token, token_need)
+        state_bytes = self.growth(self.mamba, slot_need)
+        if token_bytes + state_bytes <= self.headroom:
+            return True
+        # Neither scalar check necessarily evicts when both pass separately.
+        # Finish a partial batch first. For a blocked single-rank head, wait
+        # until SGLang has unwound the match before asking its cache to evict.
+        if not selected and adder.is_hybrid_ssm_cache:
+            deficit = token_bytes + state_bytes - self.headroom
+            slots_to_free = self._shortfall(self.mamba, slot_need, state_bytes - deficit)
+            blocks_to_free = self._shortfall(self.token, token_need, token_bytes - deficit)
+            self.reclaim = (adder.tree_cache, slots_to_free, blocks_to_free * page_size)
+        return False
+
+    @staticmethod
+    def _shortfall(manager: Any, need: int, remaining: int) -> int:
+        pages = max(0, remaining) // manager._memory_limit_page_bundle_bytes()
+        return max(0, need - pages * (manager.page_size // manager.block_mem_size))
+
+    def reclaim_for_retry(self) -> None:
+        if self.reclaim is None:
+            return
+        cache, slots, tokens = self.reclaim
+        # Recheck actual backing next round. An evictable count alone does
+        # not guarantee progress, so try attention if state eviction did nothing.
+        slots = min(slots, cache.mamba_evictable_size())
+        if slots:
+            params = _sglang_evict_params_cls()(num_tokens=0, mamba_num=slots)
+            result = evict_prefix_cache(cache, params)
+            if getattr(result, "mamba_num_evicted", 0) or getattr(result, "num_tokens_evicted", 0):
+                return
+        if (tokens := min(tokens, cache.full_evictable_size())):
+            _evict_shrink_tokens(cache, tokens, swa=False)
+
+
 class _SGLangBudgetRound:
     """The counts the ranks sharing a waiting queue agreed on for one round.
 
@@ -302,7 +401,8 @@ class _SGLangBudgetRound:
     def __init__(self, managers: Sequence[Any], agreed: Sequence[int]) -> None:
         self.managers = list(managers)  # keeps the ids valid for the round
         self.agreed = {id(m): int(count) for m, count in zip(managers, agreed)}
-        self.delta = {key: 0 for key in self.agreed}
+        self.delta = {id(m): 0 for m in managers}
+        self.hybrid: Optional[_HybridPrefillBudget] = None
 
     def available(self, manager: Any) -> Optional[int]:
         key = id(manager)
@@ -403,8 +503,9 @@ def _sglang_budget_round(scheduler: Any):
     moves, until the round closes. The reduce runs whatever the local
     counts, once per outermost round, so every rank issues it the same
     number of times, and it precedes the MAX reduces of the attempts the
-    round makes. Without a queue group no round opens and every read stays
-    local. A pipeline opens no round either: the miss patches keep SGLang's
+    round makes. Without a queue group scalar reads stay local; a hybrid
+    prefill still tracks physical growth across its two pools.
+    A pipeline opens no round: the miss patches keep SGLang's
     own behaviour there until a stage-wide verdict exists, and the budget
     follows them.
     """
@@ -413,17 +514,43 @@ def _sglang_budget_round(scheduler: Any):
     if active() is not None or _sglang_open_budget_round() is not None:
         yield
         return
-    groups = queue_cpu_groups() if pipeline_stages() == 1 else []
-    managers = _sglang_budget_managers(scheduler) if groups else []
-    if not managers:
+    if pipeline_stages() != 1:
         yield
         return
-    local = [int(manager.available_size()) for manager in managers]
+    groups = queue_cpu_groups()
+    pool = getattr(scheduler, "req_to_token_pool", None)
+    if not groups and not (getattr(pool, "mamba_allocator", None) is not None
+                           and getattr(scheduler, "waiting_queue", None)):
+        yield
+        return
+    managers = _sglang_budget_managers(scheduler)
+    # Only the two elastic, uniform pools share this geometry. SWA,
+    # cross-page placement and native-owned state keep their own checks.
+    hybrid = (len(managers) == 2
+              and getattr(managers[0], "pool_name", None) == "mha"
+              and getattr(managers[1], "pool_name", None) == "mamba"
+              and all(m.page_size % m.block_mem_size == 0 for m in managers))
+    if not managers or not (groups or hybrid):
+        yield
+        return
+    # Read unrounded headroom before available_size so the two units share
+    # one TTL sample. Single-rank scalar reads continue to use live counts.
+    headroom = managers[1].physical_headroom_bytes() if hybrid else 0
+    local = [int(manager.available_size()) for manager in managers] if groups else []
+    if hybrid:
+        # Reuse the existing MIN. No per-request collective or ledger read.
+        local.extend((managers[0].backed_blocks(), managers[1].backed_blocks(), headroom))
     agreed = reduce_counts(local, groups, "MIN")
-    _sglang_log_budget_round(scheduler, managers, local, agreed)
-    _SGLANG_BUDGET.round = _SGLangBudgetRound(managers, agreed)
+    if groups:
+        _sglang_log_budget_round(scheduler, managers, local[:len(managers)], agreed[:len(managers)])
+    budget = _SGLangBudgetRound(managers, agreed if groups else ())
+    if hybrid:
+        budget.hybrid = _HybridPrefillBudget(pool, managers, agreed[-3:])
+    _SGLANG_BUDGET.round = budget
     try:
         yield
+        if budget.hybrid is not None:
+            budget.hybrid.reclaim_for_retry()
     finally:
         _SGLANG_BUDGET.round = None
 
@@ -473,6 +600,7 @@ def _sglang_demand_round(scheduler: Any):
             member.apply_resize_target()
             member.reclaim_for_shrink()
     _SGLANG_DEMAND.open = True
+    _SGLANG_DEMAND.hybrid_miss = None
     _SGLANG_DEMAND.allocation_miss = None
     _SGLANG_DEMAND.need = None
     _SGLANG_DEMAND.prefill_tried = False
@@ -523,6 +651,7 @@ def _sglang_demand_round(scheduler: Any):
         try:
             _sglang_post_demand(scheduler, need or 0)
         finally:
+            _SGLANG_DEMAND.hybrid_miss = None
             _SGLANG_DEMAND.allocation_miss = None
 
 
@@ -772,7 +901,18 @@ def _sglang_post_demand(scheduler: Any, unfit_blocks: int) -> None:
                 allocated, getattr(_SGLANG_DEMAND, "prefill_input_blocks", 0))
         backing = getattr(manager, "_block_backing", None)
         if backing is None:
-            manager.post_demand(manager.demand_pages(need))
+            pages = manager.demand_pages(need)
+            joint = getattr(_SGLANG_DEMAND, "hybrid_miss", None)
+            if joint is None:
+                manager.post_demand(pages)
+            else:
+                # A successful batch owns its slots. On a late miss, price the
+                # requeued requests after unwind to exclude slots they still own.
+                hybrid, req, requeued = joint
+                slots = hybrid.pending_slots(req) + getattr(req, "mamba_host_hit_length", 0)
+                slots += sum(hybrid.pending_slots(item) for item in requeued)
+                extra = hybrid.mamba.demand_pages(slots) * hybrid.mamba._memory_limit_page_bundle_bytes()
+                manager.post_demand(pages, extra_bytes=extra)
         else:
             failed = native_prefill_allocation_miss()
             if failed is not None and (failed.pool is not manager or failed.unit not in ("pages", "tokens")):
@@ -4529,8 +4669,11 @@ class SchedulerCapacityMissPatch(VersionAwarePatch, BasePatch):
                     _SGLANG_DEMAND.prefill_input_blocks = 0
                     _SGLANG_DEMAND.need_overlap = 0
                     batch = miss.batch
-                    _unwind_prefill_admission(
+                    requeued = _unwind_prefill_admission(
                         self, batch, chunked_before, running_batch)
+                    joint = getattr(_SGLANG_DEMAND, "hybrid_miss", None)
+                    if joint is not None:
+                        _SGLANG_DEMAND.hybrid_miss = (joint[0], joint[1], requeued)
                     next_cap = max(1, len(batch.reqs) - 1)
                     self._kvcached_prefill_request_cap = next_cap
                     _log_miss(self, miss, len(batch.reqs), next_cap)
@@ -4649,6 +4792,16 @@ class PrefillAdderDemandPatch(VersionAwarePatch, BasePatch):
                     # An equal remaining budget can still fail the strict admission gate.
                     tokens = _sglang_prefill_token_charge(self, req, page_size) + offset + 1
                 blocks = -(-tokens // page_size)
+                budget = _sglang_open_budget_round()
+                if budget is not None and budget.hybrid is not None and hasattr(req, "kv"):
+                    if not budget.hybrid.fits(self, req, blocks, page_size, budget):
+                        _SGLANG_DEMAND.prefill_tried = True
+                        if getattr(_SGLANG_DEMAND, "open", False) and _SGLANG_DEMAND.need is None:
+                            _SGLANG_DEMAND.hybrid_miss = (budget.hybrid, req, ())
+                            _sglang_note_unfit(blocks, _sglang_prefill_input_blocks(self, page_size))
+                        # NO_TOKEN latches batch_is_full until token capacity
+                        # changes, even when it is Mamba capacity that returns.
+                        return policy_mod.AddReqResult.OTHER
             result = original(self, req, *args, **kwargs)
             if enabled:
                 _SGLANG_DEMAND.prefill_tried = True
