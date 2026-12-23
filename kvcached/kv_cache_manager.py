@@ -20,6 +20,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
+from kvcached import utils
 from kvcached.cross_page import CrossPageLayout, block_pages
 from kvcached.errors import MapQuarantinedError, QuarantinedResizeError, StateConsistencyError
 from kvcached.kv_geometry import check_page_geometry
@@ -28,7 +29,6 @@ from kvcached.locks import NoOpLock
 from kvcached.tp_ipc_util import broadcast_kv_tensors_created
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
-    DEFAULT_IPC_NAME,
     PAGE_PREALLOC_ENABLED,
     PAGE_SIZE,
     SANITY_CHECK,
@@ -309,9 +309,9 @@ class KVCacheManager:
         # this pool; shutdown() unlinks it. The C++ tracker derives the pool's
         # limit from the segment, so pools of different sizes cannot share
         # one; it adds the _g<id> suffix only when given no name.
-        self.ipc_name = DEFAULT_IPC_NAME
+        self.ipc_name = utils.DEFAULT_IPC_NAME
         if own_segment and group_id != 0:
-            self.ipc_name = f"{DEFAULT_IPC_NAME}_g{group_id}"
+            self.ipc_name = f"{self.ipc_name}_g{group_id}"
         self._shut_down = False
         self._shutdown_lock = threading.Lock()
         self._shutdown_requested = threading.Event()

@@ -158,6 +158,67 @@ def test_engine_core_records_tp_world_size_before_original_init(
     original_init.assert_called_once()
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("moe,ep", [(False, False), (True, False), (True, True)])
+def test_dp_replica_binds_before_executor_start(monkeypatch, vllm_modules, tp, moe, ep):
+    from kvcached import tp_ipc_util, utils
+
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "1")
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "engine")
+    monkeypatch.setattr(utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(tp_ipc_util, "SOCKET_DIR", utils.get_tp_socket_dir())
+    ns = types.SimpleNamespace
+    platform = ns(logical_device_id_to_visible_device_id=lambda i: i + 2)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", ns(current_platform=platform))
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    parent = ns(data_parallel_rank=0, data_parallel_size_local=2,
+                tensor_parallel_size=tp, pipeline_parallel_size=1)
+    directories = patches._worker_socket_dirs(parent)
+    owned = patches._owned_worker_paths(parent, directories)
+    assert len(set(owned)) == 2 * tp
+    seen: list[str] = []
+
+    class EngineCore:
+        def __init__(self, config):
+            index = config.parallel_config.data_parallel_index
+            name = "engine_dp1" if index else "engine"
+            assert utils.DEFAULT_IPC_NAME == utils._obtain_default_ipc_name() == name
+            assert initialize.call_args.kwargs["world_size"] == tp
+            if index:
+                assert initialize.call_args.kwargs["device"] == f"cuda:{tp + 2}"
+            seen.extend(tp_ipc_util.get_worker_socket_path(rank) for rank in range(tp))
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = "0.35.0"
+    assert patch.patch_engine_init(ns(EngineCore=EngineCore))
+    for rank in range(2):
+        config = ns(tensor_parallel_size=tp, pipeline_parallel_size=1,
+                    data_parallel_size=2 if moe else 1,
+                    data_parallel_rank=rank if moe else 0, data_parallel_index=rank,
+                    get_local_gpu_index=lambda i, dp=rank: dp * tp + i,
+                    enable_expert_parallel=ep)
+        EngineCore(ns(parallel_config=config))
+    assert seen == owned
+    assert initialize.call_count == 2
+
+
+def test_dp_long_instance_names_survive_spawn(monkeypatch, vllm_modules):
+    from kvcached import utils
+
+    _, patches = vllm_modules
+    names = set()
+    for base in ("a" * 63 + "b", "a" * 63 + "c"):
+        for index in (1, 2):
+            name = patches._replica_name(base, index)
+            monkeypatch.setenv("KVCACHED_IPC_NAME", name)
+            assert utils._obtain_default_ipc_name() == name
+            names.add(name)
+    assert len(names) == 4
+
+
 def test_engine_core_propagates_kvcached_initialization_failure(
     monkeypatch, vllm_modules
 ):
