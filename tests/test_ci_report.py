@@ -68,7 +68,7 @@ def sglang_part() -> dict[str, Any]:
 
 
 def test_multirank_setup_reports_actual_launch_command(tmp_path):
-    cmd = "NCCL_MULTI_RANK_GPU_ENABLE=1 VLLM_PP_LAYER_PARTITION=13,14 python3 shared_gpu.py vllm serve"
+    cmd = "NCCL_MULTI_RANK_GPU_ENABLE=1 VLLM_PP_LAYER_PARTITION=3,1 python3 shared_gpu.py vllm serve"
     case = dict(SETUP["cases"][0], cmd=cmd)
     setup = dict(SETUP, profile="multirank", cases=[case])
     write(tmp_path, [{"name": case["name"], "ok": True}], setup)

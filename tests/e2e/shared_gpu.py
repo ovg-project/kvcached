@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Place the second TP pair in reverse order so both PP links cross GPUs."""
+"""Reverse the second TP pair so both PP or PCP links cross GPUs."""
 
 import runpy
 import sys
@@ -13,7 +13,7 @@ def main() -> None:
     import torch
 
     if torch.cuda.device_count() != 2 or torch.cuda.nccl.version()[:2] < (2, 30):
-        raise RuntimeError("Shared TP2 × PP2 requires two visible GPUs and NCCL >= 2.30")
+        raise RuntimeError("Shared four-rank tests require two visible GPUs and NCCL >= 2.30")
 
     # Only change the test launcher's device placement. Keep rank IDs, group
     # creation, memory accounting, and the number of visible devices intact.

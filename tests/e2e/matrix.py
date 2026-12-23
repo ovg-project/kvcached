@@ -106,6 +106,13 @@ MODELS = {
         extra_patches={"vllm": ("hybrid_block_size_align",),
                        "sglang": ("elastic_mamba_pool",)},
     ),
+    # Four layers with standard MLA dimensions and eight routed experts.
+    # Ranks supplies the arguments for both engines.
+    "qwen3_06b": ModelSpec("qwen3_06b", "Qwen/Qwen3-0.6B", args={}),
+    "dstiny": ModelSpec(
+        "dstiny", "vllm/tiny-random-DeepseekV2ForCausalLM", args={},
+        extra_patches={"sglang": ("elastic_mla_memory_pool",)},
+    ),
     "dsv2lite": ModelSpec(
         "dsv2lite", "deepseek-ai/DeepSeek-V2-Lite-Chat",
         args={
@@ -145,16 +152,23 @@ FP8_KV = {"vllm": ("--kv-cache-dtype", "fp8"), "sglang": ("--kv-cache-dtype", "f
 
 @dataclass(frozen=True)
 class Ranks:
-    """TP2 with optional expert sharding, pipeline stages or decode sharding."""
+    """TP2 with optional expert, pipeline or context parallelism."""
     pp: int = 1
+    pcp: int = 1
     ep: bool = False
     dcp: bool = False
+    attn_cp: bool = False
     offload: bool = False
-    shared: bool = False
+
+    @property
+    def shared(self) -> bool:
+        # PP and vLLM PCP add workers. EP, DCP and SGLang CP reuse TP ranks.
+        return self.pp * self.pcp > 1
 
     def suffix(self) -> str:
         labels = [(self.pp == 2, "pp2"), (self.ep, "ep2"), (self.dcp, "dcp2"),
-                  (self.offload, "offload"), (self.shared, "shared")]
+                  (self.attn_cp, "cp2"),
+                  (self.pcp == 2, "pcp2"), (self.offload, "offload"), (self.shared, "shared")]
         return "".join("-" + label for active, label in labels if active)
 
     def args(self, engine: str) -> tuple[str, ...]:
@@ -162,13 +176,23 @@ class Ranks:
         common = ("--dtype", "bfloat16", TP_FLAG[engine], "2",
                   "--disable-custom-all-reduce")
         if engine == "sglang":
+            # SGLang partitions its existing TP workers for both CP modes.
+            # Triton's MLA store cannot write DCP shards in SGLang 1.0.
+            context: tuple[str, ...] = ()
+            if self.dcp:
+                context = ("--dcp-size", "2")
+            elif self.attn_cp:
+                context = ("--enable-prefill-cp", "--attn-cp-size", "2",
+                           "--cp-strategy", "zigzag")
             return common + (
                 "--pp-size", str(self.pp), "--ep-size", "2" if self.ep else "1",
                 "--context-length", "6144", "--max-total-tokens", "8192",
                 "--max-running-requests", "1", "--chunked-prefill-size", "1024",
-                "--attention-backend", "triton", "--moe-runner-backend", "triton",
+                "--attention-backend", "flashinfer" if context else "triton",
+                "--moe-runner-backend", "triton",
                 "--sampling-backend", "pytorch", "--mem-fraction-static", "0.9",
-                "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph", "--page-size", "16")
+                "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
+                "--page-size", "16") + context
         args: tuple[str, ...] = common + (
             "--pipeline-parallel-size", str(self.pp), "--distributed-executor-backend", "mp",
             "--max-model-len", "6144", "--max-num-batched-tokens", "1024", "--max-num-seqs", "3",
@@ -180,6 +204,8 @@ class Ranks:
             args += ("--enable-expert-parallel",)
         if self.dcp:
             args += ("--decode-context-parallel-size", "2", "--cp-kv-cache-interleave-size", "1")
+        if self.pcp > 1:
+            args += ("--prefill-context-parallel-size", str(self.pcp))
         if self.offload:
             args += ("--kv-offloading-backend", "native", "--kv-offloading-size", "0.5")
         return args
@@ -324,19 +350,22 @@ def groups(engines: tuple[str, ...], models: tuple[str, ...], **kwargs: Any) -> 
     return tuple(Group(e, m, **kwargs) for e in engines for m in models if e in MODELS[m].args)
 
 
-def multirank(shared: bool) -> Profile:
+def multirank() -> Profile:
     cases: list[Group] = []
     for engine in ENGINES:
-        layouts = [Ranks(ep=True), Ranks(pp=2, ep=True, shared=shared)]
+        layouts = [Ranks(ep=True), Ranks(pp=2, ep=True), Ranks(dcp=True)]
         if engine == "vllm":
-            layouts += [Ranks(dcp=True), Ranks(pp=2, ep=True, shared=shared, offload=True)]
-        cases.extend(Group(engine, "dsv2lite", layouts=("c1",), tp=2, ranks=r) for r in layouts)
+            layouts += [Ranks(pcp=2), Ranks(pp=2, ep=True, offload=True)]
+        cases.extend(Group(engine, "dstiny", layouts=("c1",), tp=2, ranks=r) for r in layouts)
+        if engine == "sglang":
+            # On L4 FlashInfer supports zigzag prefill CP for MHA/GQA only.
+            # Qwen3 sizes its KV heads by attention TP. Qwen2 uses the full TP size.
+            cases.append(Group(engine, "qwen3_06b", layouts=("c1",), tp=2, ranks=Ranks(attn_cp=True)))
     return Profile(groups=tuple(cases))
 
 
 PROFILES = {
-    "multirank": multirank(shared=True),
-    "multirank-4": multirank(shared=False),
+    "multirank": multirank(),
     # A quick end-to-end check of the CI plumbing.
     "smoke": Profile(groups=groups(("vllm", "sglang"), ("qwen05b",), layouts=("c1",))),
     # Run inside the weekly H100 sandbox, next to the performance runs.

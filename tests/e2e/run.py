@@ -381,10 +381,13 @@ def server_env(case: Case, ipc: str) -> dict[str, str]:
                    KVCACHED_MAX_CACHED_TOKENS="16000")
         if case.engine == "vllm":
             env["VLLM_USE_SIMPLE_KV_OFFLOAD"] = "0"
-            if case.ranks.pp == 2:
-                env["VLLM_PP_LAYER_PARTITION"] = "13,14"
+            # Single-node runners may lack the IMEX channel FlashInfer probes.
+            env["VLLM_ALLREDUCE_USE_FLASHINFER"] = "0"
         else:
             env["SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND"] = "python"
+        if case.ranks.pp == 2:
+            # Layer 0 is dense. Keep the split uneven and run MoE on both stages.
+            env[f"{case.engine.upper()}_PP_LAYER_PARTITION"] = "3,1"
         if case.ranks.shared:
             env.update(NCCL_MULTI_RANK_GPU_ENABLE="1", NCCL_MAX_CTAS="4", NCCL_NVLS_ENABLE="0")
             if case.engine == "sglang":
@@ -449,6 +452,11 @@ def stop_and_check(ct: Container, srv: Server, res: CaseResult, prefix: str = ""
     res.log[srv.case.name] = log
     res.add(f"{prefix}no_error_signatures", not log["errors"],
             ", ".join(re.sub(r"\\(.)", r"\1", e) for e in log["errors"]))
+    if srv.case.ranks and srv.case.ranks.attn_cp:
+        # FlashInfer can warn and continue with ordinary prefill on both servers.
+        fallback = next((line for line in raw[:before_stop].splitlines()
+                         if b"Prefill context parallelism is disabled" in line), b"")
+        res.add("prefill_cp_enabled", not fallback, fallback.decode(errors="replace"))
     if srv.case.kvcached:
         required = set(spec.required_patches) | set(model.extra_patches.get(srv.case.engine, ()))
         missing = sorted(required - set(log["patched"]))
@@ -501,7 +509,8 @@ CHECKS = {
 
 
 RANK_WORKLOAD = (
-    "DeepSeek-V2-Lite-Chat, BF16, TP2. Compare c1 against native at the same topology.",
+    "BF16, TP2. Use tiny DeepSeek-V2 for MLA and EP, Qwen3-0.6B for SGLang GQA prefill CP.",
+    "Compare c1 against native at the same topology.",
     "Run a cold request, repeat it, reset GPU prefixes, replay, then cross a KV page boundary.",
     "For each request compare all 16 generated tokens and the number of cached tokens.",
     "Inspect per-device KV membership and stop each server before starting the next one.",
@@ -510,6 +519,7 @@ RANK_CHECKS = {
     **{k: v for k, v in CHECKS.items() if not k.startswith("apc_")},
     "kvcached_active": "required engine patches and KV capacity (explicit for shared vLLM)",
     "rank_membership": "every GPU has a live KV charge and the expected number of workers",
+    "prefill_cp_enabled": "SGLang did not disable prefill CP on FlashInfer",
     "<phase>_ok": "the request returns HTTP 200 and all 16 output tokens",
     "<phase>_prefix": "warm and CPU replay hit, other phases have zero hits",
     "<phase>_tokens_equal": "every output token matches the native run",
@@ -553,7 +563,7 @@ print(json.dumps(state))
         state = json.loads(proc.stdout.splitlines()[-1])
         res.log["ledger"] = state
         counts = [g["registered_participants"] for g in state["gpus"]]
-        expected = [2, 2] if ranks.shared else [1] * (2 * ranks.pp)
+        expected = [2, 2] if ranks.shared else [1, 1]
         res.add("rank_membership", state["complete_membership"] and counts == expected
                 and all(g["charged_bytes"] > 0 for g in state["gpus"]), str(counts))
 
@@ -685,8 +695,8 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
         "profile": profile, "kvcached_sha": sha, "gpus": gpu_info(gpus), "engines": engines,
         "stop_signal": os.environ.get("E2E_STOP_SIGNAL", "INT"),
         "model_revisions": {h: model_revision(hf_cache, h) for h in sorted(hf_ids)},
-        "workload": RANK_WORKLOAD if profile.startswith("multirank") else WORKLOAD,
-        "checks": RANK_CHECKS if profile.startswith("multirank") else CHECKS,
+        "workload": RANK_WORKLOAD if profile == "multirank" else WORKLOAD,
+        "checks": RANK_CHECKS if profile == "multirank" else CHECKS,
         "cases": [s for s in setups if s.get("kind") not in ("elastic", "limit", "priority")],
         "elastic": [s for s in setups if s.get("kind") == "elastic"],
         "elastic_workload": elastic.WORKLOAD, "elastic_checks": elastic.CHECKS,
@@ -780,15 +790,15 @@ def main() -> int:
     a = ap.parse_args()
 
     profile = PROFILES[a.profile]
-    if a.profile.startswith("multirank"):
+    if a.profile == "multirank":
         if a.local:
             a.gpus = LocalHost.selected_gpus(a.gpus)
-        required = 2 if a.profile == "multirank" else 4
-        if a.skip_cases or (a.models and "dsv2lite" not in a.models) or (
-                a.engines and not set(a.engines).intersection(profile.engines)):
+        if a.skip_cases or not any(
+                (not a.models or g.model in a.models) and (not a.engines or g.engine in a.engines)
+                for g in profile.groups):
             ap.error("no multi-rank cases selected")
-        if len(gpu_info(a.gpus)) != required:
-            ap.error(f"{a.profile} needs exactly {required} GPUs selected with --gpus")
+        if len(gpu_info(a.gpus)) != 2:
+            ap.error("multirank needs exactly 2 GPUs selected with --gpus")
     run_id = time.strftime("%m%d%H%M")
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)

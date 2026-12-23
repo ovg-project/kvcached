@@ -444,6 +444,7 @@ def test_offloading_is_allowed_where_copies_are_pinned(version, tp, pp):
     ("0.35.0", _config(v2=False)),
     ("0.30.0", _config(tp=2, data_parallel_size=2)),
     ("0.30.0", _config(tp=2, prefill_context_parallel_size=2)),
+    ("0.35.0", _config(tp=2, prefill_context_parallel_size=2)),
     ("0.30.0", _config(tp=2, decode_context_parallel_size=2)),
     ("0.30.0", _config(tp=2, nnodes=2)),
     ("0.30.0", _config(pp=2, nnodes_within_dp=2)),
@@ -460,6 +461,8 @@ def test_offloading_is_rejected_elsewhere(version, config):
     from kvcached.integration.vllm.offload_pins import check_offloading_config
     from kvcached.utils import KVCachedConfigError
 
+    if version == "0.35.0" and config.use_v2_model_runner:
+        del config.use_v2_model_runner
     with pytest.raises(KVCachedConfigError, match="--kv-offloading-size"):
         check_offloading_config(config, version)
 
