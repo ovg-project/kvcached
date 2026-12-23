@@ -148,7 +148,6 @@ def make_manager():
     manager = namespace['KVCacheManager']()
     namespace['block_pages'] = block_pages
     manager._lock = RLock()
-    manager._growth_retry = None  # The method-only fixture omits class defaults.
     manager._virtual_num_blocks = 32
     manager._logical_allocated_blocks = 0
     manager.reserve_null_block = True

@@ -7,9 +7,7 @@ import os
 import pickle
 import socket
 import stat
-import tempfile
 import threading
-import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -103,149 +101,6 @@ def _worker_offsets(message: Message, group_id: int) -> list[int]:
 
 class CapacityRejected(RuntimeError):
     """Every reservation is settled and a worker reported a capacity miss."""
-
-    def __init__(self, message: str, targets: list[tuple[int, int]]):
-        super().__init__(message)
-        self.targets = targets
-
-
-# Learn physical identities during the existing readiness handshake. The
-# scheduler's device numbers need not match the workers' CUDA ordinals.
-_PHYSICAL_DEVICE_ID_CACHE: dict[tuple[int, int], str] = {}
-
-
-def _targets(tp_size: int, pp_rank: int) -> list[tuple[int, int]]:
-    return [(pp, rank) for pp in _target_pp_ranks(pp_rank) for rank in range(tp_size)]
-
-
-def _signal_paths(targets: list[tuple[int, int]]) -> list[str]:
-    devices = {_PHYSICAL_DEVICE_ID_CACHE.get(target) for target in targets}
-    directory = os.getenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/dev/shm")
-    return [os.path.join(directory, f"kvcached-capacity-{uuid.uuid5(uuid.NAMESPACE_OID, device).hex}")
-            for device in sorted(d for d in devices if d)]
-
-
-def physical_growth_capacity_epoch(tp_size: int, pp_rank: int = 0) -> tuple:
-    """Best effort only. Missing identities or files still allow timer probes."""
-    return _read_epoch(_signal_paths(_targets(tp_size, pp_rank)))
-
-
-def _read_epoch(paths: list[str]) -> tuple:
-    epochs = []
-    for path in paths:
-        try:
-            info = os.stat(path, follow_symlinks=False)
-        except OSError:
-            epochs.append((path, 0, 0))
-        else:
-            epochs.append((path, info.st_ino, info.st_mtime_ns))
-    return tuple(epochs)
-
-
-def notify_physical_growth_capacity_changed(
-    tp_size: int, pp_rank: int = 0, *, rollback: Optional["_RetryWindow"] = None,
-) -> None:
-    import fcntl
-
-    for path in _signal_paths(_targets(tp_size, pp_rank)):
-        try:
-            # Lock a stable sibling, since replacing the token changes its
-            # inode. Only rollback excludes other publishers, never readers.
-            fd = os.open(path + ".lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            try:
-                owner = os.fstat(fd)
-                if not stat.S_ISREG(owner.st_mode) or owner.st_uid != os.getuid():
-                    continue
-                with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as signal:
-                    temporary = signal.name
-                    info = os.fstat(signal.fileno())
-                try:
-                    # A suspended publisher must not stall native unmap. Give
-                    # a racing writer two yields, then rely on timer probes.
-                    mode = fcntl.LOCK_EX if rollback else fcntl.LOCK_SH
-                    for attempt in range(3):
-                        try:
-                            fcntl.flock(fd, mode | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            if attempt == 2:
-                                raise
-                            time.sleep(0)
-                    # A peer may have released capacity since our rejection.
-                    # Only advance our baseline if it still matches.
-                    prior = _read_epoch([path])[0] if rollback else None
-                    os.replace(temporary, path)
-                    if rollback:
-                        rollback.epoch = tuple(
-                            (path, info.st_ino, info.st_mtime_ns) if entry == prior else entry
-                            for entry in rollback.epoch
-                        )
-                except OSError:
-                    os.unlink(temporary)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass  # A failed hint must never turn a completed unmap into a failure.
-
-
-@dataclass
-class _RetryWindow:
-    streak: int
-    deadline: float
-    next_poll: float
-    epoch: tuple
-    probe_thread: Optional[int] = None
-    grew: bool = False
-    hinted: bool = False
-
-
-class GrowthRetry:
-    """Per pool. Native map callbacks are serialized by transaction_lock_."""
-
-    def __init__(self, tp_size: int, pp_rank: int) -> None:
-        self.tp_size = tp_size
-        self.pp_rank = pp_rank
-        self.window: Optional[_RetryWindow] = None
-        self.rolling_back = False
-        self.rollback_pages: set[int] = set()
-
-    def retire(self, pages: list[int], *, rollback: bool) -> None:
-        # A new retirement of a reused page supersedes its original tag.
-        if rollback:
-            self.rollback_pages.update(pages)
-        else:
-            self.rollback_pages.difference_update(pages)
-
-    def epoch(self) -> tuple:
-        return physical_growth_capacity_epoch(self.tp_size, self.pp_rank)
-
-    def reject(self, epoch: tuple, targets: list[tuple[int, int]]) -> None:
-        # A release on a worker that had space cannot unblock its peer.
-        watched = set(_signal_paths(targets))
-        epoch = tuple(entry for entry in epoch if entry[0] in watched)
-        now = time.monotonic()
-        streak = min(8, self.window.streak + 1) if self.window else 1
-        delay = min(1.0, 0.01 * (2 ** (streak - 1)))
-        # One early probe per window. If it also fails, a peer rolling
-        # back its own partial request must not keep bypassing the timer.
-        next_poll = now + 0.01
-        if self.window and self.window.hinted:
-            next_poll = max(next_poll, self.window.deadline)
-        self.window = _RetryWindow(streak, now + delay, next_poll, epoch)
-
-    def blocked(self) -> bool:
-        window = self.window
-        if window is None:
-            return False
-        now = time.monotonic()
-        if window.hinted or now >= window.deadline:
-            return False
-        if now >= window.next_poll:
-            window.next_poll = now + 0.01
-            if _read_epoch([entry[0] for entry in window.epoch]) != window.epoch:
-                window.hinted = True
-                return False
-        return True
 
 
 @dataclass
@@ -704,13 +559,7 @@ def _start_worker_listener_thread(
                     send_msg(conn, {"status": "success", "accepted": accepted})
                 elif msg["cmd"] == "kv_tensors_created":
                     created: bool = kv_tensors_created(group_id=group_id)
-                    ready: Message = {"status": "success", "created": created}
-                    if created:
-                        try:
-                            ready["physical_device"] = vmm_ops.current_device_pci_bus_id()
-                        except (AttributeError, RuntimeError):
-                            pass  # Identity is optional for retry hints.
-                    send_msg(conn, ready)
+                    send_msg(conn, {"status": "success", "created": created})
                 else:
                     send_msg(conn, {"status": "error", "message": "Unknown command"})
             except Exception as e:
@@ -890,8 +739,7 @@ async def _broadcast_map_to_kv_tensors(
         detail = f"Worker pp{pp}/rank{rank} rejected KV map {tx} during prepare"
         if generic:
             raise RuntimeError(detail)
-        raise CapacityRejected(detail, [peer for peer, state in zip(targets, states)
-                                        if state == "capacity_rejected"])
+        raise CapacityRejected(detail)
 
 
 async def _broadcast_unmap_from_kv_tensors(
@@ -1041,12 +889,6 @@ async def _broadcast_kv_tensors_created(tp_size: int, pp_rank: int = 0, group_id
             )
         elif not response.get("created", False):
             all_created = False
-        else:
-            device = response.get("physical_device")
-            if isinstance(device, str) and device:
-                _PHYSICAL_DEVICE_ID_CACHE[target_pp_rank, rank] = device
-            else:
-                _PHYSICAL_DEVICE_ID_CACHE.pop((target_pp_rank, rank), None)
 
     return all_created
 

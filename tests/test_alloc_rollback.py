@@ -1635,33 +1635,6 @@ def make_bounded_mla_manager() -> KVCacheManager:
     return manager
 
 
-def test_bound_empty_page_is_tagged_before_failed_growth_releases_it(monkeypatch):
-    from kvcached.tp_ipc_util import GrowthRetry
-
-    manager = make_bounded_mla_manager()
-    retry = manager._growth_retry = GrowthRetry(1, 0)
-    allocator = manager.page_allocator
-    allocator.free_page_ids = [9, 3]
-    alloc, free = allocator.alloc_page, allocator.free_pages
-
-    def rejected():
-        if allocator.free_page_ids == [3]:
-            retry.reject((), [])
-            raise RuntimeError("out of capacity")
-        return alloc()
-
-    def release(ids):
-        assert ids == [9]
-        assert retry.rollback_pages == {9}
-        free(ids)
-
-    monkeypatch.setattr(allocator, "alloc_page", rejected)
-    monkeypatch.setattr(allocator, "free_pages", release)
-    assert manager.alloc(1) is None
-    assert retry.window is not None
-    assert allocator.free_page_ids == [3, 9]
-
-
 def test_bounded_exhaustion_is_a_miss_not_a_consistency_error():
     """Filling every usable id must end in available_size() reaching 0 and a
     None miss. The #619 review hit StateConsistencyError here instead: the
@@ -1751,29 +1724,3 @@ def test_exact_and_count_allocations_share_reserved_ownership():
     manager.free([0, 1, 2])
     assert manager._logical_allocated_blocks == 0
     assert manager.available_size() == 3
-
-
-def test_growth_backoff_preserves_resident_capacity_and_shrink(monkeypatch):
-    manager = make_manager(fail_after=4)
-    assert manager.alloc(2) == [0, 1]
-    from kvcached.tp_ipc_util import GrowthRetry
-
-    retry = manager._growth_retry = GrowthRetry(1, 0)
-    retry.reject((), [])
-    assert retry.window is not None
-    retry.window.deadline = 0
-    assert manager.alloc(1) == [2]
-    assert retry.window.streak == 1  # Resident success did not probe physical growth.
-    manager.free([2])
-    monkeypatch.setattr(retry, "blocked", lambda: True)
-    monkeypatch.setattr(manager.page_allocator, "get_num_reserved_pages", lambda: 1)
-    monkeypatch.setattr(manager.page_allocator, "get_avail_physical_pages",
-                        lambda: pytest.fail("growth is blocked"))
-    assert manager.available_size() == 2 + BLOCKS_PER_PAGE
-    assert manager.alloc(3 * BLOCKS_PER_PAGE) is None
-    assert manager.alloc(2) in ([2, 3], [3, 2])
-    manager.in_shrink = True
-    assert manager.available_size() == 0
-    assert manager.in_shrink
-    manager.in_shrink = False
-    assert manager.available_size() == BLOCKS_PER_PAGE

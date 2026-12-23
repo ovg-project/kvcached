@@ -93,7 +93,7 @@ def test_optional_preallocation_follows_mandatory_page_and_can_be_deferred(monke
 
 @pytest.mark.parametrize("contiguous", [False, True])
 @pytest.mark.parametrize("buffers", [1, 2])
-def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contiguous, buffers, tmp_path):
+def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contiguous, buffers):
     kv_cache_manager = _import_kv_cache_manager(monkeypatch)
     monkeypatch.setattr(kv_cache_manager, "CONTIGUOUS_LAYOUT", contiguous)
     calls = []
@@ -128,19 +128,12 @@ def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contigu
 
     import kvcached.tp_ipc_util as tp_ipc_util
 
-    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
-    monkeypatch.setattr(tp_ipc_util, "_PHYSICAL_DEVICE_ID_CACHE", {(2, 0): "card"})
-    clock = [1.0]
-    monkeypatch.setattr(tp_ipc_util, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
     reject = [False]
-    release = [False]
 
     def do_map(world_size, offsets, pp_rank=0, group_id=0, offset_stride=None):
         calls.append(("map", world_size, offsets, pp_rank, group_id, offset_stride))
         if reject[0]:
-            if release[0]:
-                tp_ipc_util.notify_physical_growth_capacity_changed(world_size, pp_rank)
-            raise tp_ipc_util.CapacityRejected("capacity", [(pp_rank, 0)])
+            raise tp_ipc_util.CapacityRejected("capacity")
 
     def do_unmap(world_size, offsets, pp_rank=0, group_id=0, offset_stride=None):
         calls.append(("unmap", world_size, offsets, pp_rank, group_id, offset_stride))
@@ -172,59 +165,18 @@ def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contigu
         ("unmap", 4, [4, 5], 2, 1007, stride),
     ]
 
-    # A rejected background batch says nothing about single-page growth.
-    assert manager._growth_retry is not None
+    growth = manager._worker_growth
+    assert growth is not None
     reject[0] = True
     with pytest.raises(tp_ipc_util.CapacityRejected):
         manager.page_allocator.map_callback(4, [0, stride])
-    assert not manager._growth_retry.blocked()
+    assert growth.missed_at is None  # A single foreground page may still fit.
     with pytest.raises(tp_ipc_util.CapacityRejected):
         manager.page_allocator.map_callback(4, [0])
-    assert manager._growth_retry.blocked()
-    # A successful first map followed by rejection and immediate rollback
-    # must not reset the streak or wake this request with its own unmap.
-    def rollback(blocks):
-        manager.page_allocator.unmap_callback(4, [0])
-
-    monkeypatch.setattr(manager, "_free", rollback)
-    for delay in (0.02, 0.04, 0.08):
-        clock[0] += delay
-        reject[0] = False
-        manager.page_allocator.map_callback(4, [0])
-        reject[0] = True
-        with pytest.raises(tp_ipc_util.CapacityRejected):
-            manager.page_allocator.map_callback(4, [stride])
-        reject[0] = False
-        manager._rollback_partial_alloc([0], 0)
-        clock[0] += 0.012
-        assert manager._growth_retry.blocked()
-        assert manager._growth_retry.window.deadline == pytest.approx(clock[0] - 0.012 + delay)
-
-    reject[0] = True
-    release[0] = True
-    with pytest.raises(tp_ipc_util.CapacityRejected):
-        manager.page_allocator.map_callback(4, [0])
-    clock[0] += 0.012
-    assert not manager._growth_retry.blocked()  # Concurrent release was not absorbed.
-
-    # A successful preallocation on another thread can follow the probe
-    # before the foreground allocation returns to its caller.
-    reject[0] = False
-    thread = [1]
-    monkeypatch.setattr(kv_cache_manager, "threading", types.SimpleNamespace(get_ident=lambda: thread[0]))
-
-    def probe(*args, **kwargs):
-        manager.page_allocator.map_callback(4, [0])
-        thread[0] = 2
-        manager.page_allocator.map_callback(4, [stride])
-        thread[0] = 1
-        return [0]
-
-    monkeypatch.setattr(manager, "_alloc_impl", probe)
-    assert manager._alloc(1) == [0]
-    assert manager._growth_retry.window is None
-    reject[0] = True
-    before = tp_ipc_util.physical_growth_capacity_epoch(4, 2)
+    assert growth.missed_at is not None
     with pytest.raises(RuntimeError, match="commit failed"):
         manager.page_allocator.unmap_callback(4, [0])
-    assert tp_ipc_util.physical_growth_capacity_epoch(4, 2) == before
+    assert growth.missed_at is not None
+    reject[0] = False
+    manager.page_allocator.map_callback(4, [0])
+    assert growth.missed_at is None

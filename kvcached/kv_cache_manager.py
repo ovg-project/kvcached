@@ -18,7 +18,7 @@ import time
 import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from kvcached.cross_page import CrossPageLayout, block_pages
 from kvcached.errors import MapQuarantinedError, QuarantinedResizeError, StateConsistencyError
@@ -36,9 +36,6 @@ from kvcached.utils import (
     get_kvcached_logger,
 )
 from kvcached.vmm_ops import kv_tensors_created
-
-if TYPE_CHECKING:
-    from kvcached.tp_ipc_util import GrowthRetry
 
 try:
     import kvcached.vmm_ops as kvcached_cpp
@@ -63,6 +60,17 @@ KV_TENSOR_WAIT_TIMEOUT: float = 10.0  # seconds
 # that serving generally tolerates 100 ms of capacity staleness; see
 # _get_cached_avail_physical_pages for the full accounting.
 _AVAIL_PHYSICAL_PAGES_TTL_S: float = 0.1
+
+
+# Only confirmed worker misses need faster ledger reads.
+_MISSED_GROWTH_POLL_S = 0.010
+
+
+class _WorkerGrowth:
+    # Map callbacks are serialized by the native transaction lock. They must
+    # neither retain the manager nor take its lock on the preallocation thread.
+    missed_at: Optional[float] = None
+    last_poll: float = float("-inf")
 
 
 def synchronized(method):
@@ -151,7 +159,7 @@ class KVCacheManager:
     # about the cache; available_size() re-fetches when the TTL elapses.
     _avail_physical_pages_cache: Optional[int] = None
     _avail_physical_pages_ts: float = 0.0
-    _growth_retry: Optional[GrowthRetry] = None
+    _worker_growth: Optional[_WorkerGrowth] = None
     _page_release_callbacks: tuple[weakref.WeakMethod, ...] = ()
     _block_backing: Optional[BlockBacking] = None
     _shrink_reclaimers: tuple[weakref.WeakMethod, ...] = ()
@@ -355,16 +363,11 @@ class KVCacheManager:
             try:
                 from kvcached.tp_ipc_util import (
                     CapacityRejected,
-                    GrowthRetry,
                     broadcast_map_to_kv_tensors,
                     broadcast_unmap_from_kv_tensors,
-                    notify_physical_growth_capacity_changed,
                 )
 
-                # Do not capture the manager in the native callbacks. They
-                # run on the prealloc thread too and must not take its lock.
-                retry = GrowthRetry(self.world_size, self.pp_rank)
-                self._growth_retry = retry
+                self._worker_growth = growth = _WorkerGrowth()
                 lifecycle_ref = weakref.ref(self._lifecycle)
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
@@ -380,20 +383,16 @@ class KVCacheManager:
                     group_id: int = self.group_id,
                 ) -> None:
                     """Wrapper for Python broadcast function"""
-                    # A multi-page failure does not rule out one page. Read
-                    # the token before IPC so a concurrent release wakes us.
-                    single = len(offsets) == 1
-                    epoch = retry.epoch() if single else ()
                     try:
                         broadcast_map_to_kv_tensors(
                             world_size, offsets, pp_rank, group_id, offset_stride=offset_stride)
-                    except CapacityRejected as rejection:
-                        if single:
-                            retry.reject(epoch, rejection.targets)
+                    except CapacityRejected:
+                        # A failed multi-page preallocation can still leave room
+                        # for a single foreground page.
+                        if len(offsets) == 1:
+                            growth.missed_at = time.monotonic()
                         raise
-                    window = retry.window
-                    if window and window.probe_thread == threading.get_ident():
-                        window.grew = True
+                    growth.missed_at = None
 
                 def unmap_callback(
                     world_size: int,
@@ -410,13 +409,6 @@ class KVCacheManager:
                         if lifecycle is not None:
                             lifecycle.record_broadcast_failure("unmap", exc)
                         raise
-                    # Returning this request's unpublished pages does not
-                    # resolve the shortfall that caused its own rollback.
-                    released = [offset // offset_stride for offset in offsets]
-                    own = retry.rolling_back or all(page in retry.rollback_pages for page in released)
-                    retry.rollback_pages.difference_update(released)
-                    notify_physical_growth_capacity_changed(
-                        world_size, pp_rank, rollback=retry.window if own else None)
 
                 # Set the callbacks in the PageAllocator
                 self.page_allocator.set_broadcast_map_callback(map_callback)
@@ -1037,8 +1029,6 @@ class KVCacheManager:
             return
         # These pages have never handed a block to the caller. Existing pages
         # and their deferred-release epochs are untouched by this rollback.
-        if self._growth_retry:
-            self._growth_retry.retire(page_ids, rollback=True)
         try:
             self.page_allocator.free_pages(page_ids)
         except Exception as exc:
@@ -1072,11 +1062,6 @@ class KVCacheManager:
         if counters is not None:
             counters["allocation_requests_total"] = counters.get("allocation_requests_total", 0) + 1
         reserved_before = len(self.reserved_blocks)
-        retry = self._growth_retry
-        window = retry.window if retry else None
-        if window:
-            window.probe_thread = threading.get_ident()
-            window.grew = False
         try:
             indices = self._alloc_impl(need_size, _skip_wait=_skip_wait, pack_pages=pack_pages)
             backing = getattr(self, "_block_backing", None)
@@ -1099,10 +1084,6 @@ class KVCacheManager:
                 counters["allocation_successes_total"] = counters.get("allocation_successes_total", 0) + 1
                 counters["allocated_blocks_total"] = counters.get("allocated_blocks_total", 0) + len(indices)
         if indices is not None and not _skip_wait:
-            # A probe succeeds only when the entire request was served.
-            # Preserve a newer rejection from the preallocation thread.
-            if retry and window and retry.window is window and window.grew:
-                retry.window = None
             # Blocks set aside by try_to_reserve() were counted when reserved.
             taken = len(indices) - (reserved_before - len(self.reserved_blocks))
             self._step_alloc_blocks = getattr(self, "_step_alloc_blocks", 0) + taken
@@ -1214,7 +1195,7 @@ class KVCacheManager:
                     # dead pool.
                     if self._record_native_fatal("alloc", e):
                         raise
-                    self._release_bound_empty_pages(bound_empty_pages, rollback=True)
+                    self._release_bound_empty_pages(bound_empty_pages)
                     self._rollback_partial_alloc(ret_index, num_from_reserved)
                     logger.warning(
                         f"alloc_page() failed after partially allocating "
@@ -1274,7 +1255,7 @@ class KVCacheManager:
             return None
         return ret_index
 
-    def _release_bound_empty_pages(self, page_ids: List[int], *, rollback: bool = False) -> None:
+    def _release_bound_empty_pages(self, page_ids: List[int]) -> None:
         """Unmap pages that hold no usable block under ``max_block_id``.
 
         _alloc_impl() holds such pages aside while it walks the allocator's
@@ -1285,8 +1266,6 @@ class KVCacheManager:
         """
         if not page_ids:
             return
-        if self._growth_retry:
-            self._growth_retry.retire(page_ids, rollback=rollback)
         try:
             self.page_allocator.free_pages(page_ids)
         except Exception as e:
@@ -1309,14 +1288,7 @@ class KVCacheManager:
         """
         page_blocks = ret_index[num_from_reserved:]
         if page_blocks:
-            retry = self._growth_retry
-            if retry:
-                retry.rolling_back = True
-            try:
-                self._free(page_blocks)
-            finally:
-                if retry:
-                    retry.rolling_back = False
+            self._free(page_blocks)
         reserved_blocks = ret_index[:num_from_reserved]
         if reserved_blocks:
             self.reserved_blocks = reserved_blocks + self.reserved_blocks
@@ -1546,11 +1518,6 @@ class KVCacheManager:
         if pages_to_free or surplus:
             if priority_active:
                 self._claim_priority_retired_pages(pages_to_free)
-            # Both the scheduler fence and the native reserve can delay
-            # unmap beyond rollback. A later retirement supersedes the tag.
-            retry = self._growth_retry
-            if retry:
-                retry.retire(pages_to_free + surplus, rollback=retry.rolling_back)
             if getattr(self, "defer_physical_release", False):
                 self._physical_release_epoch = (
                     getattr(self, "_physical_release_epoch", 0) + 1
@@ -2443,14 +2410,8 @@ class KVCacheManager:
                 if layout is not None:
                     avail_blocks = len(self.reserved_blocks) + sum(len(s) for s in layout.resident(self))
             else:
+                physical_free_pages = self._get_cached_avail_physical_pages()
                 backing = getattr(self, "_block_backing", None)
-                # Suppress only new ordinary growth. Keep mapped blocks and
-                # native reservations visible, including irregular geometry.
-                if layout is None and backing is None and self._growth_retry and self._growth_retry.blocked():
-                    physical_free_pages = 0
-                    self._avail_physical_pages_cache = None
-                else:
-                    physical_free_pages = self._get_cached_avail_physical_pages()
                 if backing is not None and (idle_bytes := backing.idle_bytes()):
                     room = self._avail_physical_bytes + idle_bytes
                     physical_free_pages = max(physical_free_pages, room // self._memory_limit_page_bundle_bytes())
@@ -2558,22 +2519,40 @@ class KVCacheManager:
         """
         now = time.monotonic()
         cached = self._avail_physical_pages_cache
-        if (cached is not None
-                and now - self._avail_physical_pages_ts
-                < _AVAIL_PHYSICAL_PAGES_TTL_S):
+        growth = self._worker_growth
+        refresh = False
+        if (growth is not None and growth.missed_at is not None
+                and getattr(self, "_cross_page", None) is None
+                and getattr(self, "_block_backing", None) is None):
+            # Invalidate both forecasts on a confirmed single-page miss.
+            # If even the refreshed estimate was too optimistic, wait for
+            # the next sample rather than resending the same failed map.
+            refresh = now - growth.last_poll >= _MISSED_GROWTH_POLL_S
+            if refresh:
+                growth.last_poll = now
+            elif growth.missed_at > growth.last_poll:
+                return 0
+        if (not refresh and cached is not None
+                and now - self._avail_physical_pages_ts < _AVAIL_PHYSICAL_PAGES_TTL_S):
             return cached
+
+        # Resize may invalidate the driver estimate between available_size()
+        # and alloc(). In that case reuse the most recent ledger sample.
+        control = self._worker_control()
+        states: tuple[dict, ...] = ()
+        if control is not None:
+            states = control.poll(force=True) if refresh else control.poll()
+        # Each rank reports net ledger room in its own PP stage geometry.
+        # Do not issue a driver query while a worker cannot grant one page.
+        room = min((s["available_bytes"] // s["page_bundle_bytes"]
+                    for s in states if s["page_bundle_bytes"]), default=None)
         if getattr(self, "_block_backing", None) is None:
-            result: int = self.page_allocator.get_avail_physical_pages()
+            result: int = 0 if room == 0 else self.page_allocator.get_avail_physical_pages()
         else:
             self._avail_physical_bytes = self.page_allocator.get_avail_physical_bytes()
             result = max(0, self._avail_physical_bytes) // self._memory_limit_page_bundle_bytes()
-        control = self._worker_control()
-        if control is not None:
-            # The ledgers are the workers'. Each GPU's state carries what this
-            # instance can still be granted there, net of its watermark.
-            result = min([result] + [
-                state["available_bytes"] // state["page_bundle_bytes"]
-                for state in control.poll() if state["page_bundle_bytes"]])
+        if room is not None:
+            result = min(result, room)
         self._avail_physical_pages_cache = result
         self._avail_physical_pages_ts = now
         return result

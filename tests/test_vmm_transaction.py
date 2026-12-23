@@ -567,7 +567,7 @@ def test_page_availability_observes_instance_budget(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("reserved", [0, 1])
 @pytest.mark.parametrize("defer", [False, True])
-def test_native_release_notifies_a_waiting_manager(reserved, defer):
+def test_worker_growth_recovers_on_ledger_change(reserved, defer):
     import subprocess
     import sys
 
@@ -578,7 +578,7 @@ def test_native_release_notifies_a_waiting_manager(reserved, defer):
     result = subprocess.run(
         [sys.executable, "-c",
          "import runpy, sys, tempfile; from pathlib import Path; import pytest; "
-         "check = runpy.run_path(sys.argv[1])['_check_deferred_capacity_notification']; "
+         "check = runpy.run_path(sys.argv[1])['_check_worker_growth']; "
          "\nwith tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as mp:\n"
          "    check(mp, Path(root), int(sys.argv[2]), bool(int(sys.argv[3])))",
          __file__, str(reserved), str(int(defer))],
@@ -587,12 +587,14 @@ def test_native_release_notifies_a_waiting_manager(reserved, defer):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _check_deferred_capacity_notification(monkeypatch, tmp_path, reserved, defer):
+def _check_worker_growth(monkeypatch, tmp_path, reserved, defer):
     import tempfile
+    from types import SimpleNamespace
 
     from kvcached import tp_ipc_util as ipc
     from kvcached.integration.vllm import interfaces
     from kvcached.kv_cache_manager import KVCacheManager
+    from kvcached.runtime_control import RuntimeControl
 
     vmm_ops = _compiled_vmm_ops()
     monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
@@ -603,71 +605,44 @@ def _check_deferred_capacity_notification(monkeypatch, tmp_path, reserved, defer
     monkeypatch.setattr(manager_module, "PAGE_SIZE", page_size)
     monkeypatch.setattr(manager_module, "PAGE_PREALLOC_ENABLED", False)
     monkeypatch.setattr(manager_module, "CONTIGUOUS_LAYOUT", False)
-    monkeypatch.setattr(manager_module, "DEFAULT_IPC_NAME", "epoch-" + uuid.uuid4().hex[:8])
+    monkeypatch.setattr(manager_module, "DEFAULT_IPC_NAME", "growth-" + uuid.uuid4().hex[:8])
     monkeypatch.setattr(interfaces, "should_use_worker_ipc", lambda: True)
-    monkeypatch.setattr(ipc, "_PHYSICAL_DEVICE_ID_CACHE", {})
-    socket_root = tempfile.TemporaryDirectory(prefix="kv-epoch-", dir="/tmp")
+    socket_root = tempfile.TemporaryDirectory(prefix="kv-growth-", dir="/tmp")
     monkeypatch.setattr(ipc, "SOCKET_DIR", socket_root.name)
     ipc.start_worker_listener_thread(0, device_index=0)
     manager = None
     try:
-        # Check the actual native prepare result, worker reply and IPC
-        # classification before letting the manager grow.
-        assert vmm_ops.set_instance_budget_limit(0, 1) == "applied"
-        with pytest.raises(ipc.CapacityRejected):
-            ipc.broadcast_map_to_kv_tensors(1, [0])
-        assert vmm_ops.set_instance_budget_limit(8 * page_size, 2) == "applied"
         manager = KVCacheManager(len(offsets), 1, page_size, 2, defer_physical_release=defer)
+        manager.wait_ready()
+        control = RuntimeControl(manager, worker_ipc=True, can_shrink=True, expected_participants=1)
+        monkeypatch.setattr(manager, "_runtime_control", control, raising=False)
+        clock = [1.0]
+        monkeypatch.setattr(manager_module, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=manager_module.time.time_ns))
+
+        # The scheduler cached two pages, then a competing limit update
+        # landed before prepare. The actual worker must refuse this map.
+        assert manager.available_size() == 2
+        assert vmm_ops.set_instance_budget_limit(0, 1) == "accepted"
+        assert manager.alloc(1) is None
+        assert manager.available_size() == 0
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
+
+        bundle = control.current[0]["page_bundle_bytes"]
+        assert vmm_ops.set_instance_budget_limit(bundle, 2) == "accepted"
+        assert manager.available_size() == 0
+        clock[0] += 0.011
+        assert manager.available_size() == 1
         blocks = manager.alloc(1)
         assert blocks == [0]
-        waiter = ipc.GrowthRetry(1, 0)
-        before = waiter.epoch()
-        for _ in range(8):
-            waiter.reject(before, [(0, 0)])
-        assert waiter.blocked()
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == bundle
         manager.free(blocks)
         if defer:
-            assert waiter.epoch() == before
+            assert vmm_ops.physical_budget_state()["charged_bytes"] == bundle
             manager.release_retired_pages_through(manager.capture_physical_release_marker())
-        if reserved:
-            # Retirement alone may keep an idle page mapped for reuse.
-            assert waiter.epoch() == before
-            manager.trim()
-        assert waiter.epoch() != before
-        assert waiter.window is not None
-        waiter.window.next_poll = 0
-        assert not waiter.blocked()
-
-        # Simulate a request that grew one page, then failed to get the
-        # next. The delayed release must not wake the request's own retry.
-        retry = manager._growth_retry
-        assert retry is not None
-        for _attempt in range(2):
-            if retry.window:
-                retry.window.deadline = 0
-            partial = manager.alloc(1)
-            assert partial is not None
-            before = retry.epoch()
-            for _ in range(8):
-                retry.reject(before, [(0, 0)])
-                waiter.reject(before, [(0, 0)])
-            assert waiter.blocked()
-            manager._rollback_partial_alloc(partial, 0)
-            if defer:
-                manager.release_retired_pages_through(manager.capture_physical_release_marker())
-            assert manager.page_allocator.get_num_reserved_pages() == reserved
-            manager.trim()
-            assert waiter.window is not None
-            waiter.window.next_poll = 0
-            assert not waiter.blocked()
-            assert retry.epoch() != before
-            assert retry.window is not None
-            retry.window.next_poll = 0
-            assert retry.blocked()
-        assert retry.window is not None
-        retry.window.deadline = 0
-        assert manager.alloc(1) is not None
-        assert retry.window is None
+        assert manager.page_allocator.get_num_reserved_pages() == reserved
+        manager.trim()
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
     finally:
         if manager is not None:
             manager.shutdown()
