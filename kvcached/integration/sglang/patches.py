@@ -1018,14 +1018,6 @@ def _unwind_prefill_admission(scheduler: Any, batch: Any, chunked_before: Any,
     the next round re-admits it the way the hybrid SWA early return does.
     Returns the requests placed back at the head of the waiting queue.
     """
-    consumer = getattr(batch, "hicache_consumer_index", -1)
-    if consumer >= 0:
-        # HiCache submitted this batch's host-to-device loads before its
-        # allocation missed, and no forward will wait for them. Let them land
-        # before their Mamba slots are freed and later batches read the
-        # loaded nodes.
-        counter = scheduler.tree_cache.cache_controller.layer_done_counter
-        counter.events[consumer].finish_event.synchronize()
     tree_cache = scheduler.tree_cache
     mamba_allocator = getattr(scheduler.req_to_token_pool, "mamba_allocator", None)
     requeue: List[Any] = []
@@ -4429,15 +4421,19 @@ class ScheduleBatchCapacityMissPatch(VersionAwarePatch, BasePatch):
                     result = original(batch)
                 except KVCachePoolExhausted as miss:
                     local_miss = miss
+                if _sglang_group_capacity_miss(local_miss is not None):
+                    # No forward will wait for this batch's HiCache loads.
+                    # Fence them before returning any rows or slots for reuse.
+                    consumer = getattr(batch, "hicache_consumer_index", -1)
+                    if consumer >= 0:
+                        counter = batch.tree_cache.cache_controller.layer_done_counter
+                        counter.events[consumer].finish_event.synchronize()
                     _sglang_return_journaled_blocks(journal)
                     _release_prefill_allocations(pool, held)
-                if _sglang_group_capacity_miss(local_miss is not None):
                     if local_miss is None:
                         local_miss = KVCachePoolExhausted(
                             "a peer rank sharing this waiting queue could "
                             "not back the batch")
-                        _sglang_return_journaled_blocks(journal)
-                        _release_prefill_allocations(pool, held)
                     raise SGLangPrefillCapacityMiss(batch, local_miss) from local_miss
             for handoff in handoffs:
                 handoff()

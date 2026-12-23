@@ -1899,36 +1899,49 @@ def test_budget_round_registers_from_the_allocator_split(
 
 
 @pytest.mark.parametrize("consumer", [-1, 0, 2])
-def test_an_unwound_batch_waits_for_its_hicache_loads(monkeypatch, consumer):
-    """Wait for this batch's loads before releasing its admission state."""
-    calls = []
+@pytest.mark.parametrize("peer_miss", [False, True])
+def test_an_unwound_batch_waits_for_its_hicache_loads(
+        monkeypatch, cpu_tensors, mamba_slot_allocator_cls, consumer, peer_miss):
+    """A failed batch has no forward to wait for its outstanding load."""
+    rank = Pipeline(monkeypatch, rows=1, mamba_slots=3, tokens=4 if peer_miss else 0,
+                    mamba_slot_allocator_cls=mamba_slot_allocator_cls)
+    req = FakeReq("retry")
+    rank.enqueue(req)
+    before = rank.free_state()
+    calls: List[int] = []
     monkeypatch.setattr(torch.cuda, "synchronize",
                         lambda: pytest.fail("must not synchronize the whole device"))
-    events = [
-        types.SimpleNamespace(finish_event=types.SimpleNamespace(
-            synchronize=lambda index=index: calls.append(("wait", index))))
-        for index in range(3)
-    ]
-    tree_cache = types.SimpleNamespace(
-        cache_controller=types.SimpleNamespace(
-            layer_done_counter=types.SimpleNamespace(events=events)),
-        dec_lock_ref=lambda node: calls.append(("unlock", node)))
-    mamba_allocator = types.SimpleNamespace(
-        free=lambda slots: calls.append(("free", slots.tolist())))
-    req = types.SimpleNamespace(
-        last_node="node",
-        kv=types.SimpleNamespace(holds_mamba=True, mamba_pool_idx=torch.tensor(7)))
-    scheduler = types.SimpleNamespace(tree_cache=tree_cache,
-                                      req_to_token_pool=types.SimpleNamespace(
-                                          mamba_allocator=mamba_allocator),
-                                      chunked_req=None, waiting_queue=[])
-    batch = types.SimpleNamespace(reqs=[req], hicache_consumer_index=consumer)
 
-    assert patches._unwind_prefill_admission(scheduler, batch, None, None) == [req]
-    wait = [("wait", consumer)] if consumer >= 0 else []
-    assert calls == wait + [("unlock", "node"), ("free", [7])]
-    assert req.kv.mamba_pool_idx is None
-    assert scheduler.waiting_queue == [req]
+    def wait(index):
+        calls.append(index)
+        assert req.kv.holds_kv and req.kv.holds_mamba
+        assert not rank.token_manager.free_calls
+        assert rank.mamba_manager is not None and not rank.mamba_manager.free_calls
+        assert rank.tree_cache.lock_calls == [("inc", req.last_node)]
+
+    events = [types.SimpleNamespace(finish_event=types.SimpleNamespace(
+        synchronize=functools.partial(wait, i))) for i in range(3)]
+    monkeypatch.setattr(FakeBatch, "hicache_consumer_index", consumer, raising=False)
+    monkeypatch.setattr(rank.tree_cache, "cache_controller", types.SimpleNamespace(
+        layer_done_counter=types.SimpleNamespace(events=events)), raising=False)
+
+    def verdict(local_miss):
+        assert local_miss != peer_miss
+        return True
+
+    monkeypatch.setattr(patches, "_sglang_group_capacity_miss", verdict)
+    assert rank.round()[0] is None
+    assert calls == ([consumer] if consumer >= 0 else [])
+    assert rank.free_state() == before
+    assert not req.kv.holds_kv and not req.kv.holds_mamba
+    assert rank.tree_cache.lock_calls[-1][:2] == ("dec", req.last_node)
+    assert rank.scheduler.waiting_queue == [req]
+
+    monkeypatch.setattr(patches, "_sglang_group_capacity_miss", lambda local: local)
+    if not peer_miss:
+        rank.token_manager.free_ids.extend(range(4))
+    assert rank.round()[0].reqs == [req]
+    assert calls == ([consumer] if consumer >= 0 else [])
 
 
 def test_prefill_retry_releases_owned_lock_and_parks_existing_chunk():
