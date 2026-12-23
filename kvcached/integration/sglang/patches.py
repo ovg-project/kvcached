@@ -2464,6 +2464,10 @@ class ElasticMLAMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     )
 
                     # MLA-specific attributes (mirroring MLATokenToKVPool).
+                    # HiCache exports local MLA buffers with global model layer IDs.
+                    first_layer = start_layer or 0
+                    self.model_layer_ids = tuple(range(first_layer, first_layer + layer_num))
+                    self.kv_scale_buffer = None
                     self.kv_lora_rank = kv_lora_rank
                     self.qk_rope_head_dim = qk_rope_head_dim
                     self.use_dsa = use_dsa
