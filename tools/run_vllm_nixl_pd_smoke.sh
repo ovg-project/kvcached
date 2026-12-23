@@ -29,6 +29,13 @@
 # transport-only debugging where generated text quality is not the pass/fail.
 # kvcached+NIXL currently needs KVCACHED_NIXL_CONTIGUOUS_LAYOUT=false because
 # vLLM's NixlConnector assumes per-layer K/V block-contiguous regions.
+# On vLLM 0.34+ kvcached also needs the transfer staged through host memory
+# (KV_BUFFER_DEVICE=cpu, the default there): it refuses to start with a
+# connector that registers the GPU KV tensors themselves. Both passes use the
+# same KV_BUFFER_DEVICE, so the baseline stays comparable.
+# Set NIXL_TRANSFER_MODE=push to run the connector in push mode
+# (NixlPushConnector) instead of vLLM's default, pull.
+# With one GPU both servers share it.
 
 set -euo pipefail
 
@@ -62,6 +69,15 @@ INSTALL_VLLM="${INSTALL_VLLM:-1}"
 RUN_UNIT_TESTS="${RUN_UNIT_TESTS:-1}"
 RUN_BASELINE="${RUN_BASELINE:-1}"
 KVCACHED_NIXL_CONTIGUOUS_LAYOUT="${KVCACHED_NIXL_CONTIGUOUS_LAYOUT:-false}"
+# Where the connector stages KV for transfer: cuda registers the KV tensors
+# themselves with NIXL, cpu copies them through host memory. Empty picks cpu on
+# vLLM 0.34+, where kvcached refuses a connector that registers GPU KV memory,
+# and leaves vLLM's default on older versions.
+KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE:-}"
+# NixlConnector transfer mode: pull (decode reads the KV from prefill) or push
+# (prefill writes it to decode). Empty leaves vLLM's default, pull. push needs a
+# vLLM that has NixlPushConnector.
+NIXL_TRANSFER_MODE="${NIXL_TRANSFER_MODE:-}"
 VLLM_VERSION="${VLLM_VERSION:-0.10.2}"
 VLLM_BIN="${VLLM_BIN:-vllm}"
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"
@@ -148,6 +164,8 @@ write_summary() {
   MIN_REMOTE_BLOCKS="${MIN_REMOTE_BLOCKS}" \
   ENABLE_KVCACHED="${CURRENT_ENABLE_KVCACHED:-unknown}" \
   KVCACHED_NIXL_CONTIGUOUS_LAYOUT="${KVCACHED_NIXL_CONTIGUOUS_LAYOUT}" \
+  KV_BUFFER_DEVICE="${KV_BUFFER_DEVICE}" \
+  NIXL_TRANSFER_MODE="${NIXL_TRANSFER_MODE}" \
   PREFILL_LOG="${PREFILL_LOG}" \
   DECODE_LOG="${DECODE_LOG}" \
   CLIENT_LOG="${CLIENT_LOG}" \
@@ -167,6 +185,8 @@ with open(os.environ["SUMMARY_FILE"], "a", encoding="utf-8") as f:
         "min_remote_blocks": int(os.environ["MIN_REMOTE_BLOCKS"]),
         "kvcached": os.environ["ENABLE_KVCACHED"] == "true",
         "kvcached_nixl_contiguous_layout": os.environ["KVCACHED_NIXL_CONTIGUOUS_LAYOUT"],
+        "kv_buffer_device": os.environ["KV_BUFFER_DEVICE"] or "vllm-default",
+        "nixl_transfer_mode": os.environ["NIXL_TRANSFER_MODE"] or "vllm-default",
         "prefill_log": os.environ["PREFILL_LOG"],
         "decode_log": os.environ["DECODE_LOG"],
         "client_log": os.environ["CLIENT_LOG"],
@@ -224,6 +244,9 @@ wait_for_server() {
   log "Waiting for ${name} on ${HOST}:${port}"
   until curl -fsS "http://${HOST}:${port}/v1/models" >/dev/null 2>&1; do
     if ! kill -0 "$4" >/dev/null 2>&1; then
+      if grep -F "registers or exports GPU memory" "${log_file}" >/dev/null 2>&1; then
+        die "${name}: kvcached refused a connector that registers GPU KV memory; run with KV_BUFFER_DEVICE=cpu"
+      fi
       die "${name} process exited before becoming ready"
     fi
     if [[ "${SECONDS}" -gt "${deadline}" ]]; then
@@ -319,6 +342,19 @@ install_editable() {
   python tools/dev_copy_pth.py
 }
 
+resolve_kv_buffer_device() {
+  if [[ -n "${KV_BUFFER_DEVICE}" ]]; then
+    return
+  fi
+  KV_BUFFER_DEVICE="$(python - <<'PY'
+from importlib.metadata import version
+
+major, minor = (int(part) for part in version("vllm").split(".")[:2])
+print("cpu" if (major, minor) >= (0, 34) else "")
+PY
+)"
+}
+
 run_unit_tests() {
   if [[ "${RUN_UNIT_TESTS}" != "1" ]]; then
     return
@@ -355,8 +391,16 @@ start_vllm() {
   if [[ "${enable_kvcached}" != "true" ]]; then
     layout_env=(VLLM_KV_CACHE_LAYOUT=HND)
   fi
+  local kv_transfer_config='"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail"'
+  if [[ -n "${KV_BUFFER_DEVICE}" ]]; then
+    kv_transfer_config+=',"kv_buffer_device":"'"${KV_BUFFER_DEVICE}"'"'
+  fi
+  if [[ -n "${NIXL_TRANSFER_MODE}" ]]; then
+    kv_transfer_config+=',"kv_connector_extra_config":{"transfer_mode":"'"${NIXL_TRANSFER_MODE}"'"}'
+  fi
+  kv_transfer_config="{${kv_transfer_config}}"
 
-  log "Starting ${run_label} ${name}: gpu=${gpu}, api_port=${port}, nixl_side_port=${side_port}, kvcached=${enable_kvcached}, kvcached_contiguous_layout=${KVCACHED_NIXL_CONTIGUOUS_LAYOUT}"
+  log "Starting ${run_label} ${name}: gpu=${gpu}, api_port=${port}, nixl_side_port=${side_port}, kvcached=${enable_kvcached}, kvcached_contiguous_layout=${KVCACHED_NIXL_CONTIGUOUS_LAYOUT}, kv_buffer_device=${KV_BUFFER_DEVICE:-vLLM default}, transfer_mode=${NIXL_TRANSFER_MODE:-vLLM default}"
   setsid env \
     ENABLE_KVCACHED="${enable_kvcached}" \
     KVCACHED_AUTOPATCH="${autopatch}" \
@@ -380,7 +424,7 @@ start_vllm() {
       --max-model-len "${MAX_MODEL_LEN}" \
       --block-size "${BLOCK_SIZE}" \
       "${memory_args[@]}" \
-      --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail"}' \
+      --kv-transfer-config "${kv_transfer_config}" \
       "${extra_args[@]}" \
       >"${log_file}" 2>&1 &
 
@@ -712,12 +756,24 @@ check_logs() {
     die "NIXL connector module was not installed/importable"
   fi
 
+  if [[ "${NIXL_TRANSFER_MODE}" == "push" ]]; then
+    local server_log
+    for server_log in "${PREFILL_LOG}" "${DECODE_LOG}"; do
+      if ! grep -F "Creating v1 connector with name: NixlPushConnector" "${server_log}" >/dev/null 2>&1; then
+        die "NIXL_TRANSFER_MODE=push was requested but vLLM did not create NixlPushConnector (${server_log})"
+      fi
+    done
+  fi
+
   if [[ "${expect_kvcached}" == "true" ]]; then
     if ! grep -E "Patched NixlConnector for kvcached PD disagg compatibility" "${PREFILL_LOG}" "${DECODE_LOG}" >/dev/null 2>&1; then
       die "Did not find NixlConnector patch success log"
     fi
 
-    if ! grep -E "NixlConnector layout overridden to NHD|NixlConnector num_blocks" "${PREFILL_LOG}" "${DECODE_LOG}" >/dev/null 2>&1; then
+    # kvcached's layout override is installed on NixlConnector, which newer vLLM
+    # makes an alias of the pull connector, so push mode keeps vLLM's own layout
+    # and logs neither line.
+    if [[ "${NIXL_TRANSFER_MODE}" != "push" ]] && ! grep -E "NixlConnector layout overridden to NHD|NixlConnector num_blocks" "${PREFILL_LOG}" "${DECODE_LOG}" >/dev/null 2>&1; then
       die "Did not find NixlConnector layout or KV registration compatibility log"
     fi
   elif grep -E "Successfully patched vllm|KVCACHED_MEMORY_POOL|NixlConnector num_blocks" "${PREFILL_LOG}" "${DECODE_LOG}" >/dev/null 2>&1; then
@@ -790,6 +846,13 @@ main() {
   command -v "${VLLM_BIN}" >/dev/null 2>&1 || die "vLLM binary not found after install: ${VLLM_BIN}"
   install_editable
   run_unit_tests
+  resolve_kv_buffer_device
+  log "KV buffer device: ${KV_BUFFER_DEVICE:-vLLM default}"
+  case "${NIXL_TRANSFER_MODE}" in
+    ""|pull|push) ;;
+    *) die "NIXL_TRANSFER_MODE must be pull or push, got: ${NIXL_TRANSFER_MODE}" ;;
+  esac
+  log "NIXL transfer mode: ${NIXL_TRANSFER_MODE:-vLLM default}"
 
   if [[ "${RUN_BASELINE}" == "1" ]]; then
     run_case without_kvcached false
