@@ -230,6 +230,16 @@ SHM_DIR = "/dev/shm"
 TP_SOCKET_DIR_ROOT = "/tmp"
 
 
+def replica_ipc_name(base: str, index: int) -> str:
+    """Preserve replica zero's name and the rank suffix after SHM sanitization."""
+    if index == 0:
+        return base
+    name = f"{base}_dp{index}"
+    if len(name.encode()) > 64:
+        return f"kvcached_{uuid.uuid5(uuid.NAMESPACE_DNS, base).hex}_dp{index}"
+    return name
+
+
 def get_tp_socket_dir(ipc_name: Optional[str] = None) -> str:
     """Return the TP worker socket directory for *ipc_name* (default: this
     instance's DEFAULT_IPC_NAME).

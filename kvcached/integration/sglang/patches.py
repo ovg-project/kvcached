@@ -41,6 +41,7 @@ from kvcached.integration.sglang.page_eviction import (
 )
 from kvcached.integration.sglang.rank_groups import (
     pipeline_stages,
+    pool_runner,
     pp_cpu_group,
     queue_cpu_groups,
     reduce_counts,
@@ -3782,6 +3783,7 @@ class DeepSeekV4RunnerOwnershipPatch(VersionAwarePatch, BasePatch):
             token = _dsv4_pool_context.set((
                 bool(runner.is_draft_worker), runner.token_to_kv_pool_allocator
             ))
+            owner = pool_runner.set(runner)
             try:
                 result = original_init_pools(runner, *args, **kwargs)
                 from kvcached.integration.sglang.dsv4_backing import bind_native_decode_wrapper
@@ -3790,6 +3792,7 @@ class DeepSeekV4RunnerOwnershipPatch(VersionAwarePatch, BasePatch):
                 return result
             finally:
                 _dsv4_pool_context.reset(token)
+                pool_runner.reset(owner)
 
         self._mark_as_patched(_wrapped_init_pools)
         setattr(runner_class, entry, _wrapped_init_pools)

@@ -37,7 +37,12 @@ from kvcached.prefix_cache_retention import (
     _apply_prefix_cache_retention_update,
     _read_prefix_cache_retention_update,
 )
-from kvcached.utils import KVCachedConfigError, KVCachePoolExhausted, get_kvcached_logger
+from kvcached.utils import (
+    KVCachedConfigError,
+    KVCachePoolExhausted,
+    get_kvcached_logger,
+    replica_ipc_name as _replica_name,
+)
 
 if TYPE_CHECKING:
     # These types are imported from vLLM at runtime via getattr()
@@ -427,18 +432,6 @@ def stage_worker_count(parallel_config: Any) -> int:
     the TP group, so every PCP rank owns a KV cache that must be mapped too."""
     return int(parallel_config.tensor_parallel_size) * int(
         getattr(parallel_config, "prefill_context_parallel_size", 1))
-
-
-def _replica_name(base: str, index: int) -> str:
-    # Preserve the existing instance name for single engines and replica zero.
-    if index == 0:
-        return base
-    name = f"{base}_dp{index}"
-    if len(name.encode()) > 64:
-        # Keep the rank in the name even after a spawned worker sanitizes it.
-        import uuid
-        return f"kvcached_{uuid.uuid5(uuid.NAMESPACE_DNS, base).hex}_dp{index}"
-    return name
 
 
 def _bind_replica(parallel_config: Any) -> dict[str, str]:
