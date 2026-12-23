@@ -5158,18 +5158,29 @@ _LOCKSTEP_SHRINK_INTERVAL = 8
 
 
 def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
-                          groups: Sequence[Any], hicache: Any = None) -> List[int]:
+                          groups: Sequence[Any], hicache: Any = None,
+                          capacity: Any = None) -> List[int]:
     """The [full, SWA] tokens some rank of the group still needs evicted.
 
     Counts go by component, not by position: pipeline stages hold different
     layers and need not have the same pools. Every rank reduces, even one
     without a reclaimer, so the collective always matches. With HiCache
     the group also agrees on write policy and backup-pool support.
+
+    Under a pipeline capacity decided by global rank 0, which every rank
+    takes or none does, a shrink first returns the native list's surplus,
+    so only the rest is evicted; and the last count is minus the smallest
+    capacity any rank's shrink allows.
     """
     counts = [0, 0]
     for reclaimer in reclaimers:
         slot = int(reclaimer.swa)
-        counts[slot] = max(counts[slot], reclaimer.shrink_tokens())
+        tokens = reclaimer.shrink_tokens()
+        if capacity is not None and reclaimer.manager is capacity.allocator.kvcached_allocator:
+            tokens = min(tokens, capacity.shrink_evict_tokens())
+        counts[slot] = max(counts[slot], tokens)
+    if capacity is not None:
+        counts.append(-capacity.shrink_cap())
     if hicache is not None:
         from kvcached.integration.sglang.hicache_retention import _backup_host_pool, _write_through
 
@@ -5224,7 +5235,12 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
     pending = hicache is not None and hicache_retention.parallel_hicache_trim_pending(hicache)
     if not pending and passes % _LOCKSTEP_SHRINK_INTERVAL:
         return
-    agreed = _agreed_shrink_tokens(reclaimers, groups, hicache)
+    capacity = getattr(getattr(scheduler, "token_to_kv_pool_allocator", None),
+                       "_kvcached_capacity", None)
+    agreed = _agreed_shrink_tokens(reclaimers, groups, hicache, capacity)
+    if capacity is not None:
+        # Same pass, same reduce: every rank lowers K alike.
+        capacity.lower_to(-agreed.pop(2))
     held = hicache is not None and _hold_hicache_shrink(scheduler, agreed)
     if pending:
         # A HiCache trim does bounded work per pass. The ranks started it on
@@ -5249,6 +5265,8 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
             elif slot == 0:
                 # HiCache victim agreement covers only the full component.
                 hicache_retention.evict_parallel_hicache(hicache, tokens)
+    if capacity is not None:
+        capacity.trim()  # evicted pages stay on the native list until here
     for reclaimer in reclaimers:
         if reclaimer.manager.in_shrink:
             # No reclaimer is registered, so this only releases the pages

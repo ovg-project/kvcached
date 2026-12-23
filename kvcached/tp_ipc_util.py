@@ -11,7 +11,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 from kvcached import vmm_ops
 from kvcached.errors import MapQuarantinedError, StateConsistencyError
@@ -318,6 +318,29 @@ _listeners: Dict[Tuple[int, int], _WorkerListener] = {}
 _listeners_lock = threading.Lock()
 # Losing a listener's in-flight native reservations requires worker teardown.
 _blocked_restarts: set[tuple[str, int, int]] = set()
+
+# Integration commands served by every listener of this process.
+_extra_commands: Dict[str, Callable[[Message], Message]] = {}
+
+
+def register_listener_command(cmd: str, handler: Callable[[Message], Message]) -> None:
+    """Serve ``cmd`` on this process's listeners; ``handler`` returns the reply."""
+    _extra_commands[cmd] = handler
+
+
+def listener_running(rank: int, pp_rank: int = 0) -> bool:
+    with _listeners_lock:
+        return (rank, pp_rank) in _listeners
+
+
+def request_workers(targets: list[tuple[int, int]], message: Message) -> list[Message]:
+    """Send ``message`` to each ``(pp_rank, rank)`` listener and gather the replies."""
+    async def gather() -> list[Message]:
+        return list(await asyncio.gather(*(
+            _send_and_receive_message(rank, message, pp) for pp, rank in targets)))
+    return asyncio.run(gather())
+
+
 _atexit_registered = False
 
 
@@ -551,6 +574,8 @@ def _start_worker_listener_thread(
                 elif msg["cmd"] == "kv_tensors_created":
                     created: bool = kv_tensors_created(group_id=group_id)
                     send_msg(conn, {"status": "success", "created": created})
+                elif msg["cmd"] in _extra_commands:
+                    send_msg(conn, _extra_commands[msg["cmd"]](msg))
                 else:
                     send_msg(conn, {"status": "error", "message": "Unknown command"})
             except Exception as e:
