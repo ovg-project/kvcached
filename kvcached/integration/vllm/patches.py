@@ -1232,6 +1232,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return free + len(self._evictable_blocks) if self.enable_prefix_cache else free
 
             def begin_demand_step(self) -> None:
+                # vLLM checks the full prompt before allocating. Once a smaller
+                # limit has converged, a waiting request can fail that check
+                # forever and prevent idle callbacks from applying a raise.
+                self.kv_cache_manager.apply_resize_target()
                 self.kv_cache_manager.take_step_alloc_blocks()
                 if self._dense_blocks is not None:
                     self._dense_blocks.step_blocks = 0
