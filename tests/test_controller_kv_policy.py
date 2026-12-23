@@ -48,16 +48,20 @@ class _FakeSleepManager:
 
 
 class _FakePolicyClient:
-    def __init__(self):
+    """In-memory multi-GPU ledger client enforcing per-GPU generation/revision CAS."""
+
+    def __init__(self, gpu_generations=None):
         self.available = True
         self.registered = True
         self.complete_membership = True
-        self.partial_next = False
-        self.generation = 1
-        self.revision = 1
-        self.limit_rev = 1
-        self.retention_rev = 1
-        self.calls = []
+        gens = gpu_generations or {"gpu0": 1}
+        self.gpus = {
+            gpu: {"generation": gen, "revision": 1, "retention": None}
+            for gpu, gen in gens.items()
+        }
+        self.fail_gpus: set[str] = set()
+        self.calls: list[tuple[str, dict]] = []
+        self.before_apply = None
 
     def status(self, ipc_name):
         if not self.available:
@@ -74,67 +78,120 @@ class _FakePolicyClient:
                 "registered": False,
                 "status": "unavailable",
             }
+        details = [
+            {
+                "gpu": gpu,
+                "generation": state["generation"],
+                "revision": state["revision"],
+            }
+            for gpu, state in self.gpus.items()
+        ]
         return {
             "instance": ipc_name,
             "available": True,
             "registered": True,
             "complete_membership": self.complete_membership,
             "status": "converged",
-            "generation": self.generation,
-            "details": [{
-                "gpu": "gpu0",
-                "revision": self.revision,
-                "limit_revision": self.limit_rev,
-                "retention_revision": self.retention_rev,
-            }],
+            "generation": details[0]["generation"],
+            "details": details,
         }
 
-    def apply(self, ipc_name, **fields):
-        self.calls.append((ipc_name, dict(fields)))
-        if self.partial_next:
-            self.partial_next = False
-            self.revision += 1
-            return {
-                "instance": ipc_name,
-                "available": True,
-                "accepted": False,
-                "status": "partial",
-                "prefix_cache_retention": {
-                    "accepted": False,
-                    "status": "partial",
-                    "gpus": [
-                        {
-                            "gpu": "gpu0",
-                            "status": "accepted",
-                            "retention_revision": self.revision,
-                        },
-                        {"gpu": "gpu1", "status": "rejected"},
-                    ],
-                },
-            }
-        res = {
-            "instance": ipc_name,
-            "available": True,
-            "accepted": True,
-            "status": "accepted",
+    def external_write(self, *, retention=None):
+        """Simulate an out-of-band kvctl write across all GPUs."""
+        new_rev = max(s["revision"] for s in self.gpus.values()) + 1
+        for state in self.gpus.values():
+            state["revision"] = new_rev
+            if retention is not None:
+                state["retention"] = retention
+
+    def _publish_step(self, rev, generations, *, rev_field, retention=None):
+        gpu_results = []
+        for gpu, state in self.gpus.items():
+            if gpu in self.fail_gpus:
+                gpu_results.append({"gpu": gpu, "status": "not_ready"})
+                continue
+            if generations is not None and generations.get(gpu) != state["generation"]:
+                gpu_results.append({
+                    "gpu": gpu,
+                    "status": "instance_changed",
+                    "generation": state["generation"],
+                })
+                continue
+            if rev is not None:
+                if rev < state["revision"]:
+                    gpu_results.append({"gpu": gpu, "status": "stale"})
+                    continue
+                if rev == state["revision"]:
+                    gpu_results.append({"gpu": gpu, "status": "conflict"})
+                    continue
+                state["revision"] = rev
+            else:
+                state["revision"] += 1
+            if retention is not None:
+                state["retention"] = retention
+            gpu_results.append({
+                "gpu": gpu,
+                "status": "accepted",
+                "generation": state["generation"],
+                rev_field: state["revision"],
+            })
+        accepted = [r["status"] in ("accepted", "idempotent") for r in gpu_results]
+        return {
+            "accepted": all(accepted),
+            "status": (
+                "accepted" if all(accepted) else
+                "partial" if any(accepted) else
+                "rejected"
+            ),
+            "gpus": gpu_results,
         }
-        if any(k != "prefix_cache_retention" for k in fields):
-            self.revision += 1
-            if "limit_bytes" in fields:
-                self.limit_rev = self.revision
-            res["controls"] = {
-                "accepted": True,
-                "status": "accepted",
-                "gpus": [{"gpu": "gpu0", "revision": self.revision}],
-            }
+
+    def apply(self, ipc_name, *, revision=None, generations=None, **fields):
+        if self.before_apply is not None:
+            hook = self.before_apply
+            self.before_apply = None
+            hook()
+        self.calls.append((ipc_name, dict(fields)))
+        res: dict = {"instance": ipc_name, "available": True}
+        outcomes: list[bool] = []
+        statuses: list[str] = []
+        ret_rev = revision
+
+        has_controls = any(k != "prefix_cache_retention" for k in fields)
+        if has_controls:
+            ctrl_res = self._publish_step(revision, generations, rev_field="revision")
+            res["controls"] = ctrl_res
+            ctrl_gpu_statuses = {r["status"] for r in ctrl_res["gpus"]}
+            if revision is not None and ctrl_gpu_statuses & {
+                "stale", "conflict", "instance_changed"
+            }:
+                res["accepted"] = False
+                res["status"] = ctrl_res["status"]
+                return res
+            outcomes.append(ctrl_res["accepted"])
+            statuses.append(ctrl_res["status"])
+            if ret_rev is not None and (
+                ctrl_res["accepted"] or ctrl_res["status"] == "partial"
+            ):
+                ret_rev += 1
+
         if "prefix_cache_retention" in fields:
-            self.revision += 1
-            self.retention_rev = self.revision
-            res["prefix_cache_retention"] = {
-                "accepted": True,
-                "status": "accepted",
-                "gpus": [{"gpu": "gpu0", "retention_revision": self.revision}],
-            }
+            ret_res = self._publish_step(
+                ret_rev,
+                generations,
+                rev_field="retention_revision",
+                retention=fields["prefix_cache_retention"],
+            )
+            res["prefix_cache_retention"] = ret_res
+            outcomes.append(ret_res["accepted"])
+            statuses.append(ret_res["status"])
+
+        res["accepted"] = all(outcomes)
+        res["status"] = (
+            "accepted" if res["accepted"] else
+            "partial" if (any(outcomes) or "partial" in statuses) else
+            statuses[0]
+        )
         return res
 
 
@@ -155,6 +212,7 @@ async def _policy_frontend(kv_instances, kv_targets, client):
         yield test_server.port, server_obj
     finally:
         await test_server.close()
+        await server_obj.router.close()
 
 
 def test_extract_kv_policy_validation():
@@ -258,13 +316,12 @@ async def test_kv_control_policy_traffic_and_cooperative_yield():
         "reason": None,
     }
 
-    # Sleeping model is skipped.
+    # Sleeping and unavailable instances are skipped.
     sleep.sleeping.add("m1")
     await policy.run_once()
     assert client.calls == []
     sleep.sleeping.remove("m1")
 
-    # Unavailable ledger is skipped.
     client.available = False
     await policy.run_once()
     assert client.calls == []
@@ -281,20 +338,20 @@ async def test_kv_control_policy_traffic_and_cooperative_yield():
     await policy.run_once()
     assert len(client.calls) == 1
 
-    # Active traffic via request rate updates only prefix_cache_retention.
+    # Active traffic updates only prefix_cache_retention.
     traffic.stats["m1"] = _FakeStats(rate=0.5)
     await policy.run_once()
     assert client.calls[-1] == ("inst1", {"prefix_cache_retention": 2048})
 
-    # External writer changing only priority/min (revision bumps without limit_revision) -> yields.
-    client.revision += 1
-    # Incomplete membership snapshot does not falsely release.
-    client.complete_membership = False
+    # External kvctl write followed by a busy/inconclusive read (registered=False)
+    # must NOT clear ownership history; the next complete read must yield.
+    client.external_write()
+    client.registered = False
     await policy.run_once()
     assert policy.state("m1")["released"] is False
-    client.complete_membership = True
+    assert len(client.calls) == 2
 
-    traffic.stats["m1"] = _FakeStats(inflight=0)
+    client.registered = True
     await policy.run_once()
     assert policy.state("m1")["released"] is True
     assert len(client.calls) == 2
@@ -305,32 +362,80 @@ async def test_kv_control_policy_traffic_and_cooperative_yield():
     assert policy.state("m1")["managed"] is True
     assert len(client.calls) == 3
 
-    # Unregistered instance forgets state and reapplies once registered again.
-    client.registered = False
-    await policy.run_once()
-    client.registered = True
+    # Engine restart (new generation) resets and reapplies.
+    client.gpus["gpu0"]["generation"] += 1
     await policy.run_once()
     assert len(client.calls) == 4
-
-    # Engine restart (new generation) resets and reapplies.
-    client.generation += 1
-    await policy.run_once()
-    assert len(client.calls) == 5
-
-    # Partial apply bumping gpu0's revision does not falsely release on next tick.
-    client.partial_next = True
-    traffic.stats["m1"] = _FakeStats(rate=1.0)
-    await policy.run_once()
-    assert policy.state("m1")["released"] is False
-
-    # Next tick retries cleanly instead of releasing as an external write.
-    await policy.run_once()
-    assert policy.state("m1")["released"] is False
 
     # start/stop background loop cleanly.
     policy.config = KVPolicyConfig(enabled=True, check_interval_seconds=0.05)
     await policy.start()
     await policy.stop()
+
+
+async def test_multi_gpu_distinct_generations_and_partial_repair():
+    client = _FakePolicyClient(
+        gpu_generations={"gpu0": 1, "gpu1": 5, "gpu2": 9, "gpu3": 13}
+    )
+    traffic = _FakeTrafficMonitor()
+    sleep = _FakeSleepManager()
+    target = parse_kv_target({
+        "model": "m1",
+        "kvcached_control": {
+            "ipc_name": "inst1",
+            "max": "8G",
+            "prefix_cache_retention": 2048,
+            "idle_prefix_cache_retention": 0,
+        },
+    })
+    assert target is not None
+    policy = KVControlPolicy(client, traffic, sleep, {"m1": target})
+
+    # Initial idle publish succeeds across all 4 GPUs with distinct generations.
+    await policy.run_once()
+    assert all(s["retention"] == 0 for s in client.gpus.values())
+
+    # Active publish fails on gpu3 (3 GPUs accept 2048, gpu3 stays at 0).
+    traffic.stats["m1"] = _FakeStats(inflight=1)
+    client.fail_gpus = {"gpu3"}
+    await policy.run_once()
+    assert policy.state("m1")["released"] is False
+    assert client.gpus["gpu0"]["retention"] == 2048
+    assert client.gpus["gpu3"]["retention"] == 0
+
+    # Traffic flips back to idle before retry: dirty field must still publish 0
+    # so all 4 GPUs converge to matching idle retention (0, 0, 0, 0).
+    client.fail_gpus.clear()
+    traffic.stats["m1"] = _FakeStats(inflight=0)
+    await policy.run_once()
+    assert policy.state("m1")["released"] is False
+    assert all(s["retention"] == 0 for s in client.gpus.values())
+
+
+async def test_concurrent_kvctl_between_status_and_apply_yields():
+    client = _FakePolicyClient()
+    traffic = _FakeTrafficMonitor()
+    sleep = _FakeSleepManager()
+    target = parse_kv_target({
+        "model": "m1",
+        "kvcached_control": {
+            "ipc_name": "inst1",
+            "prefix_cache_retention": 2048,
+            "idle_prefix_cache_retention": 0,
+        },
+    })
+    assert target is not None
+    policy = KVControlPolicy(client, traffic, sleep, {"m1": target})
+
+    await policy.run_once()
+    assert client.gpus["gpu0"]["retention"] == 0
+
+    # Simulate kvctl publishing 777 after status() read and before apply().
+    traffic.stats["m1"] = _FakeStats(inflight=1)
+    client.before_apply = lambda: client.external_write(retention=777)
+    await policy.run_once()
+    assert policy.state("m1")["released"] is True
+    assert client.gpus["gpu0"]["retention"] == 777
 
 
 async def test_kv_action_releases_and_resumes_policy():
@@ -387,3 +492,57 @@ async def test_kv_action_releases_and_resumes_policy():
             json={"policy": "auto"},
         ) as resp:
             assert resp.status == 400
+
+
+def test_kv_control_client_apply_cas_short_circuits_on_conflict():
+    from types import SimpleNamespace
+
+    from kv_control import KVControlClient
+
+    ret_calls: list[dict] = []
+
+    def fake_set_retention(tokens, **kw):
+        ret_calls.append({"tokens": tokens, **kw})
+        return {"accepted": True, "status": "accepted"}
+
+    client = KVControlClient()
+    client._loaded = True
+    client._module = SimpleNamespace(
+        set_instance_controls=lambda **kw: {
+            "accepted": False,
+            "status": "rejected",
+            "gpus": [{"gpu": "gpu0", "status": "conflict"}],
+        },
+        set_prefix_cache_retention_limit=fake_set_retention,
+    )
+
+    res = client.apply(
+        "inst1",
+        revision=2,
+        generations={"gpu0": 1},
+        limit_bytes=1024,
+        prefix_cache_retention=2048,
+    )
+    assert res["accepted"] is False
+    assert ret_calls == []
+
+    # When controls succeed at revision 2, retention receives revision 3.
+    client._module.set_instance_controls = lambda **kw: {
+        "accepted": True,
+        "status": "accepted",
+        "gpus": [{"gpu": "gpu0", "status": "accepted", "revision": kw["revision"]}],
+    }
+    res_ok = client.apply(
+        "inst1",
+        revision=2,
+        generations={"gpu0": 1},
+        limit_bytes=1024,
+        prefix_cache_retention=2048,
+    )
+    assert res_ok["accepted"] is True
+    assert ret_calls == [{
+        "tokens": 2048,
+        "instance_name": "inst1",
+        "revision": 3,
+        "generations": {"gpu0": 1},
+    }]

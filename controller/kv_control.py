@@ -316,14 +316,29 @@ class KVControlClient:
             "details": states,
         }
 
-    def apply(self, ipc_name: str, **fields: Any) -> dict[str, Any]:
+    def apply(
+        self,
+        ipc_name: str,
+        *,
+        revision: int | None = None,
+        generations: Mapping[str, int] | None = None,
+        **fields: Any,
+    ) -> dict[str, Any]:
         """Keep the two ledger calls in one update ordered per instance."""
         with self._lock:
             lock = self._publish_locks.setdefault(ipc_name, threading.Lock())
         with lock:
-            return self._apply_locked(ipc_name, fields)
+            return self._apply_locked(
+                ipc_name, fields, revision=revision, generations=generations)
 
-    def _apply_locked(self, ipc_name: str, fields: dict[str, Any]) -> dict[str, Any]:
+    def _apply_locked(
+        self,
+        ipc_name: str,
+        fields: dict[str, Any],
+        *,
+        revision: int | None = None,
+        generations: Mapping[str, int] | None = None,
+    ) -> dict[str, Any]:
         module = self._control_module()
         if module is None:
             return self._unavailable(ipc_name)
@@ -333,14 +348,21 @@ class KVControlClient:
         if not control_fields and retention_tokens is None:
             raise ValueError("apply() requires at least one control field")
 
+        cas_kwargs: dict[str, Any] = {}
+        if revision is not None:
+            cas_kwargs["revision"] = revision
+        if generations is not None:
+            cas_kwargs["generations"] = generations
+
         result: dict[str, Any] = {"instance": ipc_name, "available": True}
         outcomes: list[bool] = []
         statuses: list[str] = []
+        ret_revision = revision
 
         if control_fields:
             try:
                 ctrl_res = module.set_instance_controls(
-                    instance_name=ipc_name, **control_fields)
+                    instance_name=ipc_name, **cas_kwargs, **control_fields)
             except (ValueError, TypeError):
                 raise
             except Exception as error:  # noqa: BLE001
@@ -348,17 +370,32 @@ class KVControlClient:
                                          f"{type(error).__name__}: {error}")
             result["controls"] = ctrl_res
             ctrl_status = str(ctrl_res.get("status", "rejected"))
-            if ctrl_status == "unavailable":
+            ctrl_gpu_statuses = {
+                str(g.get("status")) for g in (ctrl_res.get("gpus") or ())
+            }
+            if ctrl_status == "unavailable" or (
+                revision is not None
+                and ctrl_gpu_statuses & {"stale", "conflict", "instance_changed"}
+            ):
                 result["accepted"] = False
-                result["status"] = "unavailable"
+                result["status"] = ctrl_status
                 return result
             outcomes.append(bool(ctrl_res.get("accepted")))
             statuses.append(ctrl_status)
+            if ret_revision is not None and (
+                ctrl_res.get("accepted") or ctrl_status == "partial"
+            ):
+                ret_revision += 1
 
         if retention_tokens is not None:
+            ret_cas: dict[str, Any] = {}
+            if ret_revision is not None:
+                ret_cas["revision"] = ret_revision
+            if generations is not None:
+                ret_cas["generations"] = generations
             try:
                 ret_res = module.set_prefix_cache_retention_limit(
-                    retention_tokens, instance_name=ipc_name)
+                    retention_tokens, instance_name=ipc_name, **ret_cas)
             except Exception as error:
                 if not result.get("controls"):
                     if isinstance(error, (ValueError, TypeError)):

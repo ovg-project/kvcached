@@ -105,20 +105,24 @@ class KVPolicyConfig:
                 "kvcached_policy.request_rate_window_seconds must be a positive integer")
 
 
-def _extract_gpu_revisions(status: Mapping[str, Any]) -> dict[str, int]:
-    """Return per-GPU ledger revision numbers from a status snapshot."""
-    revs: dict[str, int] = {}
+def _snapshot_owned(status: Mapping[str, Any]) -> dict[str, tuple[int, int]]:
+    """Return per-GPU ``(generation, revision)`` pairs from a status snapshot."""
+    owned: dict[str, tuple[int, int]] = {}
     for gpu_state in status.get("details") or ():
         gpu = gpu_state.get("gpu")
-        if gpu and gpu_state.get("revision") is not None:
-            revs[gpu] = int(gpu_state["revision"])
-    return revs
+        gen = gpu_state.get("generation")
+        rev = gpu_state.get("revision")
+        if gpu and gen is not None and rev is not None:
+            owned[gpu] = (int(gen), int(rev))
+    return owned
 
 
-def _extract_apply_revisions(res: Mapping[str, Any]) -> dict[str, int]:
-    """Extract per-GPU revisions produced by ``KVControlClient.apply()``."""
-    revs: dict[str, int] = {}
-    generations: set[int] = set()
+def _apply_accepted_owned(
+    res: Mapping[str, Any],
+    fallback_gens: Mapping[str, int],
+) -> dict[str, tuple[int, int]]:
+    """Extract per-GPU ``(generation, revision)`` pairs accepted by ``apply()``."""
+    owned: dict[str, tuple[int, int]] = {}
     for key, rev_field in (("controls", "revision"),
                            ("prefix_cache_retention", "retention_revision")):
         sub = res.get(key)
@@ -128,24 +132,41 @@ def _extract_apply_revisions(res: Mapping[str, Any]) -> dict[str, int]:
             gpu_status = gpu_state.get("status")
             if gpu_status is not None and gpu_status not in ("accepted", "idempotent"):
                 continue
-            gen = gpu_state.get("generation")
-            if gen is not None:
-                generations.add(int(gen))
             gpu = gpu_state.get("gpu")
-            val = gpu_state.get(rev_field) or gpu_state.get("revision")
-            if gpu and val is not None:
-                revs[gpu] = max(revs.get(gpu, 0), int(val))
-    if len(generations) > 1:
-        return {}
-    return revs
+            if not gpu:
+                continue
+            raw_gen = gpu_state.get("generation")
+            gen = int(raw_gen) if raw_gen is not None else fallback_gens.get(gpu)
+            raw_rev = gpu_state.get(rev_field)
+            if raw_rev is None:
+                raw_rev = gpu_state.get("revision")
+            if gen is None or raw_rev is None:
+                continue
+            rev = int(raw_rev)
+            prev = owned.get(gpu)
+            if prev is None or (prev[0] == gen and rev > prev[1]):
+                owned[gpu] = (gen, rev)
+    return owned
+
+
+def _has_gpu_status(res: Mapping[str, Any], statuses: set[str]) -> bool:
+    for key in ("controls", "prefix_cache_retention"):
+        sub = res.get(key)
+        if not isinstance(sub, Mapping):
+            continue
+        for gpu_state in sub.get("gpus") or ():
+            if gpu_state.get("status") in statuses:
+                return True
+    return False
 
 
 class KVControlPolicy:
     """Publish configured kvcached controls as traffic changes.
 
-    Only changed fields are written. If an external writer (such as ``kvctl``
-    or ``POST /kv/action``) changes the instance's ledger revision, the policy
-    yields ownership until ``resume()`` is called.
+    Only changed fields are written, conditioned on the per-GPU generation and
+    revision observed before publishing. If an external writer (such as
+    ``kvctl`` or ``POST /kv/action``) changes an instance's ledger revision,
+    the policy yields ownership until ``resume()`` is called.
     """
 
     def __init__(self,
@@ -160,8 +181,7 @@ class KVControlPolicy:
         self.targets = dict(targets)
         self.config = config or KVPolicyConfig()
         self._applied: dict[str, dict[str, Any]] = {}
-        self._generation: dict[str, Any] = {}
-        self._revisions: dict[str, dict[str, int]] = {}
+        self._owned: dict[str, dict[str, tuple[int, int]]] = {}
         self._released: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._running = False
@@ -217,8 +237,7 @@ class KVControlPolicy:
 
     def _forget(self, model_name: str) -> None:
         self._applied.pop(model_name, None)
-        self._generation.pop(model_name, None)
-        self._revisions.pop(model_name, None)
+        self._owned.pop(model_name, None)
 
     def _is_active(self, model_name: str) -> bool:
         stats = self.traffic_monitor.get_model_stats(model_name)
@@ -227,17 +246,6 @@ class KVControlPolicy:
         return (stats.inflight_requests > 0
                 or stats.get_request_rate(
                     self.config.request_rate_window_seconds) > 0.0)
-
-    def _external_write_detected(self, model_name: str,
-                                 status: Mapping[str, Any]) -> bool:
-        if not status.get("complete_membership", True):
-            return False
-        owned = self._revisions.get(model_name)
-        if not owned:
-            return False
-        current = _extract_gpu_revisions(status)
-        common = set(owned) & set(current)
-        return any(current[gpu] != owned[gpu] for gpu in common)
 
     async def run_once(self) -> dict[str, dict[str, Any]]:
         """Evaluate all managed instances once and apply changed controls."""
@@ -249,19 +257,23 @@ class KVControlPolicy:
                 if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):
                     continue
                 status = await asyncio.to_thread(self.client.status, target.ipc_name)
-                if not status.get("available"):
-                    continue
-                if not status.get("registered"):
-                    self._forget(model_name)
+                if (not status.get("available")
+                        or not status.get("registered")
+                        or not status.get("complete_membership", True)):
                     continue
 
-                generation = status.get("generation")
-                if (model_name in self._generation
-                        and self._generation[model_name] != generation):
-                    self._forget(model_name)
-                elif self._external_write_detected(model_name, status):
-                    self.release(model_name, "external writer changed ledger revision")
+                current = _snapshot_owned(status)
+                if not current:
                     continue
+
+                owned = self._owned.get(model_name)
+                if owned:
+                    common = set(owned) & set(current)
+                    if not common or any(current[g][0] != owned[g][0] for g in common):
+                        self._forget(model_name)
+                    elif any(current[g][1] != owned[g][1] for g in common):
+                        self.release(model_name, "external writer changed ledger revision")
+                        continue
 
                 desired = target.desired_fields(active=self._is_active(model_name))
                 previous = self._applied.get(model_name, {})
@@ -269,27 +281,39 @@ class KVControlPolicy:
                 if not diff:
                     continue
 
+                generations = {gpu: gen for gpu, (gen, _) in current.items()}
+                next_rev = max(rev for _, rev in current.values()) + 1
                 res = await asyncio.to_thread(
-                    lambda ipc=target.ipc_name, d=diff: self.client.apply(ipc, **d))
+                    lambda ipc=target.ipc_name, d=diff, r=next_rev, g=generations:
+                        self.client.apply(ipc, revision=r, generations=g, **d)
+                )
                 results[model_name] = res
                 if res.get("accepted"):
                     self._applied[model_name] = dict(desired)
-                    self._generation[model_name] = generation
-                    apply_revs = _extract_apply_revisions(res)
-                    if apply_revs:
-                        self._revisions[model_name] = apply_revs
+                    updated = _apply_accepted_owned(res, generations)
+                    if updated:
+                        self._owned[model_name] = {**current, **updated}
                     else:
                         after = await asyncio.to_thread(
                             self.client.status, target.ipc_name)
-                        if after.get("registered"):
-                            self._revisions[model_name] = _extract_gpu_revisions(
-                                after)
+                        if after.get("registered") and after.get("complete_membership", True):
+                            self._owned[model_name] = _snapshot_owned(after)
+                elif _has_gpu_status(res, {"stale", "conflict"}):
+                    self.release(model_name, "concurrent external write detected")
+                elif _has_gpu_status(res, {"instance_changed"}):
+                    self._forget(model_name)
                 else:
+                    applied = self._applied.get(model_name)
+                    if applied is not None:
+                        for key in diff:
+                            applied.pop(key, None)
                     if res.get("status") == "partial":
-                        partial_revs = _extract_apply_revisions(res)
-                        if partial_revs:
-                            self._revisions.setdefault(model_name, {}).update(
-                                partial_revs)
+                        partial_owned = _apply_accepted_owned(res, generations)
+                        if partial_owned:
+                            self._owned[model_name] = {
+                                **self._owned.get(model_name, current),
+                                **partial_owned,
+                            }
                     err = str(res.get("reason") or res.get("status") or "rejected")
                     logger.warning("kvcached policy apply failed for %s: %s",
                                    model_name, err)
