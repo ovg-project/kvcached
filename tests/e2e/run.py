@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -243,9 +244,8 @@ class LocalHost(Container):
     """Run the servers directly on this machine, e.g. inside a sandbox built
     from the engine image, where there is no Docker."""
 
-    def __init__(self, engine: EngineSpec, name: str, gpus: str, out_dir: Path) -> None:
-        self.engine = engine
-        self.name = name
+    @staticmethod
+    def selected_gpus(gpus: str) -> str:
         # A local server inherits this process's environment, so with --gpus
         # all the run's GPUs are the ones an inherited CUDA_VISIBLE_DEVICES
         # exposes, not the host indices 0, 1, ... Resolving them here keeps
@@ -255,7 +255,13 @@ class LocalHost(Container):
             inherited = [x.strip() for x in
                          os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
             if inherited:
-                gpus = ",".join(inherited)
+                return ",".join(inherited)
+        return gpus
+
+    def __init__(self, engine: EngineSpec, name: str, gpus: str, out_dir: Path) -> None:
+        self.engine = engine
+        self.name = name
+        gpus = self.selected_gpus(gpus)
         self.gpus = gpus
         self.gpu = "0" if gpus == "all" else gpus.split(",")[0]
         self.out_dir = out_dir
@@ -369,6 +375,20 @@ class Server:
 
 def server_env(case: Case, ipc: str) -> dict[str, str]:
     env = dict(ENGINES[case.engine].env)
+    if case.ranks:
+        env.update(KVCACHED_PAGE_SIZE_MB="2", KVCACHED_PAGE_PREALLOC_ENABLED="false",
+                   KVCACHED_MAX_RESERVED_PAGES="0", KVCACHED_MIN_RESERVED_PAGES="0",
+                   KVCACHED_MAX_CACHED_TOKENS="16000")
+        if case.engine == "vllm":
+            env["VLLM_USE_SIMPLE_KV_OFFLOAD"] = "0"
+            if case.ranks.pp == 2:
+                env["VLLM_PP_LAYER_PARTITION"] = "13,14"
+        else:
+            env["SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND"] = "python"
+        if case.ranks.shared:
+            env.update(NCCL_MULTI_RANK_GPU_ENABLE="1", NCCL_MAX_CTAS="4", NCCL_NVLS_ENABLE="0")
+            if case.engine == "sglang":
+                env.update(SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS="0", NCCL_P2P_DISABLE="1")
     if case.kvcached:
         env.update(ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="1", KVCACHED_IPC_NAME=ipc,
                    KVCACHED_CONTIGUOUS_LAYOUT="true" if case.layout == "c1" else "false")
@@ -382,7 +402,7 @@ def case_setup(case: Case) -> dict[str, Any]:
     return {"engine": case.engine, "model": case.model, "hf_id": model.hf_id,
             "layout": case.layout, "tp": case.tp,
             "kv_cache_dtype": FP8_KV[case.engine][1] if case.fp8_kv else None,
-            "model_args": list(model.args[case.engine])}
+            "model_args": list(case.args() if case.ranks else model.args[case.engine])}
 
 
 def launch(ct: Container, case: Case, run_id: str, port: int,
@@ -396,6 +416,14 @@ def launch(ct: Container, case: Case, run_id: str, port: int,
     env = server_env(case, ipc)
     env.update(extra_env or {})
     argv = server_argv(case.engine, model.hf_id, case.args() + extra_args, port)
+    if case.ranks:
+        env.update(ct.gpu_env())
+        if case.ranks.shared:
+            launcher = "shared_gpu.py"
+            shutil.copyfile(Path(__file__).with_name(launcher), case_dir / launcher)
+            # Preserve the CLI's argv, including vllm's 'serve' subcommand.
+            args = argv if case.engine == "vllm" else argv[2:]
+            argv = ["python3", f"{ct.out_path}/{case.name}/{launcher}", *args]
     cmd = " ".join(f"{k}={v}" for k, v in env.items()) + " " + shlex.join(argv)
     (case_dir / "cmd.txt").write_text(cmd + "\n")
     setup = case_setup(case)
@@ -424,7 +452,10 @@ def stop_and_check(ct: Container, srv: Server, res: CaseResult, prefix: str = ""
     if srv.case.kvcached:
         required = set(spec.required_patches) | set(model.extra_patches.get(srv.case.engine, ()))
         missing = sorted(required - set(log["patched"]))
-        res.add(f"{prefix}kvcached_active", not missing and log["capacity"] is not None,
+        # With explicit --kv-cache-memory-bytes, vLLM skips capacity profiling.
+        # Rank cases check the live ledger in addition to patch registration.
+        explicit = srv.case.ranks and srv.case.ranks.shared and srv.case.engine == "vllm"
+        res.add(f"{prefix}kvcached_active", not missing and (bool(explicit) or log["capacity"] is not None),
                 f"missing patches {missing}" if missing else "")
     else:
         res.add(f"{prefix}kvcached_inactive", log["kvcached_lines"] == 0,
@@ -469,6 +500,64 @@ CHECKS = {
 }
 
 
+RANK_WORKLOAD = (
+    "DeepSeek-V2-Lite-Chat, BF16, TP2. Compare c1 against native at the same topology.",
+    "Run a cold request, repeat it, reset GPU prefixes, replay, then cross a KV page boundary.",
+    "For each request compare all 16 generated tokens and the number of cached tokens.",
+    "Inspect per-device KV membership and stop each server before starting the next one.",
+)
+RANK_CHECKS = {
+    **{k: v for k, v in CHECKS.items() if not k.startswith("apc_")},
+    "kvcached_active": "required engine patches and KV capacity (explicit for shared vLLM)",
+    "rank_membership": "every GPU has a live KV charge and the expected number of workers",
+    "<phase>_ok": "the request returns HTTP 200 and all 16 output tokens",
+    "<phase>_prefix": "warm and CPU replay hit, other phases have zero hits",
+    "<phase>_tokens_equal": "every output token matches the native run",
+    "<phase>_cached_tokens_equal": "each prefix hit count matches the native run",
+}
+
+
+def rank_requests(ct: Container, srv: Server, res: CaseResult) -> None:
+    ranks = srv.case.ranks
+    assert ranks is not None
+    client = srv.client
+    prompt = "Document 0. " + "A small library stores books about science, history, and music. " * 120
+    prompt += "\nContinue: The library"
+    for key in ("cold", "warm", "replay", "long"):
+        if key == "replay":
+            res.add("prefix_cache_reset", client.reset_prefix_cache())
+        text = "Three red birds fly over the river. " * 530 if key == "long" else prompt
+        phase = client.run_phase(key, [text], 16, 1, ignore_eos=True)
+        res.phases[key] = phase
+        row = phase.results[0]
+        res.add(f"{key}_ok", row.ok and len(row.token_ids or []) == 16, row.error or "")
+        hit = key == "warm" or (key == "replay" and ranks.offload)
+        res.add(f"{key}_prefix", (row.cached_tokens or 0) > 0 if hit else row.cached_tokens == 0,
+                f"cached={row.cached_tokens}")
+    if srv.case.kvcached:
+        # Physical GPUs, not the number of worker processes, index the ledger.
+        script = """
+import json, sys, time
+from kvcached.control import get_instance_memory_limit
+for _ in range(40):
+    state = get_instance_memory_limit(sys.argv[1])
+    if state['complete_membership']:
+        break
+    time.sleep(.05)
+print(json.dumps(state))
+"""
+        proc = ct.exec(f"python3 -c {shlex.quote(script)} {shlex.quote(srv.ipc)}", timeout=60)
+        if proc.returncode:
+            res.add("rank_membership", False, proc.stderr.decode(errors="replace")[-300:])
+            return
+        state = json.loads(proc.stdout.splitlines()[-1])
+        res.log["ledger"] = state
+        counts = [g["registered_participants"] for g in state["gpus"]]
+        expected = [2, 2] if ranks.shared else [1] * (2 * ranks.pp)
+        res.add("rank_membership", state["complete_membership"] and counts == expected
+                and all(g["charged_bytes"] > 0 for g in state["gpus"]), str(counts))
+
+
 def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: float,
                     extra_args: tuple[str, ...] = ()) -> CaseResult:
     res = CaseResult(case.name)
@@ -478,7 +567,13 @@ def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: 
     pid = srv.pid
     ready = client.wait_ready(timeout, lambda: ct.alive(pid))
     res.add("server_ready", ready)
-    if ready:
+    if ready and case.ranks:
+        try:
+            rank_requests(ct, srv, res)
+            res.add("server_alive_after_load", ct.alive(pid))
+        except Exception as exc:
+            res.add("rank_requests", False, str(exc)[:500])
+    elif ready:
         res.phases["gen_seq"] = client.run_phase("gen_seq", cl.gen_prompts(), 64, 1)
         res.phases["gen_conc"] = client.run_phase("gen_conc", cl.gen_prompts(), 64, 9)
         res.add("prefix_cache_reset", client.reset_prefix_cache())
@@ -504,7 +599,9 @@ def compare_with_native(kv: CaseResult, native: CaseResult) -> list[Check]:
     from itself in one of seven runs), so a phase fails only when at least
     half of its prompts differ; fewer stay in the check's detail."""
     checks = []
-    for phase in ("gen_seq", "apc_0", "apc_1", "apc_2"):
+    rank_case = "cold" in kv.phases or "cold" in native.phases
+    phases = ("cold", "warm", "replay", "long") if rank_case else ("gen_seq", "apc_0", "apc_1", "apc_2")
+    for phase in phases:
         a, b = kv.phases.get(phase), native.phases.get(phase)
         if a is None or b is None:
             checks.append(Check(f"{phase}_tokens_equal", False, "phase missing"))
@@ -515,7 +612,7 @@ def compare_with_native(kv: CaseResult, native: CaseResult) -> list[Check]:
         detail = f"{len(bad)} of {len(divs)} prompts differ: " + "; ".join(bad) if bad else ""
         checks.append(Check(f"{phase}_tokens_equal", bool(divs) and 2 * len(bad) < len(divs),
                             detail[:500]))
-        if phase.startswith("apc"):
+        if rank_case or phase.startswith("apc"):
             ca = [r.cached_tokens for r in a.results]
             cb = [r.cached_tokens for r in b.results]
             checks.append(Check(f"{phase}_cached_tokens_equal", ca == cb,
@@ -588,7 +685,8 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
         "profile": profile, "kvcached_sha": sha, "gpus": gpu_info(gpus), "engines": engines,
         "stop_signal": os.environ.get("E2E_STOP_SIGNAL", "INT"),
         "model_revisions": {h: model_revision(hf_cache, h) for h in sorted(hf_ids)},
-        "workload": WORKLOAD, "checks": CHECKS,
+        "workload": RANK_WORKLOAD if profile.startswith("multirank") else WORKLOAD,
+        "checks": RANK_CHECKS if profile.startswith("multirank") else CHECKS,
         "cases": [s for s in setups if s.get("kind") not in ("elastic", "limit", "priority")],
         "elastic": [s for s in setups if s.get("kind") == "elastic"],
         "elastic_workload": elastic.WORKLOAD, "elastic_checks": elastic.CHECKS,
@@ -682,6 +780,15 @@ def main() -> int:
     a = ap.parse_args()
 
     profile = PROFILES[a.profile]
+    if a.profile.startswith("multirank"):
+        if a.local:
+            a.gpus = LocalHost.selected_gpus(a.gpus)
+        required = 2 if a.profile == "multirank" else 4
+        if a.skip_cases or (a.models and "dsv2lite" not in a.models) or (
+                a.engines and not set(a.engines).intersection(profile.engines)):
+            ap.error("no multi-rank cases selected")
+        if len(gpu_info(a.gpus)) != required:
+            ap.error(f"{a.profile} needs exactly {required} GPUs selected with --gpus")
     run_id = time.strftime("%m%d%H%M")
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)

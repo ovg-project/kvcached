@@ -67,6 +67,63 @@ def test_case_arguments_for_tp_and_fp8_kv():
     assert weekly.engines == ("vllm", "sglang")
 
 
+@pytest.mark.parametrize("profile,shared", [("multirank", True), ("multirank-4", False)])
+def test_multirank_pairs_use_the_same_flags_and_distinct_devices_per_link(profile, shared):
+    from e2e.run import server_env
+    from e2e.shared_gpu import PLACEMENT
+
+    groups = PROFILES[profile].groups
+    assert {g.engine for g in groups if g.ranks and g.ranks.pp == 2} == {"sglang", "vllm"}
+    assert len({c.name for g in groups for c in g.cases()}) == 12
+    for g in groups:
+        assert g.ranks is not None
+        managed, native = g.cases()
+        assert managed.kvcached and not native.kvcached
+        assert managed.args() == native.args()
+        assert g.tp == 2 and g.ranks.shared == (shared and g.ranks.pp == 2)
+        for case in (managed, native):
+            env = server_env(case, "test")
+            assert ("NCCL_MULTI_RANK_GPU_ENABLE" in env) == g.ranks.shared
+            assert ("--kv-offloading-size" in case.args()) == g.ranks.offload
+            assert ("--decode-context-parallel-size" in case.args()) == g.ranks.dcp
+    for a, b in ((0, 1), (2, 3), (0, 2), (1, 3)):
+        assert {PLACEMENT[a], PLACEMENT[b]} == {0, 1}
+
+
+def test_multirank_preflight_uses_the_local_servers_devices(monkeypatch, tmp_path):
+    from e2e import run
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setattr(sys, "argv", ["run", "--local", "--profile", "multirank",
+                                     "--out", str(tmp_path)])
+    calls = []
+
+    def gpu_info(gpus):
+        calls.append(gpus)
+        return []
+
+    monkeypatch.setattr(run, "gpu_info", gpu_info)
+    with pytest.raises(SystemExit) as exc:
+        run.main()
+    assert exc.value.code == 2 and calls == ["2,3"]
+
+
+def test_multirank_checks_cache_hits_and_tokens_at_each_step():
+    def run(last):
+        result = CaseResult("test")
+        for key in ("cold", "warm", "replay", "long"):
+            tokens, hit = last if key == "replay" else ([2], 0)
+            result.phases[key] = cl.Phase(key, 1, [cl.Result(200, tokens, "", 10, hit, 0.1)])
+        return result
+
+    native = run(([1], 16))
+    checks = compare_with_native(run(([2], 0)), native)
+    assert {c.name for c in checks if not c.ok} == {
+        "replay_tokens_equal", "replay_cached_tokens_equal"}
+    del native.phases["long"]
+    assert not all(c.ok for c in compare_with_native(run(([1], 16)), native))
+
+
 def test_elastic_pair_with_a_tp_server():
     from e2e.matrix import ElasticPair
 
