@@ -22,6 +22,7 @@ def set_prefix_cache_retention_limit(
     limit_tokens: int, *, instance_name: str | None = None,
     revision: int | None = None,
     generations: Mapping[str, int] | None = None,
+    expected_revisions: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Publish an instance's prefix retention limit from any process.
 
@@ -60,6 +61,29 @@ def set_prefix_cache_retention_limit(
             raise OverflowError("prefix retention revision exhausted")
     else:
         target_revision = revision
+    if expected_revisions is not None:
+        mismatched = [
+            state["gpu"] for state in snapshot["gpus"]
+            if state["revision"] != expected_revisions.get(state["gpu"])
+        ]
+        if mismatched:
+            return {
+                "instance": snapshot["instance"],
+                "limit_tokens": limit_tokens,
+                "revision": target_revision,
+                "status": "rejected",
+                "accepted": False,
+                "converged": False,
+                "gpus": [
+                    {
+                        "gpu": state["gpu"],
+                        "status": "conflict" if state["gpu"] in mismatched else "skipped",
+                        "generation": state["generation"],
+                        "revision": state["revision"],
+                    }
+                    for state in snapshot["gpus"]
+                ],
+            }
     target_generations = (
         {state["gpu"]: state["generation"] for state in snapshot["gpus"]}
         if generations is None else generations

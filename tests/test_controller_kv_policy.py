@@ -56,7 +56,7 @@ class _FakePolicyClient:
         self.complete_membership = True
         gens = gpu_generations or {"gpu0": 1}
         self.gpus = {
-            gpu: {"generation": gen, "revision": 1, "retention": None}
+            gpu: {"generation": gen, "revision": 0, "limit": None, "retention": None}
             for gpu, gen in gens.items()
         }
         self.fail_gpus: set[str] = set()
@@ -96,15 +96,16 @@ class _FakePolicyClient:
             "details": details,
         }
 
-    def external_write(self, *, retention=None):
-        """Simulate an out-of-band kvctl write across all GPUs."""
-        new_rev = max(s["revision"] for s in self.gpus.values()) + 1
+    def external_write(self, *, limit=None, retention=None):
+        """Simulate an out-of-band kvctl write incrementing each GPU's revision."""
         for state in self.gpus.values():
-            state["revision"] = new_rev
+            state["revision"] += 1
+            if limit is not None:
+                state["limit"] = limit
             if retention is not None:
                 state["retention"] = retention
 
-    def _publish_step(self, rev, generations, *, rev_field, retention=None):
+    def _publish_step(self, rev, generations, *, rev_field, limit=None, retention=None):
         gpu_results = []
         for gpu, state in self.gpus.items():
             if gpu in self.fail_gpus:
@@ -117,16 +118,21 @@ class _FakePolicyClient:
                     "generation": state["generation"],
                 })
                 continue
-            if rev is not None:
-                if rev < state["revision"]:
+            gpu_rev = rev[gpu] if isinstance(rev, dict) else rev
+            if gpu_rev is not None and state["revision"] > 0:
+                if gpu_rev < state["revision"]:
                     gpu_results.append({"gpu": gpu, "status": "stale"})
                     continue
-                if rev == state["revision"]:
+                if gpu_rev == state["revision"]:
                     gpu_results.append({"gpu": gpu, "status": "conflict"})
                     continue
-                state["revision"] = rev
+                state["revision"] = gpu_rev
+            elif gpu_rev is not None:
+                state["revision"] = gpu_rev
             else:
                 state["revision"] += 1
+            if limit is not None:
+                state["limit"] = limit
             if retention is not None:
                 state["retention"] = retention
             gpu_results.append({
@@ -155,11 +161,17 @@ class _FakePolicyClient:
         res: dict = {"instance": ipc_name, "available": True}
         outcomes: list[bool] = []
         statuses: list[str] = []
-        ret_rev = revision
+        ret_rev = (
+            max(revision.values()) if isinstance(revision, dict) and revision
+            else revision
+        )
 
         has_controls = any(k != "prefix_cache_retention" for k in fields)
         if has_controls:
-            ctrl_res = self._publish_step(revision, generations, rev_field="revision")
+            ctrl_res = self._publish_step(
+                revision, generations, rev_field="revision",
+                limit=fields.get("limit_bytes"),
+            )
             res["controls"] = ctrl_res
             ctrl_gpu_statuses = {r["status"] for r in ctrl_res["gpus"]}
             if revision is not None and ctrl_gpu_statuses & {
@@ -170,7 +182,7 @@ class _FakePolicyClient:
                 return res
             outcomes.append(ctrl_res["accepted"])
             statuses.append(ctrl_res["status"])
-            if ret_rev is not None and (
+            if isinstance(ret_rev, int) and (
                 ctrl_res["accepted"] or ctrl_res["status"] == "partial"
             ):
                 ret_rev += 1
@@ -436,6 +448,32 @@ async def test_concurrent_kvctl_between_status_and_apply_yields():
     await policy.run_once()
     assert policy.state("m1")["released"] is True
     assert client.gpus["gpu0"]["retention"] == 777
+
+
+async def test_two_gpu_partial_retry_guards_each_gpu_revision():
+    client = _FakePolicyClient(gpu_generations={"gpu0": 1, "gpu1": 1})
+    traffic = _FakeTrafficMonitor()
+    sleep = _FakeSleepManager()
+    target = parse_kv_target({
+        "model": "m1",
+        "kvcached_control": {"ipc_name": "inst1", "max": "8G"},
+    })
+    assert target is not None
+    policy = KVControlPolicy(client, traffic, sleep, {"m1": target})
+
+    # Partial 8 GiB write leaves GPU revisions at (1, 0).
+    client.fail_gpus = {"gpu1"}
+    await policy.run_once()
+    client.fail_gpus.clear()
+    assert (client.gpus["gpu0"]["revision"], client.gpus["gpu1"]["revision"]) == (1, 0)
+
+    # Before retry, kvctl sets both GPUs to 4 GiB -> revisions (2, 1).
+    four_gib = 4 * 1024**3
+    client.before_apply = lambda: client.external_write(limit=four_gib)
+    await policy.run_once()
+    assert policy.state("m1")["released"] is True
+    assert client.gpus["gpu0"]["limit"] == four_gib
+    assert client.gpus["gpu1"]["limit"] == four_gib
 
 
 async def test_kv_action_releases_and_resumes_policy():

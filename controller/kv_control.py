@@ -320,7 +320,7 @@ class KVControlClient:
         self,
         ipc_name: str,
         *,
-        revision: int | None = None,
+        revision: int | Mapping[str, int] | None = None,
         generations: Mapping[str, int] | None = None,
         **fields: Any,
     ) -> dict[str, Any]:
@@ -336,7 +336,7 @@ class KVControlClient:
         ipc_name: str,
         fields: dict[str, Any],
         *,
-        revision: int | None = None,
+        revision: int | Mapping[str, int] | None = None,
         generations: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         module = self._control_module()
@@ -357,7 +357,14 @@ class KVControlClient:
         result: dict[str, Any] = {"instance": ipc_name, "available": True}
         outcomes: list[bool] = []
         statuses: list[str] = []
-        ret_revision = revision
+        observed_revs: dict[str, int] | None = (
+            {gpu: rev - 1 for gpu, rev in revision.items()}
+            if isinstance(revision, Mapping) else None
+        )
+        ret_revision: int | None = (
+            max(revision.values()) if isinstance(revision, Mapping) and revision
+            else revision if isinstance(revision, int) else None
+        )
 
         if control_fields:
             try:
@@ -382,7 +389,16 @@ class KVControlClient:
                 return result
             outcomes.append(bool(ctrl_res.get("accepted")))
             statuses.append(ctrl_status)
-            if ret_revision is not None and (
+            if observed_revs is not None:
+                for g in ctrl_res.get("gpus") or ():
+                    if (g.get("status") in ("accepted", "idempotent")
+                            and g.get("gpu") and g.get("revision") is not None):
+                        observed_revs[g["gpu"]] = int(g["revision"])
+                if observed_revs and (
+                    ctrl_res.get("accepted") or ctrl_status == "partial"
+                ):
+                    ret_revision = max(observed_revs.values()) + 1
+            elif ret_revision is not None and (
                 ctrl_res.get("accepted") or ctrl_status == "partial"
             ):
                 ret_revision += 1
@@ -393,6 +409,8 @@ class KVControlClient:
                 ret_cas["revision"] = ret_revision
             if generations is not None:
                 ret_cas["generations"] = generations
+            if observed_revs is not None:
+                ret_cas["expected_revisions"] = observed_revs
             try:
                 ret_res = module.set_prefix_cache_retention_limit(
                     retention_tokens, instance_name=ipc_name, **ret_cas)

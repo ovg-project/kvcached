@@ -282,9 +282,9 @@ class KVControlPolicy:
                     continue
 
                 generations = {gpu: gen for gpu, (gen, _) in current.items()}
-                next_rev = max(rev for _, rev in current.values()) + 1
+                next_revs = {gpu: rev + 1 for gpu, (_, rev) in current.items()}
                 res = await asyncio.to_thread(
-                    lambda ipc=target.ipc_name, d=diff, r=next_rev, g=generations:
+                    lambda ipc=target.ipc_name, d=diff, r=next_revs, g=generations:
                         self.client.apply(ipc, revision=r, generations=g, **d)
                 )
                 results[model_name] = res
