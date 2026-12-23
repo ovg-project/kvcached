@@ -56,7 +56,15 @@ class _FakePolicyClient:
         self.complete_membership = True
         gens = gpu_generations or {"gpu0": 1}
         self.gpus = {
-            gpu: {"generation": gen, "revision": 0, "limit": None, "retention": None}
+            gpu: {
+                "generation": gen,
+                "revision": 0,
+                "limit": None,
+                "limit_revision": 0,
+                "priority": 0,
+                "retention": None,
+                "retention_revision": 0,
+            }
             for gpu, gen in gens.items()
         }
         self.fail_gpus: set[str] = set()
@@ -96,16 +104,21 @@ class _FakePolicyClient:
             "details": details,
         }
 
-    def external_write(self, *, limit=None, retention=None):
+    def external_write(self, *, limit=None, priority=None, retention=None):
         """Simulate an out-of-band kvctl write incrementing each GPU's revision."""
         for state in self.gpus.values():
             state["revision"] += 1
             if limit is not None:
                 state["limit"] = limit
+                state["limit_revision"] = state["revision"]
+            if priority is not None:
+                state["priority"] = priority
             if retention is not None:
                 state["retention"] = retention
+                state["retention_revision"] = state["revision"]
 
-    def _publish_step(self, rev, generations, *, rev_field, limit=None, retention=None):
+    def _publish_step(self, rev, generations, *, rev_field,
+                      limit=None, priority=None, retention=None):
         gpu_results = []
         for gpu, state in self.gpus.items():
             if gpu in self.fail_gpus:
@@ -124,7 +137,26 @@ class _FakePolicyClient:
                     gpu_results.append({"gpu": gpu, "status": "stale"})
                     continue
                 if gpu_rev == state["revision"]:
-                    gpu_results.append({"gpu": gpu, "status": "conflict"})
+                    matches = (
+                        (limit is None or (
+                            state["limit_revision"] == gpu_rev
+                            and state["limit"] == limit
+                        ))
+                        and (priority is None or state["priority"] == priority)
+                        and (retention is None or (
+                            state["retention_revision"] == gpu_rev
+                            and state["retention"] == retention
+                        ))
+                    )
+                    if matches:
+                        gpu_results.append({
+                            "gpu": gpu,
+                            "status": "idempotent",
+                            "generation": state["generation"],
+                            rev_field: state["revision"],
+                        })
+                    else:
+                        gpu_results.append({"gpu": gpu, "status": "conflict"})
                     continue
                 state["revision"] = gpu_rev
             elif gpu_rev is not None:
@@ -133,8 +165,12 @@ class _FakePolicyClient:
                 state["revision"] += 1
             if limit is not None:
                 state["limit"] = limit
+                state["limit_revision"] = state["revision"]
+            if priority is not None:
+                state["priority"] = priority
             if retention is not None:
                 state["retention"] = retention
+                state["retention_revision"] = state["revision"]
             gpu_results.append({
                 "gpu": gpu,
                 "status": "accepted",
@@ -152,12 +188,16 @@ class _FakePolicyClient:
             "gpus": gpu_results,
         }
 
-    def apply(self, ipc_name, *, revision=None, generations=None, **fields):
+    def apply(self, ipc_name, *, revision=None, generations=None,
+              allow_idempotent=True, **fields):
         if self.before_apply is not None:
             hook = self.before_apply
             self.before_apply = None
             hook()
         self.calls.append((ipc_name, dict(fields)))
+        cas_conflicts = {"stale", "conflict", "instance_changed"}
+        if not allow_idempotent:
+            cas_conflicts.add("idempotent")
         res: dict = {"instance": ipc_name, "available": True}
         outcomes: list[bool] = []
         statuses: list[str] = []
@@ -171,14 +211,15 @@ class _FakePolicyClient:
             ctrl_res = self._publish_step(
                 revision, generations, rev_field="revision",
                 limit=fields.get("limit_bytes"),
+                priority=fields.get("priority"),
             )
             res["controls"] = ctrl_res
             ctrl_gpu_statuses = {r["status"] for r in ctrl_res["gpus"]}
-            if revision is not None and ctrl_gpu_statuses & {
-                "stale", "conflict", "instance_changed"
-            }:
+            if revision is not None and (ctrl_gpu_statuses & cas_conflicts):
                 res["accepted"] = False
-                res["status"] = ctrl_res["status"]
+                res["status"] = (
+                    "partial" if "accepted" in ctrl_gpu_statuses else "conflict"
+                )
                 return res
             outcomes.append(ctrl_res["accepted"])
             statuses.append(ctrl_res["status"])
@@ -195,8 +236,16 @@ class _FakePolicyClient:
                 retention=fields["prefix_cache_retention"],
             )
             res["prefix_cache_retention"] = ret_res
-            outcomes.append(ret_res["accepted"])
-            statuses.append(ret_res["status"])
+            ret_gpu_statuses = {r["status"] for r in ret_res["gpus"]}
+            ret_accepted = ret_res["accepted"] and not (
+                not allow_idempotent and "idempotent" in ret_gpu_statuses
+            )
+            ret_status = (
+                "conflict" if (not allow_idempotent and "idempotent" in ret_gpu_statuses)
+                else ret_res["status"]
+            )
+            outcomes.append(ret_accepted)
+            statuses.append(ret_status)
 
         res["accepted"] = all(outcomes)
         res["status"] = (
@@ -476,6 +525,37 @@ async def test_two_gpu_partial_retry_guards_each_gpu_revision():
     assert client.gpus["gpu1"]["limit"] == four_gib
 
 
+async def test_unchanged_priority_idempotent_yields_before_retention():
+    client = _FakePolicyClient()
+    traffic = _FakeTrafficMonitor()
+    sleep = _FakeSleepManager()
+    target = parse_kv_target({
+        "model": "m1",
+        "kvcached_control": {
+            "ipc_name": "inst1",
+            "priority": 0,
+            "prefix_cache_retention": 2048,
+        },
+    })
+    assert target is not None
+    policy = KVControlPolicy(client, traffic, sleep, {"m1": target})
+    traffic.stats["m1"] = _FakeStats(inflight=1)
+
+    # After status() observes revision 0, operator publishes retention 777 at
+    # revision 1 (priority stays 0). The priority write hits "idempotent", so
+    # the policy must yield before publishing 2048.
+    client.before_apply = lambda: client.external_write(retention=777)
+    await policy.run_once()
+    assert policy.state("m1")["released"] is True
+    assert client.gpus["gpu0"]["retention"] == 777
+    assert client.gpus["gpu0"]["revision"] == 1
+
+    # 777 survives the next tick with the policy still released.
+    await policy.run_once()
+    assert policy.state("m1")["released"] is True
+    assert client.gpus["gpu0"]["retention"] == 777
+
+
 async def test_kv_action_releases_and_resumes_policy():
     client = _FakePolicyClient()
     target = parse_kv_target({
@@ -563,6 +643,43 @@ def test_kv_control_client_apply_cas_short_circuits_on_conflict():
     )
     assert res["accepted"] is False
     assert ret_calls == []
+
+    # Fresh policy write (allow_idempotent=False) must yield on idempotent
+    # before writing retention.
+    client._module.set_instance_controls = lambda **kw: {
+        "accepted": True,
+        "status": "accepted",
+        "gpus": [{"gpu": "gpu0", "status": "idempotent", "revision": 1}],
+    }
+    res_idem_policy = client.apply(
+        "inst1",
+        revision={"gpu0": 1},
+        generations={"gpu0": 1},
+        allow_idempotent=False,
+        priority=0,
+        prefix_cache_retention=2048,
+    )
+    assert res_idem_policy["accepted"] is False
+    assert res_idem_policy["status"] == "conflict"
+    assert ret_calls == []
+
+    # Explicit retry (default allow_idempotent=True) still accepts idempotent
+    # and advances retention to the next revision.
+    res_idem_retry = client.apply(
+        "inst1",
+        revision=2,
+        generations={"gpu0": 1},
+        priority=0,
+        prefix_cache_retention=2048,
+    )
+    assert res_idem_retry["accepted"] is True
+    assert ret_calls == [{
+        "tokens": 2048,
+        "instance_name": "inst1",
+        "revision": 3,
+        "generations": {"gpu0": 1},
+    }]
+    ret_calls.clear()
 
     # When controls succeed at revision 2, retention receives revision 3.
     client._module.set_instance_controls = lambda **kw: {

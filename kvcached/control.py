@@ -62,11 +62,14 @@ def set_prefix_cache_retention_limit(
     else:
         target_revision = revision
     if expected_revisions is not None:
-        mismatched = [
-            state["gpu"] for state in snapshot["gpus"]
-            if state["revision"] != expected_revisions.get(state["gpu"])
-        ]
-        if mismatched:
+        pre_statuses: dict[str, str] = {}
+        for state in snapshot["gpus"]:
+            gpu = state["gpu"]
+            if generations is not None and state["generation"] != generations.get(gpu):
+                pre_statuses[gpu] = "instance_changed"
+            elif state["revision"] != expected_revisions.get(gpu):
+                pre_statuses[gpu] = "conflict"
+        if pre_statuses:
             return {
                 "instance": snapshot["instance"],
                 "limit_tokens": limit_tokens,
@@ -77,7 +80,7 @@ def set_prefix_cache_retention_limit(
                 "gpus": [
                     {
                         "gpu": state["gpu"],
-                        "status": "conflict" if state["gpu"] in mismatched else "skipped",
+                        "status": pre_statuses.get(state["gpu"], "skipped"),
                         "generation": state["generation"],
                         "revision": state["revision"],
                     }

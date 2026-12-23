@@ -130,7 +130,7 @@ def _apply_accepted_owned(
             continue
         for gpu_state in sub.get("gpus") or ():
             gpu_status = gpu_state.get("status")
-            if gpu_status is not None and gpu_status not in ("accepted", "idempotent"):
+            if gpu_status is not None and gpu_status != "accepted":
                 continue
             gpu = gpu_state.get("gpu")
             if not gpu:
@@ -285,7 +285,13 @@ class KVControlPolicy:
                 next_revs = {gpu: rev + 1 for gpu, (_, rev) in current.items()}
                 res = await asyncio.to_thread(
                     lambda ipc=target.ipc_name, d=diff, r=next_revs, g=generations:
-                        self.client.apply(ipc, revision=r, generations=g, **d)
+                        self.client.apply(
+                            ipc,
+                            revision=r,
+                            generations=g,
+                            allow_idempotent=False,
+                            **d,
+                        )
                 )
                 results[model_name] = res
                 if res.get("accepted"):
@@ -298,7 +304,7 @@ class KVControlPolicy:
                             self.client.status, target.ipc_name)
                         if after.get("registered") and after.get("complete_membership", True):
                             self._owned[model_name] = _snapshot_owned(after)
-                elif _has_gpu_status(res, {"stale", "conflict"}):
+                elif _has_gpu_status(res, {"stale", "conflict", "idempotent"}):
                     self.release(model_name, "concurrent external write detected")
                 elif _has_gpu_status(res, {"instance_changed"}):
                     self._forget(model_name)

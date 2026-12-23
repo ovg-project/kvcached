@@ -322,6 +322,7 @@ class KVControlClient:
         *,
         revision: int | Mapping[str, int] | None = None,
         generations: Mapping[str, int] | None = None,
+        allow_idempotent: bool = True,
         **fields: Any,
     ) -> dict[str, Any]:
         """Keep the two ledger calls in one update ordered per instance."""
@@ -329,7 +330,12 @@ class KVControlClient:
             lock = self._publish_locks.setdefault(ipc_name, threading.Lock())
         with lock:
             return self._apply_locked(
-                ipc_name, fields, revision=revision, generations=generations)
+                ipc_name,
+                fields,
+                revision=revision,
+                generations=generations,
+                allow_idempotent=allow_idempotent,
+            )
 
     def _apply_locked(
         self,
@@ -338,6 +344,7 @@ class KVControlClient:
         *,
         revision: int | Mapping[str, int] | None = None,
         generations: Mapping[str, int] | None = None,
+        allow_idempotent: bool = True,
     ) -> dict[str, Any]:
         module = self._control_module()
         if module is None:
@@ -353,6 +360,11 @@ class KVControlClient:
             cas_kwargs["revision"] = revision
         if generations is not None:
             cas_kwargs["generations"] = generations
+
+        cas_conflict_statuses = {"stale", "conflict", "instance_changed"}
+        if not allow_idempotent:
+            cas_conflict_statuses.add("idempotent")
+        ok_gpu_statuses = ("accepted", "idempotent") if allow_idempotent else ("accepted",)
 
         result: dict[str, Any] = {"instance": ipc_name, "available": True}
         outcomes: list[bool] = []
@@ -381,17 +393,20 @@ class KVControlClient:
                 str(g.get("status")) for g in (ctrl_res.get("gpus") or ())
             }
             if ctrl_status == "unavailable" or (
-                revision is not None
-                and ctrl_gpu_statuses & {"stale", "conflict", "instance_changed"}
+                revision is not None and (ctrl_gpu_statuses & cas_conflict_statuses)
             ):
                 result["accepted"] = False
-                result["status"] = ctrl_status
+                result["status"] = (
+                    "unavailable" if ctrl_status == "unavailable" else
+                    "partial" if "accepted" in ctrl_gpu_statuses else
+                    "conflict"
+                )
                 return result
             outcomes.append(bool(ctrl_res.get("accepted")))
             statuses.append(ctrl_status)
             if observed_revs is not None:
                 for g in ctrl_res.get("gpus") or ():
-                    if (g.get("status") in ("accepted", "idempotent")
+                    if (g.get("status") in ok_gpu_statuses
                             and g.get("gpu") and g.get("revision") is not None):
                         observed_revs[g["gpu"]] = int(g["revision"])
                 if observed_revs and (
@@ -426,8 +441,18 @@ class KVControlClient:
                     "error": f"{type(error).__name__}: {error}",
                 }
             result["prefix_cache_retention"] = ret_res
-            outcomes.append(bool(ret_res.get("accepted")))
-            statuses.append(str(ret_res.get("status", "rejected")))
+            ret_gpu_statuses = {
+                str(g.get("status")) for g in (ret_res.get("gpus") or ())
+            }
+            ret_accepted = bool(ret_res.get("accepted")) and not (
+                not allow_idempotent and "idempotent" in ret_gpu_statuses
+            )
+            ret_status = (
+                "conflict" if (not allow_idempotent and "idempotent" in ret_gpu_statuses)
+                else str(ret_res.get("status", "rejected"))
+            )
+            outcomes.append(ret_accepted)
+            statuses.append(ret_status)
 
         accepted = all(outcomes)
         result["accepted"] = accepted
