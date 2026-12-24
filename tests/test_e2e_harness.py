@@ -11,7 +11,7 @@ import types
 import pytest
 from e2e import client as cl
 from e2e.matrix import ENGINES, PROFILES, Case, Group
-from e2e.run import CaseResult, compare_with_native, ipc_name, parse_log
+from e2e.run import CaseResult, apc_prompts_for, compare_with_native, ipc_name, parse_log
 
 VLLM_LOG = """\
 [kvcached][INFO] Successfully patched vllm: nixl_connector_compat, elastic_block_pool, \
@@ -199,6 +199,24 @@ def test_tp_miss_checks_read_only_the_contention_phase(tmp_path):
 
 def test_ipc_name_is_shm_safe():
     assert ipc_name("vllm-qwen05b-kv_c1", "1007") == "e2e_1007_vllm_qwen05b_kv_c1"
+
+
+def test_qwen35_tp2_apc_uses_distinct_excerpts_from_the_shared_document():
+    original = cl.apc_prompts()
+    prefix = cl.long_document(1300, 4242) + "\n\n"
+    prompts = apc_prompts_for(Case("vllm", "qwen35_9b", None, tp=2))
+    assert len(prompts) == len(set(prompts)) == 4
+    for prompt in prompts:
+        assert prompt.startswith(prefix)
+        cue = prompt.splitlines()[-1]
+        assert len(cue.split()) == 8
+        assert prefix.count(cue) == 1
+        assert len(prefix.split(cue)[1].split()) >= 32
+    for layout in ("c1", "c0"):
+        assert apc_prompts_for(Case("vllm", "qwen35_9b", layout, tp=2)) == prompts
+    assert apc_prompts_for(Case("sglang", "qwen35_9b", None, tp=2)) == original
+    assert apc_prompts_for(Case("vllm", "qwen35_9b", None)) == original
+    assert apc_prompts_for(Case("vllm", "qwen05b", None, tp=2)) == original
 
 
 def test_first_divergence():
