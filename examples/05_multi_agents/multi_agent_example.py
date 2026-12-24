@@ -40,18 +40,6 @@ class LangChainAgent:
             model=self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
-            model_kwargs={
-                "extra_body": {
-                    "chat_template": (
-                        "{% for message in messages %}"
-                        "{% if message['role'] == 'system' %}{{ message['content'] }}\n\n{% endif %}"
-                        "{% if message['role'] == 'user' %}### Input:\n{{ message['content'] }}\n\n{% endif %}"
-                        "{% if message['role'] == 'assistant' %}### Response:\n{{ message['content'] }}\n\n{% endif %}"
-                        "{% endfor %}"
-                        "### Response:\n"
-                    )
-                }
-            }
         )
 
 
