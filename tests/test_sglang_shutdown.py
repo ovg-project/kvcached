@@ -97,6 +97,44 @@ def test_only_independent_replicas_split_worker_ipc(monkeypatch, source, dp, att
     assert tp_ipc_util.SOCKET_DIR == directory
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_failed_listener_start_restores_replica_after_cleanup(monkeypatch, deferred):
+    from test_sglang_dsv4_kv_pool_patch import _load_modules
+
+    interfaces, _, _ = _load_modules(monkeypatch)
+    from kvcached import tp_ipc_util, utils
+
+    monkeypatch.delenv("KVCACHED_IPC_NAME", raising=False)
+    monkeypatch.setattr(utils, "DEFAULT_IPC_NAME", "engine")
+    directory = utils.get_tp_socket_dir()
+    monkeypatch.setattr(tp_ipc_util, "SOCKET_DIR", directory)
+    interfaces.independent_replica = lambda: 1
+    interfaces._init_kvcached_impl = Mock()
+    interfaces._shutdown_kvcached_impl = Mock()
+    interfaces.start_worker_listener_thread = Mock(side_effect=[OSError("bind failed"), None])
+    interfaces.stop_worker_listener_threads = Mock(side_effect=[False, True, True] if deferred else [True, True])
+
+    with pytest.raises(OSError, match="bind failed"):
+        interfaces.init_kvcached(device="cuda:0", world_size=2)
+    assert not interfaces._kvcached_initialized
+    if deferred:
+        interfaces._shutdown_kvcached_impl.assert_not_called()
+        assert os.environ["KVCACHED_IPC_NAME"] == utils.DEFAULT_IPC_NAME == "engine_dp1"
+        assert tp_ipc_util.SOCKET_DIR == utils.get_tp_socket_dir("engine_dp1")
+        with pytest.raises(RuntimeError, match="cleanup"):
+            interfaces.init_kvcached(device="cuda:0", world_size=2)
+        assert interfaces.shutdown_kvcached()
+
+    interfaces._shutdown_kvcached_impl.assert_called_once()
+    assert "KVCACHED_IPC_NAME" not in os.environ
+    assert utils.DEFAULT_IPC_NAME == "engine"
+    assert tp_ipc_util.SOCKET_DIR == directory
+    interfaces.init_kvcached(device="cuda:0", world_size=2)
+    assert interfaces.start_worker_listener_thread.call_count == 2
+    assert os.environ["KVCACHED_IPC_NAME"] == "engine_dp1"
+    assert interfaces.shutdown_kvcached()
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("children", [True, False])
 def test_readiness_keeps_native_payload_and_registers_only_owned_children(

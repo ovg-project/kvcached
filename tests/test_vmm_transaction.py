@@ -563,3 +563,89 @@ def test_page_availability_observes_instance_budget(monkeypatch, tmp_path):
     finally:
         del allocator
         native.shutdown_kvcached()
+
+
+@pytest.mark.parametrize("reserved", [0, 1])
+@pytest.mark.parametrize("defer", [False, True])
+def test_worker_growth_recovers_on_ledger_change(reserved, defer):
+    import subprocess
+    import sys
+
+    _compiled_vmm_ops()
+    # Native reserve limits are captured at extension load, not constructor time.
+    env = dict(os.environ, KVCACHED_MIN_RESERVED_PAGES=str(reserved),
+               KVCACHED_MAX_RESERVED_PAGES=str(reserved))
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys, tempfile; from pathlib import Path; import pytest; "
+         "check = runpy.run_path(sys.argv[1])['_check_worker_growth']; "
+         "\nwith tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as mp:\n"
+         "    check(mp, Path(root), int(sys.argv[2]), bool(int(sys.argv[3])))",
+         __file__, str(reserved), str(int(defer))],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check_worker_growth(monkeypatch, tmp_path, reserved, defer):
+    import tempfile
+    from types import SimpleNamespace
+
+    from kvcached import tp_ipc_util as ipc
+    from kvcached.integration.vllm import interfaces
+    from kvcached.kv_cache_manager import KVCacheManager
+    from kvcached.runtime_control import RuntimeControl
+
+    vmm_ops = _compiled_vmm_ops()
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
+    offsets, _ = _create_layout(vmm_ops, False, False)
+    import kvcached.kv_cache_manager as manager_module
+
+    page_size = 2 * 1024 * 1024
+    monkeypatch.setattr(manager_module, "PAGE_SIZE", page_size)
+    monkeypatch.setattr(manager_module, "PAGE_PREALLOC_ENABLED", False)
+    monkeypatch.setattr(manager_module, "CONTIGUOUS_LAYOUT", False)
+    monkeypatch.setattr(manager_module, "DEFAULT_IPC_NAME", "growth-" + uuid.uuid4().hex[:8])
+    monkeypatch.setattr(interfaces, "should_use_worker_ipc", lambda: True)
+    socket_root = tempfile.TemporaryDirectory(prefix="kv-growth-", dir="/tmp")
+    monkeypatch.setattr(ipc, "SOCKET_DIR", socket_root.name)
+    ipc.start_worker_listener_thread(0, device_index=0)
+    manager = None
+    try:
+        manager = KVCacheManager(len(offsets), 1, page_size, 2, defer_physical_release=defer)
+        manager.wait_ready()
+        control = RuntimeControl(manager, worker_ipc=True, can_shrink=True, expected_participants=1)
+        monkeypatch.setattr(manager, "_runtime_control", control, raising=False)
+        clock = [1.0]
+        monkeypatch.setattr(manager_module, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=manager_module.time.time_ns))
+
+        # The scheduler cached two pages, then a competing limit update
+        # landed before prepare. The actual worker must refuse this map.
+        assert manager.available_size() == 2
+        assert vmm_ops.set_instance_budget_limit(0, 1) == "accepted"
+        assert manager.alloc(1) is None
+        assert manager.available_size() == 0
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
+
+        bundle = control.current[0]["page_bundle_bytes"]
+        assert vmm_ops.set_instance_budget_limit(bundle, 2) == "accepted"
+        assert manager.available_size() == 0
+        clock[0] += 0.011
+        assert manager.available_size() == 1
+        blocks = manager.alloc(1)
+        assert blocks == [0]
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == bundle
+        manager.free(blocks)
+        if defer:
+            assert vmm_ops.physical_budget_state()["charged_bytes"] == bundle
+            manager.release_retired_pages_through(manager.capture_physical_release_marker())
+        assert manager.page_allocator.get_num_reserved_pages() == reserved
+        manager.trim()
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        assert ipc.stop_worker_listener_threads()
+        vmm_ops.shutdown_kvcached()
+        socket_root.cleanup()

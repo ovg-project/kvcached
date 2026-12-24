@@ -46,6 +46,7 @@ from kvcached.vmm_ops import (
 logger = get_kvcached_logger()
 
 _kvcached_initialized: bool = False
+_startup_cleanup_pending = False
 _kvcached_device = None
 _async_sched = False
 _contiguous_layout = CONTIGUOUS_LAYOUT
@@ -109,6 +110,9 @@ def init_kvcached(
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _async_sched, _world_size, _pp_rank
     global _contiguous_layout, _defer_physical_release, _restore_replica
+    global _startup_cleanup_pending
+    if _startup_cleanup_pending:
+        raise RuntimeError("Retry shutdown_kvcached() to complete listener cleanup before initialization")
     if _kvcached_initialized:
         if contiguous_layout is not None and contiguous_layout != _contiguous_layout:
             raise KVCachedConfigError("Cannot change KV layout after worker initialization")
@@ -131,6 +135,19 @@ def init_kvcached(
             restore()
         raise
     _restore_replica = restore
+    if world_size > 1:
+        try:
+            start_worker_listener_thread(
+                tp_rank,
+                pp_rank,
+                device_index=resolve_gpu_device_index(device),
+            )
+        except BaseException:
+            # Keep the replica bound until all listeners have drained.
+            _startup_cleanup_pending = True
+            shutdown_kvcached()
+            raise
+
     _contiguous_layout = layout
     _kvcached_initialized = True
     _kvcached_device = device
@@ -139,20 +156,13 @@ def init_kvcached(
     _pp_rank = pp_rank
     _defer_physical_release = defer_physical_release
 
-    if world_size > 1:
-        # start the listener thread for tensor parallel kv cache management
-        start_worker_listener_thread(
-            tp_rank,
-            pp_rank,
-            device_index=resolve_gpu_device_index(device),
-        )
-
 
 def shutdown_kvcached() -> bool:
     """Release KV resources, or return False if an active listener needs a retry."""
     global _kvcached_initialized, _kvcached_device, _async_sched, _contiguous_layout
     global _defer_physical_release, _pipeline_release_barrier, _restore_replica
-    if not _kvcached_initialized:
+    global _startup_cleanup_pending
+    if not _kvcached_initialized and not _startup_cleanup_pending:
         clear_registered_kv_cache_pools(integration="sglang")
         runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
         return True
@@ -167,6 +177,7 @@ def shutdown_kvcached() -> bool:
     clear_registered_kv_cache_pools(integration="sglang")
     runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
     _kvcached_initialized = False
+    _startup_cleanup_pending = False
     _contiguous_layout = CONTIGUOUS_LAYOUT
     _kvcached_device = None
     _async_sched = False
