@@ -79,6 +79,8 @@ MODELS = {
         args={
             "vllm": ("--dtype", "bfloat16", "--max-model-len", "8192", "--max-num-seqs", "32",
                      "--gpu-memory-utilization", "0.8"),
+            "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
+                       "--max-running-requests", "32", "--mem-fraction-static", "0.8"),
         },
     ),
     "qwen35_4b": ModelSpec(
@@ -150,13 +152,21 @@ TP_FLAG = {"vllm": "--tensor-parallel-size", "sglang": "--tp-size"}
 BATCH_FLAG = {"vllm": "--max-num-seqs", "sglang": "--max-running-requests"}
 ELASTIC_BATCH = 128
 FP8_KV = {"vllm": ("--kv-cache-dtype", "fp8"), "sglang": ("--kv-cache-dtype", "fp8_e4m3")}
-# Speculative decoding on vLLM (#773): its --speculative-config for each way
-# of drafting. "ngram" copies its drafts from the request's own text; "draft"
-# runs a second, smaller model, the one DRAFT_MODEL names.
+# Speculative decoding (#773), each way of drafting as each engine takes it.
+# "ngram" copies its drafts from earlier text; "draft" runs a second,
+# smaller model, the one DRAFT_MODEL names. vLLM takes one
+# --speculative-config; SGLang takes flags, here with its own defaults spelled
+# out, so that setup.json records what ran.
 SPEC_DECODE: dict[str, dict[str, Any]] = {
     "ngram": {"method": "ngram", "num_speculative_tokens": 5,
               "prompt_lookup_max": 5, "prompt_lookup_min": 2},
     "draft": {"method": "draft_model", "num_speculative_tokens": 5},
+}
+SGLANG_SPEC_DECODE = {
+    "ngram": ("--speculative-algorithm", "NGRAM", "--speculative-num-steps", "1",
+              "--speculative-eagle-topk", "10", "--speculative-num-draft-tokens", "12"),
+    "draft": ("--speculative-algorithm", "STANDALONE", "--speculative-num-steps", "3",
+              "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4"),
 }
 DRAFT_MODEL = {"draft": "qwen05b"}
 
@@ -203,12 +213,16 @@ class Case:
         return args + self.spec_decode_args()
 
     def spec_decode_args(self) -> tuple[str, ...]:
-        """The flag that turns speculative decoding on, for a case that uses it."""
+        """The flags that turn speculative decoding on, for a case that uses it."""
         if not self.spec_decode:
             return ()
+        draft = MODELS[self.draft].hf_id if self.draft else None
+        if self.engine == "sglang":
+            args = SGLANG_SPEC_DECODE[self.spec_decode]
+            return args + (("--speculative-draft-model-path", draft) if draft else ())
         config = dict(SPEC_DECODE[self.spec_decode])
-        if self.draft:
-            config["model"] = MODELS[self.draft].hf_id
+        if draft:
+            config["model"] = draft
         return ("--speculative-config", json.dumps(config))
 
 
@@ -326,12 +340,14 @@ PROFILES = {
     "smoke": Profile(groups=groups(("vllm", "sglang"), ("qwen05b",), layouts=("c1",))),
     # Run inside the weekly H100 sandbox, next to the performance runs.
     "hopper": Profile(groups=(Group("vllm", "qwen38_27b", layouts=("c1",)),)),
-    # Speculative decoding on vLLM (#773), run by hand. The draft model's KV
+    # Speculative decoding (#773), run by hand. On vLLM the draft model's KV
     # pages are half the size of the target's, and kvcached's non-contiguous
-    # pools need one page size, so that group runs contiguous only.
+    # pools need one page size there, so that group runs contiguous only.
     "spec_decode": Profile(groups=(
         Group("vllm", "qwen15b", spec_decode="ngram"),
-        Group("vllm", "qwen15b", layouts=("c1",), spec_decode="draft"))),
+        Group("vllm", "qwen15b", layouts=("c1",), spec_decode="draft"),
+        Group("sglang", "qwen15b", spec_decode="ngram"),
+        Group("sglang", "qwen15b", spec_decode="draft"))),
     # On pull requests, by /ci run.
     "basic": Profile(
         groups=groups(("vllm", "sglang"), ("qwen05b", "qwen35_4b", "gemma4e2b")),

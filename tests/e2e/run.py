@@ -491,7 +491,7 @@ def check_spec_decode(res: CaseResult, counters: dict[str, int]) -> None:
     drafted, accepted = counters.get("draft_tokens", 0), counters.get("accepted_tokens", 0)
     res.add("spec_decode_active", drafted > 0 and accepted > 0,
             f"{accepted} of {drafted} drafted tokens accepted in {counters.get('drafts', 0)} rounds"
-            if counters else "no speculative decoding counters in the server's /metrics")
+            if counters else "the server reported no speculative decoding counters")
 
 
 def apc_prompts_for(case: Case) -> list[str]:

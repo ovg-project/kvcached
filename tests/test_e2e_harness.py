@@ -69,18 +69,43 @@ def test_case_arguments_for_tp_and_fp8_kv():
 
 def test_speculative_decoding_cases():
     profile = PROFILES["spec_decode"]
-    # Non-contiguous pools refuse the draft model's smaller KV pages.
+    # On vLLM, non-contiguous pools refuse the draft model's smaller KV pages.
     assert [c.name for g in profile.groups for c in g.cases()] == [
         "vllm-qwen15b-kv_c1-ngram", "vllm-qwen15b-kv_c0-ngram", "vllm-qwen15b-native-ngram",
-        "vllm-qwen15b-kv_c1-draft", "vllm-qwen15b-native-draft"]
+        "vllm-qwen15b-kv_c1-draft", "vllm-qwen15b-native-draft",
+        "sglang-qwen15b-kv_c1-ngram", "sglang-qwen15b-kv_c0-ngram", "sglang-qwen15b-native-ngram",
+        "sglang-qwen15b-kv_c1-draft", "sglang-qwen15b-kv_c0-draft", "sglang-qwen15b-native-draft"]
     # The model that drafts is fetched with the group's own.
-    assert [g.models for g in profile.groups] == [("qwen15b",), ("qwen15b", "qwen05b")]
+    assert [g.models for g in profile.groups] == [("qwen15b",), ("qwen15b", "qwen05b")] * 2
     flag, config = profile.groups[1].cases()[0].args()[-2:]
     assert flag == "--speculative-config" and json.loads(config) == {
         "method": "draft_model", "num_speculative_tokens": 5,
         "model": "Qwen/Qwen2.5-0.5B-Instruct"}
+    # SGLang takes flags, and the draft model as one of them.
+    assert profile.groups[3].cases()[0].args()[-10:] == (
+        "--speculative-algorithm", "STANDALONE", "--speculative-num-steps", "3",
+        "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
+        "--speculative-draft-model-path", "Qwen/Qwen2.5-0.5B-Instruct")
     # A case without speculative decoding is started as before.
-    assert Case("vllm", "qwen15b", "c1").args() == MODELS["qwen15b"].args["vllm"]
+    for engine in ("vllm", "sglang"):
+        assert Case(engine, "qwen15b", "c1").args() == MODELS["qwen15b"].args[engine]
+
+
+def test_sglang_spec_decode_counters(monkeypatch):
+    # SGLang reports speculative decoding with each response; the totals are the client's.
+    replies = [
+        {"output_ids": [1], "text": "a", "meta_info": {
+            "prompt_tokens": 5, "cached_tokens": 0, "spec_verify_ct": 4,
+            "spec_num_proposed_drafts": 12, "spec_num_correct_drafts": 7}},
+        {"output_ids": [2], "text": "b", "meta_info": {
+            "prompt_tokens": 5, "cached_tokens": 5, "spec_verify_ct": 2,
+            "spec_num_proposed_drafts": 6, "spec_num_correct_drafts": 0}},
+    ]
+    monkeypatch.setattr(cl, "_post", lambda url, body, timeout: (200, replies.pop(0), 0.1))
+    client = cl.SGLangClient("127.0.0.1", 1)
+    assert client.spec_decode_counters() == {}
+    assert [client.generate("p", 8).token_ids for _ in range(2)] == [[1], [2]]
+    assert client.spec_decode_counters() == {"drafts": 6, "draft_tokens": 18, "accepted_tokens": 7}
 
 
 def test_elastic_pair_with_a_tp_server():

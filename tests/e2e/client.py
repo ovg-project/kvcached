@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -144,7 +145,7 @@ class EngineClient:
         raise NotImplementedError
 
     def spec_decode_counters(self) -> dict[str, int]:
-        """Draft rounds, drafted tokens and accepted tokens since the server started."""
+        """Draft rounds, drafted tokens and accepted tokens of the requests so far."""
         raise NotImplementedError
 
     def run_phase(self, name: str, prompts: list[str], max_tokens: int,
@@ -188,6 +189,15 @@ class VLLMClient(EngineClient):
 
 
 class SGLangClient(EngineClient):
+    # SGLang reports speculative decoding with each response, not as server totals.
+    SPEC_DECODE_FIELDS = {"drafts": "spec_verify_ct", "draft_tokens": "spec_num_proposed_drafts",
+                          "accepted_tokens": "spec_num_correct_drafts"}
+
+    def __init__(self, host: str, port: int, timeout: float = 1800.0) -> None:
+        super().__init__(host, port, timeout)
+        self._spec_decode: dict[str, int] = {}
+        self._spec_decode_lock = threading.Lock()
+
     def generate(self, prompt: str, max_tokens: int, ignore_eos: bool = False) -> Result:
         sp: dict[str, Any] = {"temperature": 0, "max_new_tokens": max_tokens}
         if ignore_eos:
@@ -199,8 +209,16 @@ class SGLangClient(EngineClient):
         if status != 200:
             return Result(status, None, None, None, None, dt, str(j.get("error", j))[:2000])
         mi = j.get("meta_info") or {}
+        with self._spec_decode_lock:
+            for name, key in self.SPEC_DECODE_FIELDS.items():
+                if key in mi:
+                    self._spec_decode[name] = self._spec_decode.get(name, 0) + int(mi[key])
         return Result(status, j.get("output_ids"), j.get("text"), mi.get("prompt_tokens"),
                       mi.get("cached_tokens"), dt)
+
+    def spec_decode_counters(self) -> dict[str, int]:
+        with self._spec_decode_lock:
+            return dict(self._spec_decode)
 
     def reset_prefix_cache(self) -> bool:
         # The scheduler drops finished requests on its next iteration, so a
