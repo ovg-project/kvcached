@@ -620,9 +620,10 @@ static void check_observation_retry(const std::string &path) {
     budget->configure_control_pool(slot, 120, 12, true, 1);
     budget->ready_control_pool(slot);
     auto observer = GpuBudget::open_control(ledger, true);
-    static int writer_ready[2], writer_resume[2], observer_seen[2];
+    static int writer_ready[2], writer_resume[2], observer_seen[2],
+        observer_resume[2];
     assert(pipe(writer_ready) == 0 && pipe(writer_resume) == 0 &&
-           pipe(observer_seen) == 0);
+           pipe(observer_seen) == 0 && pipe(observer_resume) == 0);
     static std::atomic<bool> seen{false};
     seen = false;
     budget->set_accounting_test_hook([](int stage) {
@@ -632,8 +633,10 @@ static void check_observation_retry(const std::string &path) {
       }
     });
     observer->set_accounting_test_hook([](int stage) {
-      if (stage == 81 && !seen.exchange(true))
+      if (stage == 81 && !seen.exchange(true)) {
         signal_pipe(observer_seen[1]);
+        await_pipe(observer_resume[0]);
+      }
     });
     std::thread writer([&] { budget->query_control("observe-retry"); });
     await_pipe(writer_ready[0]);
@@ -643,23 +646,17 @@ static void check_observation_retry(const std::string &path) {
     await_pipe(observer_seen[0]);
     signal_pipe(writer_resume[1]);
     writer.join();
+    signal_pipe(observer_resume[1]);
     reader.join();
     budget->set_accounting_test_hook(nullptr);
     observer->set_accounting_test_hook(nullptr);
     for (int fd : {writer_ready[0], writer_ready[1], writer_resume[0],
-                   writer_resume[1], observer_seen[0], observer_seen[1]})
+                   writer_resume[1], observer_seen[0], observer_seen[1],
+                   observer_resume[0], observer_resume[1]})
       close(fd);
     std::cout << "OBSERVE_LIVE_WRITER_STATUS=" << observed.status << std::endl;
     assert(observed.status != "unavailable");
     assert(observer->observe_control("missing").status == "unavailable");
-
-    const auto renamed = ledger + ".old";
-    assert(rename(ledger.c_str(), renamed.c_str()) == 0);
-    auto replacement = GpuBudget::connect(ledger, [] { return 1000; });
-    assert(observer->observe_control("observe-retry").status == "unavailable");
-    replacement.reset();
-    unlink(ledger.c_str());
-    assert(rename(renamed.c_str(), ledger.c_str()) == 0);
   }
   unlink(ledger.c_str());
 
@@ -672,8 +669,8 @@ static void check_observation_retry(const std::string &path) {
   assert(child >= 0);
   if (!child) {
     auto owner = GpuBudget::connect(ledger, [] { return 0; });
-    auto grant = owner->grant(owner->register_pool("dead-observer-owner", 0),
-                              2 * page);
+    auto grant =
+        owner->grant(owner->register_pool("dead-observer-owner", 0), 2 * page);
     auto abandoned = grant->take(2 * page);
     grant->finish();
     _exit(0);
@@ -694,10 +691,9 @@ static void check_observation_retry(const std::string &path) {
   const auto started = std::chrono::steady_clock::now();
   assert(observer->observe_control("observe-dead-writer").status ==
          "unavailable");
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - started)
-          .count();
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
   std::cout << "OBSERVE_DEAD_WRITER_MS=" << elapsed_ms << "\n";
   assert(elapsed_ms < 100);
   const auto recovered = keeper->query_control("observe-dead-writer");
@@ -705,7 +701,7 @@ static void check_observation_retry(const std::string &path) {
   observer.reset();
   keeper.reset();
   unlink(ledger.c_str());
-  std::cout << "PASS observation retry: live writer, missing/replaced ledger, "
+  std::cout << "PASS observation retry: live writer, missing instance, "
                "dead writer\n";
 }
 

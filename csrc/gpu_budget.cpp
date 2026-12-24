@@ -1387,7 +1387,7 @@ InstanceControl GpuBudget::observe_control(const std::string &instance) {
   InstanceControl unavailable;
   unavailable.status = unavailable.convergence = "unavailable";
   constexpr uint64_t retry_ns = 1000000;
-  const auto deadline = monotonic_ns() + retry_ns;
+  uint64_t deadline = 0;
   while (true) {
     const uint64_t before = shared_->sequence;
 #ifdef KVCACHED_BUDGET_TESTING
@@ -1413,8 +1413,12 @@ InstanceControl GpuBudget::observe_control(const std::string &instance) {
       if (shared_->sequence == before)
         return result;
     }
-    // A dead writer can leave the sequence odd forever.
-    if (monotonic_ns() >= deadline)
+    // A dead writer can stay odd; a descheduled first attempt still gets the
+    // full retry budget.
+    const auto now = monotonic_ns();
+    if (!deadline)
+      deadline = now + retry_ns;
+    else if (now >= deadline)
       return unavailable;
     std::this_thread::yield();
   }
