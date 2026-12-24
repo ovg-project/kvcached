@@ -381,6 +381,23 @@ class Subclass(MHA):
     pass
 
 
+class HybridLinear:
+    """The pool SGLang builds for hybrid linear-attention models."""
+
+    size = 64
+
+    def __init__(self, full_kv_pool: Any) -> None:
+        self.full_kv_pool = full_kv_pool
+
+    @property
+    def kvcached_allocator(self) -> Any:
+        return self.full_kv_pool.kvcached_allocator
+
+
+class QSA(HybridLinear):
+    pass
+
+
 def _pool(cls: type, **attrs: Any) -> Any:
     pool = cls()
     for name, value in attrs.items():
@@ -391,23 +408,45 @@ def _pool(cls: type, **attrs: Any) -> Any:
 @pytest.mark.parametrize("kvcache,size,expected", [
     (MHA(), 64, True),
     (MLA(), 64, True),
+    (HybridLinear(MHA()), 64, True),
+    (HybridLinear(MLA()), 64, True),
     (MHA(), 128, False),  # HiSparse and DCP widen the logical size.
-    (Subclass(), 64, False),  # QSA and other specialized pools.
+    (Subclass(), 64, False),  # Specialized pools.
     (_pool(MLA, use_dsa=True), 64, False),
     (_pool(MHA, allocation_label="SWA"), 64, False),
+    (QSA(MHA()), 64, False),
+    (HybridLinear(Subclass()), 64, False),
+    (HybridLinear(_pool(MHA, size=32)), 64, False),
 ])
 def test_eligibility(kvcache, size, expected):
-    assert native_allocator.native_backing_eligible(size, kvcache, (MHA, MLA)) is expected
+    assert native_allocator.native_backing_eligible(
+        size, kvcache, (MHA, MLA), HybridLinear) is expected
 
 
 def test_blocked_pipeline_keeps_the_elastic_allocator():
     assert not native_allocator.native_backing_eligible(
-        64, MLA(), (MHA, MLA), pipeline_blocker="speculative decoding is enabled")
+        64, MHA(), (MHA, MLA), HybridLinear,
+        pipeline_blocker="speculative decoding is enabled")
 
 
-def test_zero_layer_pool_is_not_eligible():
-    assert not native_allocator.native_backing_eligible(
-        64, _pool(MLA, kvcached_allocator=None), (MHA, MLA))
+@pytest.mark.parametrize("kvcache,expected", [
+    (MHA(), True),
+    (MLA(), True),
+    # The pipeline capacity counts KV pages, not Mamba state slots.
+    (HybridLinear(MHA()), False),
+    (HybridLinear(MLA()), False),
+])
+def test_pipeline_eligibility(kvcache, expected):
+    assert native_allocator.native_backing_eligible(
+        64, kvcache, (MHA, MLA), HybridLinear, pipeline=True) is expected
+
+
+@pytest.mark.parametrize("kvcache", [
+    _pool(MHA, kvcached_allocator=None),
+    HybridLinear(_pool(MHA, kvcached_allocator=None)),  # Pure Mamba.
+])
+def test_zero_layer_pool_is_not_eligible(kvcache):
+    assert not native_allocator.native_backing_eligible(64, kvcache, (MHA, MLA), HybridLinear)
 
 
 @pytest.fixture
