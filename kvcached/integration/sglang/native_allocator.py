@@ -31,23 +31,34 @@ logger = get_kvcached_logger()
 
 
 def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tuple[type, ...],
+                            hybrid_linear_cls: Optional[type], pipeline: bool = False,
                             pipeline_blocker: Optional[str] = None) -> bool:
     """Whether a paged allocator for ``kvcache`` can use native allocation.
 
-    Covers a standalone elastic MHA or MLA pool, on one GPU, under TP or in
-    a pipeline that can take the capacity global rank 0 decides
-    (``pipeline_blocker`` names why one cannot). A pool with zero attention
-    layers has no kvcached allocator. SWA sub-pools carry an allocation
-    label, DSA pools set ``use_dsa``, hybrid-linear, DSV4 and QSA allocators
-    receive composite pools, and HiSparse and DCP widen the logical size past
-    the pool's rows; all of them keep the elastic allocator.
+    Covers an elastic MHA or MLA pool, standalone or as the attention side
+    of a hybrid linear-attention pool, on one GPU or under TP. A pipeline
+    takes MHA and MLA pools when it can take the capacity global rank 0
+    decides (``pipeline_blocker`` names why one cannot); that capacity
+    counts KV pages only, not Mamba state slots, so a hybrid pool in a
+    pipeline keeps the elastic allocator. A pool with zero attention layers
+    has no kvcached allocator. SWA sub-pools carry an allocation label, DSA,
+    DSV4 and QSA build their own pool classes, and HiSparse and DCP widen
+    the logical size past the pool's rows; all of them keep the elastic
+    allocator.
     """
-    return (pipeline_blocker is None
-            and type(kvcache) in attention_pool_classes
-            and getattr(kvcache, "allocation_label", None) is None
-            and getattr(kvcache, "use_dsa", False) is False
+    if pipeline_blocker is not None:
+        return False
+    attention_pool = kvcache
+    if hybrid_linear_cls is not None and type(kvcache) is hybrid_linear_cls:
+        if pipeline:
+            return False
+        attention_pool = getattr(kvcache, "full_kv_pool", None)
+    return (type(attention_pool) in attention_pool_classes
+            and getattr(attention_pool, "allocation_label", None) is None
+            and getattr(attention_pool, "use_dsa", False) is False
             and getattr(kvcache, "kvcached_allocator", None) is not None
-            and getattr(kvcache, "size", None) == size)
+            and getattr(kvcache, "size", None) == size
+            and getattr(attention_pool, "size", None) == size)
 
 
 def _page_ids_tensor(ids: List[int], device: Any) -> Any:

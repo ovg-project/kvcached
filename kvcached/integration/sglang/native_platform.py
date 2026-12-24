@@ -93,6 +93,7 @@ def native_paged_allocator_cls() -> type:
             if cls is not None)
         return native_backing_eligible(
             size, kvcache, attention_pools,
+            getattr(memory_pool_mod, "ElasticHybridLinearKVPool", None), pipeline,
             pipeline_blocker=pipeline_capacity_blocker() if pipeline else None)
 
     mixin: type = NativeBackedPagedAllocatorMixin
