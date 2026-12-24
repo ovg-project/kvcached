@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 from typing import Any, Optional
 
 from sglang.srt.platforms.cuda import CudaSRTPlatform
@@ -68,10 +69,13 @@ def native_paged_allocator_cls() -> type:
     from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
     from kvcached.integration.sglang.native_allocator import (
+        NativeBackedPagedAllocatorMixin,
         build_native_paged_allocator_cls,
         native_backing_eligible,
     )
     from kvcached.integration.sglang.rank_groups import pipeline_stages
+
+    pipeline = pipeline_stages() > 1
 
     def fallback() -> type:
         # ElasticAllocatorPatch rebinds the package name to the elastic
@@ -81,16 +85,35 @@ def native_paged_allocator_cls() -> type:
     def eligible(size: int, kvcache: Any) -> bool:
         import sglang.srt.mem_cache.memory_pool as memory_pool_mod
 
+        from kvcached.integration.sglang.scheduler.pipeline import pipeline_capacity_blocker
+
         return native_backing_eligible(
             size, kvcache, getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
-            pipeline_stages())
+            pipeline_blocker=pipeline_capacity_blocker() if pipeline else None)
 
-    return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible)
+    mixin: type = NativeBackedPagedAllocatorMixin
+    if pipeline:
+        from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+
+        mixin = PipelineNativeAllocatorMixin
+    return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible, mixin)
 
 
 class _NativePagedAllocatorHook:
     def get_paged_allocator_cls(self) -> Optional[type]:
         return native_paged_allocator_cls()
+
+
+def serves_native_allocator() -> bool:
+    """Whether SGLang resolved kvcached's platform in this process.
+
+    The same on every rank of a launch: it depends only on the environment
+    and the SGLang version, not on the pools a rank builds. Reads the
+    resolved platform without resolving it; SGLang has resolved it by the
+    time it builds a KV allocator.
+    """
+    platforms = sys.modules.get("sglang.srt.platforms")
+    return isinstance(getattr(platforms, "_current_platform", None), _NativePagedAllocatorHook)
 
 
 class _PlatformWithoutPagedHook:

@@ -186,9 +186,10 @@ class Fallback:
         self.args = args
 
 
-def make(budget=100, size=16 * PAGE, need_sort=False, eligible=True):
+def make(budget=100, size=16 * PAGE, need_sort=False, eligible=True,
+         mixin=native_allocator.NativeBackedPagedAllocatorMixin):
     cls = native_allocator.build_native_paged_allocator_cls(
-        NativePaged, lambda: Fallback, lambda size, kvcache: eligible)
+        NativePaged, lambda: Fallback, lambda size, kvcache: eligible, mixin)
     pool = Pool(size, budget)
     return cls(size, page_size=PAGE, dtype=None, device="cuda", kvcache=pool,
                need_sort=need_sort), pool.kvcached_allocator
@@ -376,21 +377,25 @@ class Subclass(Standalone):
     pass
 
 
-@pytest.mark.parametrize("kvcache,size,stages,expected", [
-    (Standalone(), 64, 1, True),
-    (Standalone(), 64, 2, False),   # A pipeline keeps the native decode gate.
-    (Standalone(), 128, 1, False),  # HiSparse widens the logical size.
-    (Subclass(), 64, 1, False),     # QSA and other specialized pools.
-    (types.SimpleNamespace(allocation_label="SWA", kvcached_allocator=object(), size=64), 64, 1, False),
+@pytest.mark.parametrize("kvcache,size,expected", [
+    (Standalone(), 64, True),
+    (Standalone(), 128, False),  # HiSparse widens the logical size.
+    (Subclass(), 64, False),     # QSA and other specialized pools.
+    (types.SimpleNamespace(allocation_label="SWA", kvcached_allocator=object(), size=64), 64, False),
 ])
-def test_eligibility(kvcache, size, stages, expected):
-    assert native_allocator.native_backing_eligible(size, kvcache, Standalone, stages) is expected
+def test_eligibility(kvcache, size, expected):
+    assert native_allocator.native_backing_eligible(size, kvcache, Standalone) is expected
+
+
+def test_blocked_pipeline_keeps_the_elastic_allocator():
+    assert not native_allocator.native_backing_eligible(
+        64, Standalone(), Standalone, pipeline_blocker="speculative decoding is enabled")
 
 
 def test_zero_layer_pool_is_not_eligible():
     pool = Standalone()
     pool.kvcached_allocator = None
-    assert not native_allocator.native_backing_eligible(64, pool, Standalone, 1)
+    assert not native_allocator.native_backing_eligible(64, pool, Standalone)
 
 
 @pytest.fixture
@@ -429,6 +434,15 @@ def test_platform_activates_only_for_kvcached_on_sglang_1_0(platform_module, mon
     from kvcached.integration.version_utils import VersionManager
     monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda name: "0.5.23")
     assert platform_module.activate() is None
+
+
+@pytest.mark.parametrize("resolved,expected", [("kvcached", True), ("other", False), (None, False)])
+def test_serves_native_allocator_reads_the_resolved_platform(platform_module, resolved, expected):
+    platforms = sys.modules["sglang.srt.platforms"]
+    instances = {"kvcached": platform_module.KVCachedCudaPlatform(),
+                 "other": sys.modules["sglang.srt.platforms.cuda"].CudaSRTPlatform(), None: None}
+    platforms._current_platform = instances[resolved]  # type: ignore[attr-defined]
+    assert platform_module.serves_native_allocator() is expected
 
 
 def test_platform_extends_rocm_on_hip(platform_module):
@@ -578,3 +592,47 @@ def test_tp_peer_miss_unwinds_the_native_allocator(monkeypatch):
     assert states[0] == states[1]
     assert states[0]["batch"] == ["a"]
     assert gloo.rounds == [[0, 1], [0, 0]]
+
+
+@pytest.mark.parametrize("blocker,votes,expected", [
+    (None, 4, True),
+    ("the native paged allocator is not in use", 0, False),  # every rank kept the elastic one
+])
+def test_pipeline_capacity_needs_every_rank(monkeypatch, blocker, votes, expected):
+    from kvcached.integration.sglang.scheduler import pipeline
+
+    monkeypatch.setattr(pipeline, "_pipeline_capacity_blocker", lambda scheduler: blocker)
+    monkeypatch.setattr(pipeline, "sum_pipeline_counts",
+                        lambda scheduler, local, phase: votes)
+    scheduler = types.SimpleNamespace(ps=types.SimpleNamespace(tp_size=2, pp_size=2, tp_rank=0, pp_rank=1))
+    assert pipeline.select_pipeline_capacity(scheduler) is expected
+
+
+def test_native_pipeline_rank_refuses_to_start_without_agreement(monkeypatch):
+    # Its stages would each report their own GPU's headroom and diverge.
+    from kvcached.integration.sglang.scheduler import pipeline
+
+    monkeypatch.setattr(pipeline, "_pipeline_capacity_blocker", lambda scheduler: None)
+    monkeypatch.setattr(pipeline, "sum_pipeline_counts", lambda scheduler, local, phase: 3)
+    scheduler = types.SimpleNamespace(ps=types.SimpleNamespace(tp_size=2, pp_size=2, tp_rank=0, pp_rank=1))
+    with pytest.raises(RuntimeError, match="cannot take the capacity"):
+        pipeline.select_pipeline_capacity(scheduler)
+
+
+def test_pipeline_capacity_vote_survives_an_unknown_layout(monkeypatch):
+    from kvcached.integration.sglang.scheduler import pipeline
+
+    def broken(scheduler):
+        raise AttributeError("no runtime context")
+
+    votes_cast: List[int] = []
+
+    def cast_vote(scheduler, local, phase):
+        votes_cast.append(local)
+        return local
+
+    monkeypatch.setattr(pipeline, "_pipeline_capacity_blocker", broken)
+    monkeypatch.setattr(pipeline, "sum_pipeline_counts", cast_vote)
+    scheduler = types.SimpleNamespace(ps=types.SimpleNamespace(tp_size=1, pp_size=2, tp_rank=0, pp_rank=0))
+    assert not pipeline.select_pipeline_capacity(scheduler)
+    assert votes_cast == [0]  # the rank still votes, so no peer waits on it
