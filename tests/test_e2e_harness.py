@@ -590,13 +590,22 @@ def _retention_check(tmp_path, ct):
     return setup, log.read_text() if log.exists() else None
 
 
+def _retention_probe(version):
+    from kvcached.integration.sglang.hicache import HICACHE_RANGE
+    from kvcached.integration.version_utils import VersionRange
+
+    return json.dumps([VersionRange(HICACHE_RANGE).contains(version), version, HICACHE_RANGE]).encode()
+
+
 def test_retention_check_is_left_out_outside_hicache_range(tmp_path):
-    # SGLang 1.0.0: kvcached registers no HiCache patch, so there is nothing
+    from kvcached.integration.sglang.hicache import HICACHE_RANGE
+
+    # SGLang 0.5.17: kvcached registers no HiCache patch, so there is nothing
     # to test. The setup passes with the install alone and the log says why.
-    ct = _RetentionContainer((0, b'[false, "1.0.0", ">=0.5.18,<0.5.21.dev0"]\n'))
+    ct = _RetentionContainer((0, _retention_probe("0.5.17")))
     setup, log = _retention_check(tmp_path, ct)
     assert [c.name for c in setup.checks] == ["install_kvcached"] and setup.ok
-    assert log == "Not run: SGLang 1.0.0 is outside HICACHE_RANGE >=0.5.18,<0.5.21.dev0\n"
+    assert log == f"Not run: SGLang 0.5.17 is outside HICACHE_RANGE {HICACHE_RANGE}\n"
     assert ct.ran == ["probe"]
 
 
@@ -607,7 +616,7 @@ def test_retention_check_is_left_out_outside_hicache_range(tmp_path):
     ((1, b"FAILED tests/test_x.py::test_y\n"), False),
 ])
 def test_retention_check_runs_inside_hicache_range(tmp_path, test, ok):
-    ct = _RetentionContainer((0, b'warning\n[true, "0.5.20", ">=0.5.18,<0.5.21.dev0"]\n'), test)
+    ct = _RetentionContainer((0, b"warning\n" + _retention_probe("1.0.0")), test)
     setup, log = _retention_check(tmp_path, ct)
     check = setup.checks[-1]
     assert (check.name, check.ok) == ("unified_hicache_retention", ok)
