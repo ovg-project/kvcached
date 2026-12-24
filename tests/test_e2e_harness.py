@@ -74,9 +74,12 @@ def test_speculative_decoding_cases():
         "vllm-qwen15b-kv_c1-ngram", "vllm-qwen15b-kv_c0-ngram", "vllm-qwen15b-native-ngram",
         "vllm-qwen15b-kv_c1-draft", "vllm-qwen15b-native-draft",
         "sglang-qwen15b-kv_c1-ngram", "sglang-qwen15b-kv_c0-ngram", "sglang-qwen15b-native-ngram",
-        "sglang-qwen15b-kv_c1-draft", "sglang-qwen15b-kv_c0-draft", "sglang-qwen15b-native-draft"]
+        "sglang-qwen15b-kv_c1-draft", "sglang-qwen15b-kv_c0-draft", "sglang-qwen15b-native-draft",
+        "sglang-qwen3_17b-kv_c1-eagle3", "sglang-qwen3_17b-kv_c0-eagle3",
+        "sglang-qwen3_17b-native-eagle3"]
     # The model that drafts is fetched with the group's own.
-    assert [g.models for g in profile.groups] == [("qwen15b",), ("qwen15b", "qwen05b")] * 2
+    assert [g.models for g in profile.groups] == [
+        *[("qwen15b",), ("qwen15b", "qwen05b")] * 2, ("qwen3_17b", "qwen3_17b_eagle3")]
     flag, config = profile.groups[1].cases()[0].args()[-2:]
     assert flag == "--speculative-config" and json.loads(config) == {
         "method": "draft_model", "num_speculative_tokens": 5,
@@ -86,6 +89,12 @@ def test_speculative_decoding_cases():
         "--speculative-algorithm", "STANDALONE", "--speculative-num-steps", "3",
         "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
         "--speculative-draft-model-path", "Qwen/Qwen2.5-0.5B-Instruct")
+    # An EAGLE3 head is a second model too, the one trained for its target.
+    assert profile.groups[4].cases()[0].args()[-12:] == (
+        "--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "3",
+        "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
+        "--json-model-override-args", '{"tie_word_embeddings": false}',
+        "--speculative-draft-model-path", "AngelSlim/Qwen3-1.7B_eagle3")
     # A case without speculative decoding is started as before.
     for engine in ("vllm", "sglang"):
         assert Case(engine, "qwen15b", "c1").args() == MODELS["qwen15b"].args[engine]

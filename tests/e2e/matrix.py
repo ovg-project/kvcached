@@ -83,6 +83,16 @@ MODELS = {
                        "--max-running-requests", "32", "--mem-fraction-static", "0.8"),
         },
     ),
+    # The target of the EAGLE3 cases, and the draft head trained for it, which
+    # is only ever loaded beside its target.
+    "qwen3_17b": ModelSpec(
+        "qwen3_17b", "Qwen/Qwen3-1.7B",
+        args={
+            "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
+                       "--max-running-requests", "32", "--mem-fraction-static", "0.8"),
+        },
+    ),
+    "qwen3_17b_eagle3": ModelSpec("qwen3_17b_eagle3", "AngelSlim/Qwen3-1.7B_eagle3", args={}),
     "qwen35_4b": ModelSpec(
         "qwen35_4b", "Qwen/Qwen3.5-4B",
         args={
@@ -154,7 +164,8 @@ ELASTIC_BATCH = 128
 FP8_KV = {"vllm": ("--kv-cache-dtype", "fp8"), "sglang": ("--kv-cache-dtype", "fp8_e4m3")}
 # Speculative decoding (#773), each way of drafting as each engine takes it.
 # "ngram" copies its drafts from earlier text; "draft" runs a second,
-# smaller model, the one DRAFT_MODEL names. vLLM takes one
+# smaller model; "eagle3" runs a one-layer head that reads the target's hidden
+# states. DRAFT_MODEL names the second model. vLLM takes one
 # --speculative-config; SGLang takes flags, here with its own defaults spelled
 # out, so that setup.json records what ran.
 SPEC_DECODE: dict[str, dict[str, Any]] = {
@@ -167,8 +178,16 @@ SGLANG_SPEC_DECODE = {
               "--speculative-eagle-topk", "10", "--speculative-num-draft-tokens", "12"),
     "draft": ("--speculative-algorithm", "STANDALONE", "--speculative-num-steps", "3",
               "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4"),
+    # SGLang gives a draft whose config ties its word embeddings the target's
+    # embedding as its output layer. This head's config says so, although the
+    # head has a 32,000-token output layer of its own, and then none of its
+    # drafts is accepted. The override reaches both configs: the target loads
+    # the lm_head stored in its checkpoint, which equals its embedding.
+    "eagle3": ("--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "3",
+               "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
+               "--json-model-override-args", '{"tie_word_embeddings": false}'),
 }
-DRAFT_MODEL = {"draft": "qwen05b"}
+DRAFT_MODEL = {"draft": "qwen05b", "eagle3": "qwen3_17b_eagle3"}
 
 
 @dataclass(frozen=True)
@@ -347,7 +366,8 @@ PROFILES = {
         Group("vllm", "qwen15b", spec_decode="ngram"),
         Group("vllm", "qwen15b", layouts=("c1",), spec_decode="draft"),
         Group("sglang", "qwen15b", spec_decode="ngram"),
-        Group("sglang", "qwen15b", spec_decode="draft"))),
+        Group("sglang", "qwen15b", spec_decode="draft"),
+        Group("sglang", "qwen3_17b", spec_decode="eagle3"))),
     # On pull requests, by /ci run.
     "basic": Profile(
         groups=groups(("vllm", "sglang"), ("qwen05b", "qwen35_4b", "gemma4e2b")),
