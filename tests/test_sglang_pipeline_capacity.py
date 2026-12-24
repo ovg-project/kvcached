@@ -138,7 +138,7 @@ def test_a_grow_waits_for_a_clear_in_progress():
 
 
 def test_rank_zero_takes_the_smallest_count_any_rank_reached(monkeypatch):
-    import kvcached.tp_ipc_util as tp_ipc_util
+    tp_ipc_util = _import_tp_ipc_util(monkeypatch)
     sent: List[Any] = []
 
     def request_workers(targets, message):
