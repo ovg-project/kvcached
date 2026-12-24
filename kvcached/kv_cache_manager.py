@@ -1826,21 +1826,30 @@ class KVCacheManager:
                                                       self.block_mem_size)
         if need_blocks <= 0 or blocks_per_page <= 0:
             return 0
-        reusable = self.num_avail_blocks + len(self.reserved_blocks)
         layout = getattr(self, "_cross_page", None)
         if layout is not None:
             reserves = max(0, self.page_allocator.get_num_reserved_pages()
                            - getattr(self, "_priority_reserve_debt", 0)) if include_reserves else 0
             return layout.demand(self, need_blocks, reserves)
+        missing = need_blocks - self._backed_blocks(include_reserves)
+        return -(-missing // blocks_per_page) if missing > 0 else 0
+
+    @synchronized
+    def backed_blocks(self) -> int:
+        """Free blocks that need no new physical grant, for uniform pages."""
+        return self._backed_blocks(not self.in_shrink)
+
+    def _backed_blocks(self, include_reserves: bool) -> int:
+        reusable = self.num_avail_blocks + len(self.reserved_blocks)
         for page_id in self._unreusable_page_ids():
             page = self.avail_pages.get(page_id)
             if page is not None:
                 reusable -= page.num_free_blocks()
-        reserved = max(0, self.page_allocator.get_num_reserved_pages()
-                       - getattr(self, "_priority_reserve_debt", 0))
-        held = reusable + (reserved * blocks_per_page if include_reserves else 0)
-        missing = need_blocks - held
-        return -(-missing // blocks_per_page) if missing > 0 else 0
+        if include_reserves:
+            reserved = max(0, self.page_allocator.get_num_reserved_pages()
+                           - getattr(self, "_priority_reserve_debt", 0))
+            reusable += reserved * InternalPage.get_num_blocks(self.page_size, self.block_mem_size)
+        return reusable
 
     @synchronized
     def dense_demand_pages(self, missing: int) -> int:
@@ -1859,15 +1868,17 @@ class KVCacheManager:
         control = getattr(self, "_runtime_control", None)
         return control if control is not None and control.worker_ipc else None
 
-    def post_demand(self, pages: int) -> None:
+    def post_demand(self, pages: int, *, extra_bytes: int = 0) -> None:
         """Post the instance's demand on each of its GPUs; 0 clears it.
 
         Writes only when the level changes. When workers map the pages (TP or
         PP > 1), the level goes to each worker's ledger in that ledger's page
-        size, which differs between pipeline stages.
+        size, which differs between pipeline stages. A sibling pool's growth
+        is already in bytes and must not be rounded to this pool's page size.
         """
         pages = max(0, int(pages))
-        if pages == getattr(self, "_posted_demand_pages", 0):
+        extra_bytes = max(0, int(extra_bytes))
+        if (pages, extra_bytes) == getattr(self, "_posted_demand", (0, 0)):
             return
         if self.world_size > 1 or getattr(self, "_uses_worker_ipc", False):
             control = self._worker_control()
@@ -1878,13 +1889,13 @@ class KVCacheManager:
             for source, state in zip(control.sources, control.poll()):
                 _C.publish_instance_demand(source["gpu"], source["instance"],
                                            source["generation"],
-                                           pages * state["page_bundle_bytes"])
+                                           pages * state["page_bundle_bytes"] + extra_bytes)
         else:
             from kvcached.vmm_ops import set_kv_demand
 
-            set_kv_demand(pages * self._memory_limit_page_bundle_bytes(),
+            set_kv_demand(pages * self._memory_limit_page_bundle_bytes() + extra_bytes,
                           self.group_id)
-        self._posted_demand_pages = pages
+        self._posted_demand = (pages, extra_bytes)
 
     _RECLAIM_TIERS = ("empty", "cache", "running")
 
@@ -2496,6 +2507,17 @@ class KVCacheManager:
         """A sibling pool changed the driver headroom during this admission."""
         self._avail_physical_pages_cache = None
 
+    @synchronized
+    def physical_headroom_bytes(self) -> int:
+        """Preserve the byte remainder when sibling pools grow in different units."""
+        if not hasattr(self, "_avail_physical_bytes"):
+            # A cached page count has lost its remainder. From here on, keep
+            # both units from the same native query, as for dense backing.
+            self._avail_physical_pages_cache = None
+            self._avail_physical_bytes = 0
+        self._get_cached_avail_physical_pages()
+        return max(0, self._avail_physical_bytes)
+
     def _get_cached_avail_physical_pages(self) -> int:
         """Return get_avail_physical_pages(), TTL-cached for available_size().
 
@@ -2531,6 +2553,8 @@ class KVCacheManager:
             if refresh:
                 growth.last_poll = now
             elif growth.missed_at > growth.last_poll:
+                if hasattr(self, "_avail_physical_bytes"):
+                    self._avail_physical_bytes = 0
                 return 0
         if (not refresh and cached is not None
                 and now - self._avail_physical_pages_ts < _AVAIL_PHYSICAL_PAGES_TTL_S):
@@ -2546,11 +2570,17 @@ class KVCacheManager:
         # Do not issue a driver query while a worker cannot grant one page.
         room = min((s["available_bytes"] // s["page_bundle_bytes"]
                     for s in states if s["page_bundle_bytes"]), default=None)
-        if getattr(self, "_block_backing", None) is None:
-            result: int = 0 if room == 0 else self.page_allocator.get_avail_physical_pages()
-        else:
+        if getattr(self, "_block_backing", None) is not None:
             self._avail_physical_bytes = self.page_allocator.get_avail_physical_bytes()
             result = max(0, self._avail_physical_bytes) // self._memory_limit_page_bundle_bytes()
+        elif hasattr(self, "_avail_physical_bytes"):
+            # A sibling pool can use a remainder smaller than this pool's page.
+            byte_room = min((s["available_bytes"] for s in states if s["page_bundle_bytes"]), default=None)
+            available = 0 if byte_room == 0 else self.page_allocator.get_avail_physical_bytes()
+            self._avail_physical_bytes = available if byte_room is None else min(available, byte_room)
+            result = max(0, self._avail_physical_bytes) // self._memory_limit_page_bundle_bytes()
+        else:
+            result = 0 if room == 0 else self.page_allocator.get_avail_physical_pages()
         if room is not None:
             result = min(result, room)
         self._avail_physical_pages_cache = result

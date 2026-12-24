@@ -92,6 +92,31 @@ def _manager(module: Any, *, world_size: int = 1, worker_ipc: bool = False) -> A
     return manager
 
 
+def test_shared_headroom_respects_worker_limits_after_miss(manager_module, monkeypatch):
+    module, _ = manager_module
+    manager = _manager(module, world_size=2)
+    growth = manager._worker_growth = module._WorkerGrowth()
+    clock = [1.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    poll = mock.Mock(return_value=_WorkerControl().poll())
+    manager._runtime_control = types.SimpleNamespace(worker_ipc=True, poll=poll)
+    driver = manager.page_allocator.get_avail_physical_bytes = mock.Mock(return_value=160)
+    assert manager.physical_headroom_bytes() == 123
+
+    growth.missed_at = clock[0]
+    poll.return_value = ({"available_bytes": 12, "page_bundle_bytes": 16},)
+    assert manager.physical_headroom_bytes() == 12
+    poll.assert_called_with(force=True)
+    # A second miss inside the poll interval invalidates the byte estimate too.
+    clock[0] += module._MISSED_GROWTH_POLL_S / 2
+    growth.missed_at = clock[0]
+    assert manager.physical_headroom_bytes() == 0
+    clock[0] += module._MISSED_GROWTH_POLL_S
+    poll.return_value = ({"available_bytes": 0, "page_bundle_bytes": 16},)
+    assert manager.physical_headroom_bytes() == 0
+    assert driver.call_count == 2
+
+
 def test_demand_counts_only_new_pages(manager_module):
     module, _ = manager_module
     manager = _manager(module)
@@ -135,6 +160,16 @@ def test_demand_is_written_only_when_the_level_changes(manager_module):
     assert demand.call_args_list == [mock.call(32, 0), mock.call(0, 0)]
 
 
+def test_sibling_demand_is_exact_and_clears_independently(manager_module):
+    module, demand = manager_module
+    manager = _manager(module)
+    manager.post_demand(2, extra_bytes=12)
+    manager.post_demand(2, extra_bytes=12)
+    manager.post_demand(2)
+    manager.post_demand(0)
+    assert demand.call_args_list == [mock.call(44, 0), mock.call(32, 0), mock.call(0, 0)]
+
+
 @pytest.fixture
 def native(monkeypatch):
     import kvcached
@@ -155,6 +190,10 @@ def test_worker_ledgers_get_the_demand_in_their_page_size(
     manager.post_demand(2)
     assert native.publish_instance_demand.call_args_list == [
         mock.call("gpu0", "model", 7, 32), mock.call("gpu1", "model", 8, 48)]
+    native.publish_instance_demand.reset_mock()
+    manager.post_demand(2, extra_bytes=12)
+    assert native.publish_instance_demand.call_args_list == [
+        mock.call("gpu0", "model", 7, 44), mock.call("gpu1", "model", 8, 60)]
     assert not demand.called
 
 
