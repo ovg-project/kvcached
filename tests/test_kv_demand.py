@@ -323,6 +323,46 @@ class _DemandManager:
         self.posted.append(pages)
 
 
+def test_waiting_prompt_observes_limit_raise_before_admission(vllm_patches):
+    # One page is already mapped for the null block. A whole-prompt check
+    # fails before get_new_blocks(), and this queue never becomes idle.
+    module = types.SimpleNamespace(BlockPool=object, KVCacheBlock=object)
+    assert vllm_patches.ElasticBlockPoolPatch().inject_elastic_block_pool(module)
+    pool = object.__new__(module.ElasticBlockPool)
+    pool.enable_prefix_cache = True
+    pool._evictable_blocks = {}
+    pool._dense_blocks = None
+
+    class Manager(_DemandManager):
+        visible = target = 112
+
+        def apply_resize_target(self):
+            self.visible = self.target
+
+        def available_size(self):
+            return self.visible
+
+    manager = pool.kv_cache_manager = Manager()
+
+    class Scheduler:
+        kv_cache_manager = types.SimpleNamespace(block_pool=pool)
+
+        def schedule(self):
+            if pool.get_num_free_blocks() < 220:
+                return None
+            return "admitted"
+
+    assert vllm_patches.SchedulerDemandPatch().patch_schedule(
+        types.SimpleNamespace(Scheduler=Scheduler))
+    scheduler = Scheduler()
+    assert scheduler.schedule() is None
+    manager.target = 226
+    assert pool.get_num_free_blocks() == 112  # a stats read must not resize
+    assert scheduler.schedule() == "admitted"
+    manager.target = 112
+    assert scheduler.schedule() is None
+
+
 def _sglang_scheduler(evictable_tokens: int = 0):
     manager = _DemandManager()
     scheduler = types.SimpleNamespace(
