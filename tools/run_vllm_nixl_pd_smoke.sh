@@ -248,6 +248,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# kvcached backs KV pages only with free memory above its margin
+# (KVCACHED_GPU_UTILIZATION). When that is not enough, a kvcached server either
+# fails at startup, while it creates its KV tensors, with a capacity_exhausted
+# error, or creates them and then waits for capacity to back its first KV page
+# without becoming ready. wait_for_server() names that cause in both cases.
+#
+# True while a server is still waiting: the last capacity line in its log is
+# the wait, which kvcached repeats every 10 seconds, and not the reservation
+# that ends it.
+kv_capacity_wait_pending() {
+  grep -a -E "Waiting for physical KV capacity|Reserved null block after waiting for physical KV capacity" "$1" 2>/dev/null \
+    | tail -n 1 \
+    | grep -F "Waiting for physical KV capacity" >/dev/null 2>&1
+}
+
 wait_for_server() {
   local port="$1"
   local name="$2"
@@ -260,9 +275,18 @@ wait_for_server() {
       if grep -F "registers or exports GPU memory" "${log_file}" >/dev/null 2>&1; then
         die "${name}: kvcached refused a connector that registers GPU KV memory; run with KV_BUFFER_DEVICE=cpu"
       fi
+      if grep -F "capacity_exhausted: no headroom for KV zero page" "${log_file}" >/dev/null 2>&1; then
+        die "${name}: kvcached found no GPU memory it may use for its KV cache (capacity_exhausted); free memory on the GPU and rerun"
+      fi
+      if kv_capacity_wait_pending "${log_file}"; then
+        die "${name}: exited while kvcached was waiting for GPU memory it may use for its KV cache; free memory on the GPU and rerun"
+      fi
       die "${name} process exited before becoming ready"
     fi
     if [[ "${SECONDS}" -gt "${deadline}" ]]; then
+      if kv_capacity_wait_pending "${log_file}"; then
+        die "${name}: not ready after ${REQUEST_TIMEOUT}s, and kvcached is waiting for GPU memory it may use for its KV cache; free memory on the GPU and rerun. log: ${log_file}"
+      fi
       die "Timed out waiting for ${name}; log: ${log_file}"
     fi
     sleep 2
