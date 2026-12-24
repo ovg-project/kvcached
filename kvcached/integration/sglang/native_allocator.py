@@ -10,7 +10,7 @@ and only frees read IDs back.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from kvcached.integration.sglang.patches import (
     _SGLANG_BATCH_ALLOCATION,
@@ -30,21 +30,22 @@ if TYPE_CHECKING:
 logger = get_kvcached_logger()
 
 
-def native_backing_eligible(size: int, kvcache: Any, standalone_pool_cls: Optional[type],
+def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tuple[type, ...],
                             pipeline_blocker: Optional[str] = None) -> bool:
     """Whether a paged allocator for ``kvcache`` can use native allocation.
 
-    Covers a standalone elastic MHA pool, on one GPU, under TP or in a
-    pipeline that can take the capacity global rank 0 decides
-    (``pipeline_blocker`` names why one cannot). SWA sub-pools carry an
-    allocation label, hybrid-linear and DSV4 allocators receive composite
-    pools, and HiSparse widens the logical size past the pool's rows; all of
-    them keep the elastic allocator.
+    Covers a standalone elastic MHA or MLA pool, on one GPU, under TP or in
+    a pipeline that can take the capacity global rank 0 decides
+    (``pipeline_blocker`` names why one cannot). A pool with zero attention
+    layers has no kvcached allocator. SWA sub-pools carry an allocation
+    label, DSA pools set ``use_dsa``, hybrid-linear, DSV4 and QSA allocators
+    receive composite pools, and HiSparse and DCP widen the logical size past
+    the pool's rows; all of them keep the elastic allocator.
     """
     return (pipeline_blocker is None
-            and standalone_pool_cls is not None
-            and type(kvcache) is standalone_pool_cls
+            and type(kvcache) in attention_pool_classes
             and getattr(kvcache, "allocation_label", None) is None
+            and getattr(kvcache, "use_dsa", False) is False
             and getattr(kvcache, "kvcached_allocator", None) is not None
             and getattr(kvcache, "size", None) == size)
 

@@ -367,35 +367,47 @@ def test_ineligible_pool_keeps_the_elastic_allocator():
     assert allocator.args[0] == 16 * PAGE
 
 
-class Standalone:
+class MHA:
     allocation_label = None
     kvcached_allocator = object()
     size = 64
 
 
-class Subclass(Standalone):
+class MLA(MHA):
+    use_dsa = False
+
+
+class Subclass(MHA):
     pass
 
 
+def _pool(cls: type, **attrs: Any) -> Any:
+    pool = cls()
+    for name, value in attrs.items():
+        setattr(pool, name, value)
+    return pool
+
+
 @pytest.mark.parametrize("kvcache,size,expected", [
-    (Standalone(), 64, True),
-    (Standalone(), 128, False),  # HiSparse widens the logical size.
-    (Subclass(), 64, False),     # QSA and other specialized pools.
-    (types.SimpleNamespace(allocation_label="SWA", kvcached_allocator=object(), size=64), 64, False),
+    (MHA(), 64, True),
+    (MLA(), 64, True),
+    (MHA(), 128, False),  # HiSparse and DCP widen the logical size.
+    (Subclass(), 64, False),  # QSA and other specialized pools.
+    (_pool(MLA, use_dsa=True), 64, False),
+    (_pool(MHA, allocation_label="SWA"), 64, False),
 ])
 def test_eligibility(kvcache, size, expected):
-    assert native_allocator.native_backing_eligible(size, kvcache, Standalone) is expected
+    assert native_allocator.native_backing_eligible(size, kvcache, (MHA, MLA)) is expected
 
 
 def test_blocked_pipeline_keeps_the_elastic_allocator():
     assert not native_allocator.native_backing_eligible(
-        64, Standalone(), Standalone, pipeline_blocker="speculative decoding is enabled")
+        64, MLA(), (MHA, MLA), pipeline_blocker="speculative decoding is enabled")
 
 
 def test_zero_layer_pool_is_not_eligible():
-    pool = Standalone()
-    pool.kvcached_allocator = None
-    assert not native_allocator.native_backing_eligible(64, pool, Standalone)
+    assert not native_allocator.native_backing_eligible(
+        64, _pool(MLA, kvcached_allocator=None), (MHA, MLA))
 
 
 @pytest.fixture

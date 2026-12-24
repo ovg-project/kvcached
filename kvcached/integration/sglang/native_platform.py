@@ -87,8 +87,12 @@ def native_paged_allocator_cls() -> type:
 
         from kvcached.integration.sglang.scheduler.pipeline import pipeline_capacity_blocker
 
+        attention_pools = tuple(
+            cls for cls in (getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
+                            getattr(memory_pool_mod, "ElasticMLATokenToKVPool", None))
+            if cls is not None)
         return native_backing_eligible(
-            size, kvcache, getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
+            size, kvcache, attention_pools,
             pipeline_blocker=pipeline_capacity_blocker() if pipeline else None)
 
     mixin: type = NativeBackedPagedAllocatorMixin

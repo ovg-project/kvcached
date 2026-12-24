@@ -135,8 +135,8 @@ def _pipeline_capacity_blocker(scheduler) -> str | None:
     """First reason this rank cannot take the capacity global rank 0 decides."""
     from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
 
-    # The native allocator falls back to the elastic one for any pool but a
-    # standalone MHA pool, so its presence covers the pool layout too.
+    # The native allocator falls back to the elastic one for any pool it does
+    # not cover, so its presence covers the pool layout too.
     if not isinstance(getattr(scheduler, "token_to_kv_pool_allocator", None),
                       PipelineNativeAllocatorMixin):
         return pipeline_capacity_blocker() or "the native paged allocator is not in use"
@@ -153,8 +153,8 @@ def _serves_native_allocator() -> bool:
 def select_pipeline_capacity(scheduler) -> bool:
     """Whether every rank takes the capacity global rank 0 decides.
 
-    Only where every TP and PP rank runs the native allocator over a
-    standalone MHA pool in the plain PP loop. Every rank of a launch on
+    Only where every TP and PP rank runs the native allocator in the plain
+    PP loop. Every rank of a launch on
     kvcached's platform votes, so the ranks agree on the mode itself. A
     rank that runs the native allocator without that agreement refuses to
     start: its stages would each report their own GPU's headroom.
