@@ -256,6 +256,9 @@ struct GpuBudget::Locked {
       // writer.
       value.shared_->sequence = (value.shared_->sequence + 1) | 1;
       publishing = true;
+#ifdef KVCACHED_BUDGET_TESTING
+      value.accounting_test_hook(80);
+#endif
     }
   }
   ~Locked() {
@@ -1383,28 +1386,38 @@ InstanceControl GpuBudget::observe_control(const std::string &instance) {
   check_owner();
   InstanceControl unavailable;
   unavailable.status = unavailable.convergence = "unavailable";
-  const uint64_t before = shared_->sequence;
-  if (before & 1)
-    return unavailable;
-  // Bounded, atomic copy: never wait for a writer. The sequence rejects slot
-  // reuse or interleaved revisions; all copied words remain race-free.
-  auto snapshot = std::make_unique<Shared>(*shared_);
-  InstanceControl result = unavailable;
-  for (size_t i = 0; i < kInstances; ++i) {
-    if (snapshot->instances[i].valid &&
-        instance == snapshot->instances[i].name_string()) {
-      result = control_state_locked(i, SIZE_MAX, snapshot.get());
-      break;
+  constexpr uint64_t retry_ns = 1000000;
+  const auto deadline = monotonic_ns() + retry_ns;
+  while (true) {
+    const uint64_t before = shared_->sequence;
+#ifdef KVCACHED_BUDGET_TESTING
+    accounting_test_hook(81);
+#endif
+    if (!(before & 1)) {
+      // Bounded, atomic copy: never wait for a writer. The sequence rejects
+      // slot reuse or interleaved revisions; copied words remain race-free.
+      auto snapshot = std::make_unique<Shared>(*shared_);
+      InstanceControl result = unavailable;
+      for (size_t i = 0; i < kInstances; ++i) {
+        if (snapshot->instances[i].valid &&
+            instance == snapshot->instances[i].name_string()) {
+          result = control_state_locked(i, SIZE_MAX, snapshot.get());
+          break;
+        }
+      }
+      struct stat held{}, current{};
+      if (fstat(fd_, &held) < 0 || lstat(path_.c_str(), &current) < 0 ||
+          held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
+          !S_ISREG(current.st_mode))
+        return unavailable;
+      if (shared_->sequence == before)
+        return result;
     }
+    // A dead writer can leave the sequence odd forever.
+    if (monotonic_ns() >= deadline)
+      return unavailable;
+    std::this_thread::yield();
   }
-  struct stat held{}, current{};
-  if (fstat(fd_, &held) < 0 || lstat(path_.c_str(), &current) < 0 ||
-      held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
-      !S_ISREG(current.st_mode))
-    return unavailable;
-  if (shared_->sequence != before)
-    return unavailable;
-  return result;
 }
 
 InstanceControl GpuBudget::control_state(size_t slot) {

@@ -612,12 +612,110 @@ static void check_startup_grants(const std::string &path) {
   assert(state.charged_bytes == 16 * mib && room() == 80 * mib);
 }
 
+static void check_observation_retry(const std::string &path) {
+  const auto ledger = path + ".observe-retry";
+  {
+    auto budget = GpuBudget::connect(ledger, [] { return 1000; });
+    const auto slot = budget->register_pool("observe-retry", 0);
+    budget->configure_control_pool(slot, 120, 12, true, 1);
+    budget->ready_control_pool(slot);
+    auto observer = GpuBudget::open_control(ledger, true);
+    static int writer_ready[2], writer_resume[2], observer_seen[2];
+    assert(pipe(writer_ready) == 0 && pipe(writer_resume) == 0 &&
+           pipe(observer_seen) == 0);
+    static std::atomic<bool> seen{false};
+    seen = false;
+    budget->set_accounting_test_hook([](int stage) {
+      if (stage == 80) {
+        signal_pipe(writer_ready[1]);
+        await_pipe(writer_resume[0]);
+      }
+    });
+    observer->set_accounting_test_hook([](int stage) {
+      if (stage == 81 && !seen.exchange(true))
+        signal_pipe(observer_seen[1]);
+    });
+    std::thread writer([&] { budget->query_control("observe-retry"); });
+    await_pipe(writer_ready[0]);
+    InstanceControl observed;
+    std::thread reader(
+        [&] { observed = observer->observe_control("observe-retry"); });
+    await_pipe(observer_seen[0]);
+    signal_pipe(writer_resume[1]);
+    writer.join();
+    reader.join();
+    budget->set_accounting_test_hook(nullptr);
+    observer->set_accounting_test_hook(nullptr);
+    for (int fd : {writer_ready[0], writer_ready[1], writer_resume[0],
+                   writer_resume[1], observer_seen[0], observer_seen[1]})
+      close(fd);
+    std::cout << "OBSERVE_LIVE_WRITER_STATUS=" << observed.status << std::endl;
+    assert(observed.status != "unavailable");
+    assert(observer->observe_control("missing").status == "unavailable");
+
+    const auto renamed = ledger + ".old";
+    assert(rename(ledger.c_str(), renamed.c_str()) == 0);
+    auto replacement = GpuBudget::connect(ledger, [] { return 1000; });
+    assert(observer->observe_control("observe-retry").status == "unavailable");
+    replacement.reset();
+    unlink(ledger.c_str());
+    assert(rename(renamed.c_str(), ledger.c_str()) == 0);
+  }
+  unlink(ledger.c_str());
+
+  auto keeper = GpuBudget::connect(ledger, [] { return 8 * page; });
+  const auto slot = keeper->register_pool("observe-dead-writer", 0);
+  keeper->configure_control_pool(slot, 120, 12, true, 1);
+  keeper->ready_control_pool(slot);
+  auto observer = GpuBudget::open_control(ledger, true);
+  auto child = fork();
+  assert(child >= 0);
+  if (!child) {
+    auto owner = GpuBudget::connect(ledger, [] { return 0; });
+    auto grant = owner->grant(owner->register_pool("dead-observer-owner", 0),
+                              2 * page);
+    auto abandoned = grant->take(2 * page);
+    grant->finish();
+    _exit(0);
+  }
+  child_ok(child);
+  child = fork();
+  assert(child >= 0);
+  if (!child) {
+    auto reaper = GpuBudget::connect(ledger, [] { return 0; });
+    reaper->set_accounting_test_hook([](int stage) {
+      if (stage == 60)
+        _exit(0);
+    });
+    reaper->register_pool("interrupted-observer-write", 0);
+    _exit(2);
+  }
+  child_ok(child);
+  const auto started = std::chrono::steady_clock::now();
+  assert(observer->observe_control("observe-dead-writer").status ==
+         "unavailable");
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - started)
+          .count();
+  std::cout << "OBSERVE_DEAD_WRITER_MS=" << elapsed_ms << "\n";
+  assert(elapsed_ms < 100);
+  const auto recovered = keeper->query_control("observe-dead-writer");
+  assert(recovered.registered_participants == 1);
+  observer.reset();
+  keeper.reset();
+  unlink(ledger.c_str());
+  std::cout << "PASS observation retry: live writer, missing/replaced ledger, "
+               "dead writer\n";
+}
+
 int main() {
   const char *temp = std::getenv("TMPDIR");
   std::string dir =
       std::string(temp ? temp : "/tmp") + "/kvcached-budget-test-XXXXXX";
   assert(mkdtemp(dir.data()));
   const std::string path = dir + "/budget";
+  check_observation_retry(path);
   check_startup_grants(path);
   {
     auto budget = GpuBudget::connect(path, [] { return 6 * page; });
