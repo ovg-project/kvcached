@@ -379,10 +379,16 @@ def server_env(case: Case, ipc: str) -> dict[str, str]:
 
 def case_setup(case: Case) -> dict[str, Any]:
     model = MODELS[case.model]
-    return {"engine": case.engine, "model": case.model, "hf_id": model.hf_id,
-            "layout": case.layout, "tp": case.tp,
-            "kv_cache_dtype": FP8_KV[case.engine][1] if case.fp8_kv else None,
-            "model_args": list(model.args[case.engine])}
+    setup: dict[str, Any] = {
+        "engine": case.engine, "model": case.model, "hf_id": model.hf_id,
+        "layout": case.layout, "tp": case.tp,
+        "kv_cache_dtype": FP8_KV[case.engine][1] if case.fp8_kv else None,
+        "model_args": list(model.args[case.engine])}
+    if case.spec_decode:
+        setup["spec_decode"] = case.spec_decode
+    if case.draft:
+        setup["draft_hf_id"] = MODELS[case.draft].hf_id
+    return setup
 
 
 def launch(ct: Container, case: Case, run_id: str, port: int,
@@ -399,8 +405,9 @@ def launch(ct: Container, case: Case, run_id: str, port: int,
     cmd = " ".join(f"{k}={v}" for k, v in env.items()) + " " + shlex.join(argv)
     (case_dir / "cmd.txt").write_text(cmd + "\n")
     setup = case_setup(case)
+    # extra_args are the flags the case adds to its model's, as the report shows them.
     setup.update(env={k: v for k, v in env.items() if k != "KVCACHED_IPC_NAME"},
-                 extra_args=list(extra_args), cmd=cmd)
+                 extra_args=[*case.spec_decode_args(), *extra_args], cmd=cmd)
     pid = ct.start_server(case.name, env, argv)
     return Server(case, ipc, pid, cl.make_client(case.engine, "127.0.0.1", port), setup)
 
@@ -467,6 +474,23 @@ CHECKS = {
                             "give the same greedy tokens as native",
     "apc_<n>_cached_tokens_equal": "every request reports the same cached_tokens as native",
 }
+# What a speculative decoding case checks on top; setup.json lists these when
+# the run has such a case.
+SPEC_DECODE_CHECKS = {
+    "spec_decode_active": "the server drafted tokens and accepted some of them",
+    "spec_decode_acceptance": "the share of its drafted tokens that the server accepted is at "
+                              "least half of native's",
+}
+
+
+def check_spec_decode(res: CaseResult, counters: dict[str, int]) -> None:
+    """A speculative decoding case must have speculated: its tokens match
+    native's just as well when the server never drafts."""
+    res.log["spec_decode_counters"] = counters
+    drafted, accepted = counters.get("draft_tokens", 0), counters.get("accepted_tokens", 0)
+    res.add("spec_decode_active", drafted > 0 and accepted > 0,
+            f"{accepted} of {drafted} drafted tokens accepted in {counters.get('drafts', 0)} rounds"
+            if counters else "no speculative decoding counters in the server's /metrics")
 
 
 def apc_prompts_for(case: Case) -> list[str]:
@@ -496,6 +520,8 @@ def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: 
         for name, phase in res.phases.items():
             res.add(f"{name}_ok", phase.all_ok,
                     "; ".join(f"{r.status} {r.error}" for r in phase.results if not r.ok)[:500])
+        if case.spec_decode:
+            check_spec_decode(res, client.spec_decode_counters())
         # Warm rounds are compared with the native engine's warm rounds, not
         # with the cold round: SGLang on L4 already differs there natively.
         res.add("server_alive_after_load", ct.alive(pid))
@@ -528,7 +554,26 @@ def compare_with_native(kv: CaseResult, native: CaseResult) -> list[Check]:
             cb = [r.cached_tokens for r in b.results]
             checks.append(Check(f"{phase}_cached_tokens_equal", ca == cb,
                                 f"kvcached {ca} vs native {cb}"))
+    if "spec_decode_counters" in kv.log:
+        checks.append(compare_acceptance(kv.log["spec_decode_counters"],
+                                         native.log.get("spec_decode_counters", {})))
     return checks
+
+
+def compare_acceptance(kv: dict[str, int], native: dict[str, int]) -> Check:
+    """Greedy output is the target model's whatever was drafted, so the tokens
+    cannot show drafts that kvcached made worse; the share of drafted tokens
+    that were accepted can. Like the tokens it moves a little between runs, so
+    the check fails only below half of native's share. A native server that
+    accepted nothing leaves no share to compare with, and that fails too."""
+    def share(counters: dict[str, int]) -> float:
+        return counters.get("accepted_tokens", 0) / max(counters.get("draft_tokens", 0), 1)
+
+    def text(counters: dict[str, int]) -> str:
+        return (f"{counters.get('accepted_tokens', 0)} of {counters.get('draft_tokens', 0)} "
+                f"({share(counters):.1%})")
+    return Check("spec_decode_acceptance", share(native) > 0 and 2 * share(kv) >= share(native),
+                 f"kvcached accepted {text(kv)} drafted tokens vs native {text(native)}")
 
 
 def report(r: CaseResult) -> None:
@@ -588,6 +633,7 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
 
     setups = [{"name": r.name, **r.log["setup"]} for r in results if "setup" in r.log]
     hf_ids = {s["hf_id"] for s in setups if "hf_id" in s}
+    hf_ids |= {s["draft_hf_id"] for s in setups if "draft_hf_id" in s}
     hf_ids |= {s[k]["hf_id"] for s in setups for k in ("a", "b", "l", "h") if k in s}
     for engine, info in engines.items():
         info.update(env=dict(ENGINES[engine].env),
@@ -596,7 +642,9 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
         "profile": profile, "kvcached_sha": sha, "gpus": gpu_info(gpus), "engines": engines,
         "stop_signal": os.environ.get("E2E_STOP_SIGNAL", "INT"),
         "model_revisions": {h: model_revision(hf_cache, h) for h in sorted(hf_ids)},
-        "workload": WORKLOAD, "checks": CHECKS,
+        "workload": WORKLOAD,
+        "checks": {**CHECKS, **(SPEC_DECODE_CHECKS if any("spec_decode" in s for s in setups)
+                                else {})},
         "cases": [s for s in setups if s.get("kind") not in ("elastic", "limit", "priority")],
         "elastic": [s for s in setups if s.get("kind") == "elastic"],
         "elastic_workload": elastic.WORKLOAD, "elastic_checks": elastic.CHECKS,
@@ -732,8 +780,8 @@ def main() -> int:
         # The models the cases, elastic and limit tests below will serve.
         def wanted(engine: str, model: str) -> bool:
             return engine in containers and (not a.models or model in a.models)
-        models = [] if a.skip_cases else [g.model for g in profile.groups
-                                           if wanted(g.engine, g.model)]
+        models = [] if a.skip_cases else [m for g in profile.groups
+                                           if wanted(g.engine, g.model) for m in g.models]
         if not a.skip_limit:
             models += [t.model for t in profile.limit if wanted(t.engine, t.model)]
         if not a.skip_elastic:

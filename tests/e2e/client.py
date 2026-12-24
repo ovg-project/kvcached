@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
 import urllib.error
 import urllib.request
@@ -142,6 +143,10 @@ class EngineClient:
     def reset_prefix_cache(self) -> bool:
         raise NotImplementedError
 
+    def spec_decode_counters(self) -> dict[str, int]:
+        """Draft rounds, drafted tokens and accepted tokens since the server started."""
+        raise NotImplementedError
+
     def run_phase(self, name: str, prompts: list[str], max_tokens: int,
                   concurrency: int, ignore_eos: bool = False) -> Phase:
         phase = Phase(name, concurrency)
@@ -173,6 +178,13 @@ class VLLMClient(EngineClient):
         # Needs VLLM_SERVER_DEV_MODE=1 on the server.
         status, _, _ = _post(self.base + "/reset_prefix_cache", {}, 120)
         return status == 200
+
+    def spec_decode_counters(self) -> dict[str, int]:
+        try:
+            with urllib.request.urlopen(self.base + "/metrics", timeout=30) as r:
+                return vllm_spec_decode_counters(r.read().decode(errors="replace"))
+        except Exception:
+            return {}
 
 
 class SGLangClient(EngineClient):
@@ -207,6 +219,17 @@ def make_client(engine: str, host: str, port: int) -> EngineClient:
     if engine == "sglang":
         return SGLangClient(host, port)
     raise ValueError(f"unknown engine {engine!r}")
+
+
+def vllm_spec_decode_counters(metrics: str) -> dict[str, int]:
+    """vLLM's speculative decoding totals in its /metrics text: draft rounds,
+    drafted tokens and accepted tokens. A counter the text lacks is left out."""
+    counters: dict[str, int] = {}
+    pattern = (r"^vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens)_total"
+               r"(?:\{[^}]*\})? (\S+)$")
+    for name, value in re.findall(pattern, metrics, re.M):
+        counters[name] = counters.get(name, 0) + int(float(value))
+    return counters
 
 
 def first_divergence(a: Optional[list[int]], b: Optional[list[int]]) -> Optional[dict[str, Any]]:

@@ -10,7 +10,7 @@ import types
 
 import pytest
 from e2e import client as cl
-from e2e.matrix import ENGINES, PROFILES, Case, Group
+from e2e.matrix import ENGINES, MODELS, PROFILES, Case, Group
 from e2e.run import CaseResult, apc_prompts_for, compare_with_native, ipc_name, parse_log
 
 VLLM_LOG = """\
@@ -65,6 +65,22 @@ def test_case_arguments_for_tp_and_fp8_kv():
     weekly = PROFILES["weekly"]
     assert ("sglang", "gemma4_12b") not in {(g.engine, g.model) for g in weekly.groups}
     assert weekly.engines == ("vllm", "sglang")
+
+
+def test_speculative_decoding_cases():
+    profile = PROFILES["spec_decode"]
+    # Non-contiguous pools refuse the draft model's smaller KV pages.
+    assert [c.name for g in profile.groups for c in g.cases()] == [
+        "vllm-qwen15b-kv_c1-ngram", "vllm-qwen15b-kv_c0-ngram", "vllm-qwen15b-native-ngram",
+        "vllm-qwen15b-kv_c1-draft", "vllm-qwen15b-native-draft"]
+    # The model that drafts is fetched with the group's own.
+    assert [g.models for g in profile.groups] == [("qwen15b",), ("qwen15b", "qwen05b")]
+    flag, config = profile.groups[1].cases()[0].args()[-2:]
+    assert flag == "--speculative-config" and json.loads(config) == {
+        "method": "draft_model", "num_speculative_tokens": 5,
+        "model": "Qwen/Qwen2.5-0.5B-Instruct"}
+    # A case without speculative decoding is started as before.
+    assert Case("vllm", "qwen15b", "c1").args() == MODELS["qwen15b"].args["vllm"]
 
 
 def test_elastic_pair_with_a_tp_server():
@@ -242,6 +258,33 @@ def test_compare_with_native():
     assert failed == {"gen_seq_tokens_equal", "apc_0_tokens_equal",
                       "apc_1_tokens_equal", "apc_2_tokens_equal", "apc_0_cached_tokens_equal",
                       "apc_1_cached_tokens_equal", "apc_2_cached_tokens_equal"}
+
+
+def test_speculative_decoding_checks():
+    from e2e.run import check_spec_decode
+
+    counters = cl.vllm_spec_decode_counters(
+        'vllm:spec_decode_num_drafts_total{engine="0"} 564.0\n'
+        'vllm:spec_decode_num_draft_tokens_total{engine="0"} 2820.0\n'
+        'vllm:spec_decode_num_accepted_tokens_total{engine="0"} 982.0\n'
+        'vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="0"} 112.0\n')
+    assert counters == {"drafts": 564, "draft_tokens": 2820, "accepted_tokens": 982}
+
+    def case(accepted):
+        res = _case("case", [1, 2, 3], 1024)
+        check_spec_decode(res, {**counters, "accepted_tokens": accepted})
+        return res
+
+    def failed(kv, native):
+        return [c.name for c in compare_with_native(kv, native) if not c.ok]
+
+    # A server whose drafts were all rejected did not speculate, whatever its tokens are.
+    assert case(982).ok and not case(0).ok
+    # The tokens are the target model's whatever was drafted, so only the
+    # acceptance shows drafts that got worse. Native must have accepted some.
+    assert failed(case(977), case(982)) == []
+    assert failed(case(400), case(982)) == ["spec_decode_acceptance"]
+    assert failed(case(977), case(0)) == ["spec_decode_acceptance"]
 
 
 def test_tokens_differing_in_fewer_than_half_of_the_prompts_pass():

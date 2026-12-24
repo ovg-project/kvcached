@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -70,6 +71,14 @@ MODELS = {
                      "--gpu-memory-utilization", "0.8"),
             "sglang": ("--dtype", "bfloat16", "--context-length", "8192",
                        "--max-running-requests", "32", "--mem-fraction-static", "0.8"),
+        },
+    ),
+    # The target of the speculative decoding cases; qwen05b drafts for it.
+    "qwen15b": ModelSpec(
+        "qwen15b", "Qwen/Qwen2.5-1.5B-Instruct",
+        args={
+            "vllm": ("--dtype", "bfloat16", "--max-model-len", "8192", "--max-num-seqs", "32",
+                     "--gpu-memory-utilization", "0.8"),
         },
     ),
     "qwen35_4b": ModelSpec(
@@ -141,6 +150,15 @@ TP_FLAG = {"vllm": "--tensor-parallel-size", "sglang": "--tp-size"}
 BATCH_FLAG = {"vllm": "--max-num-seqs", "sglang": "--max-running-requests"}
 ELASTIC_BATCH = 128
 FP8_KV = {"vllm": ("--kv-cache-dtype", "fp8"), "sglang": ("--kv-cache-dtype", "fp8_e4m3")}
+# Speculative decoding on vLLM (#773): its --speculative-config for each way
+# of drafting. "ngram" copies its drafts from the request's own text; "draft"
+# runs a second, smaller model, the one DRAFT_MODEL names.
+SPEC_DECODE: dict[str, dict[str, Any]] = {
+    "ngram": {"method": "ngram", "num_speculative_tokens": 5,
+              "prompt_lookup_max": 5, "prompt_lookup_min": 2},
+    "draft": {"method": "draft_model", "num_speculative_tokens": 5},
+}
+DRAFT_MODEL = {"draft": "qwen05b"}
 
 
 @dataclass(frozen=True)
@@ -154,6 +172,8 @@ class Case:
     tag: str = ""
     tp: int = 1
     fp8_kv: bool = False
+    # A key of SPEC_DECODE: the server drafts tokens that way.
+    spec_decode: Optional[str] = None
 
     @property
     def kvcached(self) -> bool:
@@ -164,16 +184,32 @@ class Case:
         name = f"{self.engine}-{self.model}-{'kv_' + self.layout if self.layout else 'native'}"
         name += f"-tp{self.tp}" if self.tp > 1 else ""
         name += "-fp8kv" if self.fp8_kv else ""
+        name += f"-{self.spec_decode}" if self.spec_decode else ""
         return f"{self.tag}-{name}" if self.tag else name
 
+    @property
+    def draft(self) -> Optional[str]:
+        """The model that drafts for this one, when a second model does."""
+        return DRAFT_MODEL.get(self.spec_decode or "")
+
     def args(self) -> tuple[str, ...]:
-        """Server arguments for the model, the parallelism and the KV dtype."""
+        """Server arguments for the model, the parallelism, the KV dtype and
+        speculative decoding."""
         args = MODELS[self.model].args[self.engine]
         if self.tp > 1:
             args += (TP_FLAG[self.engine], str(self.tp))
         if self.fp8_kv:
             args += FP8_KV[self.engine]
-        return args
+        return args + self.spec_decode_args()
+
+    def spec_decode_args(self) -> tuple[str, ...]:
+        """The flag that turns speculative decoding on, for a case that uses it."""
+        if not self.spec_decode:
+            return ()
+        config = dict(SPEC_DECODE[self.spec_decode])
+        if self.draft:
+            config["model"] = MODELS[self.draft].hf_id
+        return ("--speculative-config", json.dumps(config))
 
 
 @dataclass(frozen=True)
@@ -184,13 +220,21 @@ class Group:
     layouts: tuple[str, ...] = ("c1", "c0")
     tp: int = 1
     fp8_kv: bool = False
+    spec_decode: Optional[str] = None
 
     def cases(self) -> list[Case]:
         """kvcached first: on vLLM the native case takes the attention block
         size kvcached chose for a hybrid model."""
-        kv = [Case(self.engine, self.model, layout, tp=self.tp, fp8_kv=self.fp8_kv)
-              for layout in self.layouts]
-        return kv + [Case(self.engine, self.model, None, tp=self.tp, fp8_kv=self.fp8_kv)]
+        kv = [Case(self.engine, self.model, layout, tp=self.tp, fp8_kv=self.fp8_kv,
+                   spec_decode=self.spec_decode) for layout in self.layouts]
+        return kv + [Case(self.engine, self.model, None, tp=self.tp, fp8_kv=self.fp8_kv,
+                          spec_decode=self.spec_decode)]
+
+    @property
+    def models(self) -> tuple[str, ...]:
+        """The models the group's servers load: its own, and the one that drafts for it."""
+        draft = DRAFT_MODEL.get(self.spec_decode or "")
+        return (self.model, draft) if draft else (self.model,)
 
 
 @dataclass(frozen=True)
@@ -282,6 +326,12 @@ PROFILES = {
     "smoke": Profile(groups=groups(("vllm", "sglang"), ("qwen05b",), layouts=("c1",))),
     # Run inside the weekly H100 sandbox, next to the performance runs.
     "hopper": Profile(groups=(Group("vllm", "qwen38_27b", layouts=("c1",)),)),
+    # Speculative decoding on vLLM (#773), run by hand. The draft model's KV
+    # pages are half the size of the target's, and kvcached's non-contiguous
+    # pools need one page size, so that group runs contiguous only.
+    "spec_decode": Profile(groups=(
+        Group("vllm", "qwen15b", spec_decode="ngram"),
+        Group("vllm", "qwen15b", layouts=("c1",), spec_decode="draft"))),
     # On pull requests, by /ci run.
     "basic": Profile(
         groups=groups(("vllm", "sglang"), ("qwen05b", "qwen35_4b", "gemma4e2b")),
