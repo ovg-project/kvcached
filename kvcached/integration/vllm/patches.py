@@ -422,6 +422,31 @@ VLLM_NATIVE_LIFETIME_RANGE = f">=0.34.0,{_SUPPORTED_CEILING}"
 VLLM_EXTENSIBLE_KV_RANGE = f">=0.34.0.dev0,{_SUPPORTED_CEILING}"
 
 
+def stage_worker_count(parallel_config: Any) -> int:
+    """Workers in one PP stage. Prefill context parallelism (PCP) replicates
+    the TP group, so every PCP rank owns a KV cache that must be mapped too."""
+    return int(parallel_config.tensor_parallel_size) * int(
+        getattr(parallel_config, "prefill_context_parallel_size", 1))
+
+
+def stage_rank_and_size(parallel_config: Any) -> tuple[int, int]:
+    """This worker's rank within its PP stage, and the stage's worker count."""
+    from vllm.distributed.parallel_state import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+
+    rank = get_tensor_model_parallel_rank()
+    tp_size = get_tensor_model_parallel_world_size()
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    if pcp_size > 1:
+        from vllm.distributed.parallel_state import get_pcp_group
+
+        # TP ranks repeat in every PCP rank.
+        rank += get_pcp_group().rank_in_group * tp_size
+    return rank, tp_size * pcp_size
+
+
 def _uses_packed_attention_kv() -> bool:
     """Whether vLLM's Triton/CUDA backends use the 0.26+ packed attention API."""
     version = VersionManager.get_instance().detect_version("vllm")
@@ -668,6 +693,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
         logger = self.logger  # Capture logger in closure
 
+        native_metadata = bool(
+            self.detected_version
+            and VersionRange(">=0.26.0,<0.36.0.dev0").contains(self.detected_version)
+        )
         native_kv_events = bool(
             self.detected_version
             and VersionRange(">=0.30.0,<0.36.0.dev0").contains(self.detected_version)
@@ -762,16 +791,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 self.null_block = self.kv_block_pool[0]
                 self.null_block.is_null = True
 
-                # Prefix cache: (block_hash, group_id) -> {block_id: block}.
-                # Multiple in-flight requests can materialize the same prefix
-                # before either block becomes reusable. vLLM preserves every
-                # such block because request block tables are append-only.
-                # The key embeds group_id to support hybrid attention
-                # (multiple KV cache groups with different attention types).
-                self._cached_blocks: dict[Any, dict[int, KVCacheBlock]] = {}
-                # Reverse index: block_id -> cache key for O(1) eviction.
-                # Each block_id belongs to exactly one group.
-                self._block_id_to_key: dict[int, Any] = {}
+                if not native_metadata:
+                    # Older pools need their own prefix lookup and reverse index.
+                    self._cached_blocks: dict[Any, dict[int, KVCacheBlock]] = {}
+                    self._block_id_to_key: dict[int, Any] = {}
                 # LRU evictable pool: blocks with ref_cnt==0 retained for
                 # cross-request prefix reuse. Insertion order = LRU order.
                 self._evictable_blocks: OrderedDict[int, KVCacheBlock] = OrderedDict()
@@ -956,14 +979,19 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 return self._evict_block_ids(ordered)
 
+            def _evict_prefix(self, block_id: int) -> bool:
+                key = self._block_id_to_key.pop(block_id, None)
+                if key is None:
+                    return False
+                block = self._remove_cached_block(key, block_id)
+                if block is not None:
+                    block.reset_hash()
+                return True
+
             def _forget_prefixes(self, block_ids: list[int]) -> None:
                 for bid in block_ids:
-                    block = self._remove_evictable(bid)
-                    key = self._block_id_to_key.pop(bid, None)
-                    if key is not None:
-                        self._remove_cached_block(key, bid)
-                    if block is not None:
-                        block.reset_hash()
+                    self._remove_evictable(bid)
+                    self._evict_prefix(bid)
 
             def _evict_block_ids(self, block_ids: list[int]) -> int:
                 """Drop evictable blocks from the prefix cache, free to kvcached."""
@@ -1129,7 +1157,9 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                         block.ref_cnt -= 1
                         if block.ref_cnt != 0:
                             continue
-                    if block.block_id in self._block_id_to_key:
+                    cached = (block.block_hash is not None if native_metadata
+                              else block.block_id in self._block_id_to_key)
+                    if cached:
                         self._evictable_blocks[block.block_id] = block
                         if evict_first:
                             priority_ids.append(block.block_id)
@@ -1160,15 +1190,11 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 removed = 0
                 ids_to_free: list[int] = []
                 for bid in block_ids:
-                    key = self._block_id_to_key.pop(bid, None)
-                    if key is not None:
-                        block = self._remove_cached_block(key, bid)
-                        if block is not None:
-                            block.reset_hash()
+                    if not 0 <= bid < self.num_gpu_blocks:
+                        continue
+                    if self._evict_prefix(bid):
                         removed += 1
-                    block = self._remove_evictable(bid)
-                    if block is not None:
-                        block.reset_hash()
+                    if self._remove_evictable(bid) is not None:
                         ids_to_free.append(bid)
 
                 if ids_to_free:
@@ -1233,7 +1259,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return []
 
         elastic_block_pool_cls: type = ElasticBlockPool
-        if self.detected_version and VersionRange(">=0.26.0,<0.36.0.dev0").contains(self.detected_version):
+        if native_metadata:
             from kvcached.integration.vllm.native_block_pool import NativeBlockPoolMixin
 
             elastic_block_pool_cls = type("ElasticBlockPool", (NativeBlockPoolMixin, ElasticBlockPool), {})
@@ -1347,12 +1373,12 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
                 @wraps(scheduler_config)
                 def checked_scheduler_config(kv_cache_configs):
-                    if not enable_kvcached():
+                    if not enable_kvcached() or not kv_cache_configs:
                         return scheduler_config(kv_cache_configs)
 
                     from kvcached.integration.vllm.model_runner_v2 import (
                         check_worker_geometry,
-                        is_full_attention_group,
+                        native_block_plan,
                         validate_stage_mappings,
                     )
 
@@ -1361,20 +1387,17 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     if manager_groups:
                         check_worker_geometry(kv_cache_configs)
 
-                    # The scheduler copies rank zero, which cannot tell us what
-                    # attention groups the other pipeline stages actually own.
-                    native_mha = native_lifetimes and len(groups) > 1 and all(
-                        len(local) == 1 and is_full_attention_group(local[0]) for local in groups
-                    )
+                    # The scheduler keeps rank zero and 0.34 reduces uniform groups
+                    # to one layer even on a single GPU. Check every spec first.
+                    plan = native_block_plan(groups[0]) if native_lifetimes else ()
+                    compatible = bool(plan) and all(native_block_plan(local) == plan for local in groups[1:])
                     if not manager_groups:
-                        # Check both tokens per block and the exact page ratio
-                        # for 0.34 MHA, just as for 0.35 manager-owned groups.
-                        validate = validate_stage_mappings if native_mha else check_worker_geometry
+                        validate = validate_stage_mappings if compatible else check_worker_geometry
                         validate(kv_cache_configs)
 
                     config = scheduler_config(kv_cache_configs)
-                    if native_mha:
-                        config._kvcached_mha_workers = len(groups)
+                    if native_lifetimes:
+                        config._kvcached_native_workers = len(groups) if compatible else 0
                     return config
 
                 setattr(engine_mod, "generate_scheduler_kv_cache_config", checked_scheduler_config)
@@ -1413,12 +1436,17 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
         def _patched_engine_init(self, vllm_config, *args: Any, **kwargs: Any):
             if enable_kvcached():
                 parallel_config = vllm_config.parallel_config
-                # PCP repeats TP ranks within a pipeline stage. Those workers
-                # would share an IPC endpoint and miss KV page mappings.
-                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
+                pp_size = int(parallel_config.pipeline_parallel_size)
+                if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1 and (
+                        pp_size > 1
+                        or (detected_version
+                            and VersionRange("<0.28.0").contains(detected_version))):
+                    # vLLM implements PCP only in Model Runner V2, which
+                    # kvcached adapts from 0.28. PCP with PP is not validated.
                     raise KVCachedConfigError(
-                        "kvcached does not support prefill context parallelism (PCP). "
-                        "Set --prefill-context-parallel-size 1 or disable kvcached."
+                        "kvcached supports prefill context parallelism only on vLLM 0.28 or "
+                        "newer and without pipeline parallelism; set "
+                        "--prefill-context-parallel-size 1 or disable kvcached"
                     )
 
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
@@ -1463,14 +1491,13 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 from kvcached.integration.vllm.interfaces import init_kvcached
 
-                pp_size = int(parallel_config.pipeline_parallel_size)
                 if (
                     getattr(parallel_config, "distributed_executor_backend", None)
                     == "external_launcher"
                     and (
                         pp_size > 1
                         or (
-                            int(parallel_config.tensor_parallel_size) > 1
+                            stage_worker_count(parallel_config) > 1
                             and _should_enable_async_sched(vllm_config)
                         )
                     )
@@ -1483,11 +1510,11 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     )
                 os.environ["KVCACHED_PP_SIZE"] = str(pp_size)
 
-                # Keep TP ranks local to each PP stage. A negative PP rank
+                # Keep worker ranks local to each PP stage. A negative PP rank
                 # marks coordinator operations that must reach every stage.
                 init_kvcached(
                     tp_rank=0,
-                    world_size=parallel_config.tensor_parallel_size,
+                    world_size=stage_worker_count(parallel_config),
                     pp_rank=-1 if pp_size > 1 else 0,
                     is_worker=False,
                     async_sched=_should_enable_async_sched(vllm_config),
@@ -1531,7 +1558,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 )
 
             parallel_config = self.vllm_config.parallel_config
-            configured_workers = int(parallel_config.tensor_parallel_size) * int(
+            configured_workers = stage_worker_count(parallel_config) * int(
                 parallel_config.pipeline_parallel_size
             )
             expected_workers = int(
@@ -1840,13 +1867,13 @@ def _capture_engine_resources(owner: Any, processes: tuple[Any, ...],
 
 def _capture_worker_sockets(parallel_config: Any) -> Any:
     """Remember the ready deployment's worker sockets, w<rank>.sock for its
-    TP ranks in each PP stage directory; None without a parallel config."""
+    workers in each PP stage directory; None without a parallel config."""
     if parallel_config is None:
         return None
     from kvcached.utils import WorkerSocketCleanup, get_tp_socket_dir
 
     return WorkerSocketCleanup(get_tp_socket_dir(),
-                               int(parallel_config.tensor_parallel_size),
+                               stage_worker_count(parallel_config),
                                int(parallel_config.pipeline_parallel_size))
 
 
@@ -2054,7 +2081,7 @@ class CoreEngineProcManagerPatch(VersionAwarePatch, BasePatch):
                                 paths = [] if config is None else [
                                     get_tp_worker_socket_path(path, rank, pp_rank)
                                     for pp_rank in range(max(int(config.pipeline_parallel_size), 1))
-                                    for rank in range(max(int(config.tensor_parallel_size), 1))]
+                                    for rank in range(max(stage_worker_count(config), 1))]
                                 if paths and all(os.path.exists(item) for item in paths):
                                     _capture_engine_resources(
                                         self, processes, self._kvcached_parallel_config)
@@ -2226,7 +2253,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
             from kvcached.integration.vllm import interfaces as kvi
 
-            # EngineCore records tensor_parallel_size before constructing this
+            # EngineCore records the stage's worker count before constructing this
             # coordinator. parallel_state is not authoritative here: depending
             # on startup timing it can either raise or still report world size 1.
             tp_size = int(kvi.get_world_size())
@@ -2239,7 +2266,7 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
                 or "1"
             )
 
-            # Keep world_size equal to the TP width of one stage and fan
+            # Keep world_size equal to the TP x PCP width of one stage and fan
             # coordinator operations out through the PP-specific socket paths.
             kvi.init_kvcached(
                 tp_rank=0,
@@ -2257,15 +2284,17 @@ class KVCacheCoordinatorPatch(VersionAwarePatch, BasePatch):
 
             # One scheduler owns the IDs. The existing map transaction covers
             # every TP rank in each stage before the queue hands out blocks.
-            workers = getattr(kv_cache_config, "_kvcached_mha_workers", 1)
-            if native_lifetimes and workers == tp_size * pp_size and len(groups) == 1:
-                from kvcached.integration.vllm.model_runner_v2 import is_full_attention_group
-                from kvcached.integration.vllm.native_block_pool import native_mha_pool
+            workers = getattr(kv_cache_config, "_kvcached_native_workers", 1)
+            if native_lifetimes and workers == tp_size * pp_size:
+                from kvcached.integration.vllm.model_runner_v2 import native_block_plan
+                from kvcached.integration.vllm.native_block_pool import native_lifetime_pool
 
-                if is_full_attention_group(groups[0]):
-                    ElasticBlockPool = native_mha_pool(ElasticBlockPool, block_pool_mod.BlockPool)
-                    logger.info("Using native vLLM block lifetimes for full attention (TP=%d, PP=%d)",
-                                tp_size, pp_size)
+                # On 0.34 the registry can override the manager for a built-in spec.
+                plan = native_block_plan(groups)
+                if plan and tuple(type(m) for m in self.single_type_managers) == tuple(cls for cls, _ in plan):
+                    ElasticBlockPool = native_lifetime_pool(ElasticBlockPool, block_pool_mod.BlockPool)
+                    logger.info("Using native vLLM block lifetimes for %d groups (TP=%d, PP=%d)",
+                                len(plan), tp_size, pp_size)
 
             self.block_pool = ElasticBlockPool(
                 kv_cache_config.num_blocks,

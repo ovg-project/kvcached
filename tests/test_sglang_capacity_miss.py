@@ -1536,6 +1536,9 @@ def _hybrid_adder(monkeypatch):
         def __init__(self):
             self.can_run_list = []
 
+        def _lock_node(self, node):
+            return contextlib.nullcontext()
+
         def add_one_req(self, req):
             self.can_run_list.append(req)
             self.rem_total_token_offset += len(req.full_untruncated_fill_ids) + 1
@@ -1577,17 +1580,21 @@ def _hybrid_req(rid, length=4):
     return req
 
 
-def test_hybrid_prefill_charges_growth_once_before_admission(monkeypatch):
+@pytest.mark.parametrize("headroom,tokens,slots", [(32, 0, 0), (20, 3, 0), (20, 0, 2)])
+def test_hybrid_prefill_charges_growth_once_before_admission(monkeypatch, headroom, tokens, slots):
     _install_queue_groups(monkeypatch, None, 1)
     adder = _hybrid_adder(monkeypatch)()
+    # Neither pool, only Mamba, or only attention needs to evict. Even a
+    # large cache doesn't make either pool evict more than its shortfall.
+    adder.is_hybrid_ssm_cache = True
+    adder.tree_cache = types.SimpleNamespace(
+        disable=False, full_evictable_size=lambda: 16, mamba_evictable_size=lambda: 8)
     first, second = _hybrid_req("a"), _hybrid_req("b")
-    # Individually both counts fit: 16 tokens and 8 slots. Together even the
-    # inputs alone need 16 + 24 bytes. No row, slot or radix lock to undo.
-    with _sglang_budget_round(_hybrid_scheduler(32)):
+    with _sglang_budget_round(_hybrid_scheduler(headroom, tokens, slots)):
         assert adder.add_one_req(first) == "accepted"
         assert adder.add_one_req(second) == "queued"
         assert adder.can_run_list == [first]
-    with _sglang_budget_round(_hybrid_scheduler(32)):
+    with _sglang_budget_round(_hybrid_scheduler(headroom, tokens, slots)):
         assert type(adder)().add_one_req(second) == "accepted"
 
 
@@ -1629,15 +1636,25 @@ def test_hybrid_prefill_only_credits_confirmed_eviction(monkeypatch, state, free
         assert evictions == expected
 
 
-@pytest.mark.parametrize("rollback,slots,extra", [(False, 3, 12), (True, 6, 24)])
-def test_hybrid_miss_posts_only_unbound_state_in_bytes(monkeypatch, rollback, slots, extra):
+@pytest.mark.parametrize("rollback,tp_head,tokens,slots,extra", [
+    (False, False, 11, 3, 12),
+    (True, False, 11, 6, 24),
+    (True, True, 6, 3, 12),
+])
+def test_hybrid_miss_posts_only_unbound_state_in_bytes(monkeypatch, rollback, tp_head, tokens, slots, extra):
     _install_queue_groups(monkeypatch, None, 1)
+    if tp_head:
+        # A TP head can miss at allocation without an admission rejection.
+        monkeypatch.setattr(patches, "queue_cpu_groups", lambda: [object()])
+        monkeypatch.setattr(patches, "reduce_counts", lambda counts, groups, op: counts)
     batch = _hybrid_adder(monkeypatch)()
-    scheduler = _hybrid_scheduler(32)
+    scheduler = _hybrid_scheduler(12 if tp_head else 32)
     manager = scheduler.token_to_kv_pool_allocator.kvcached_allocator
     state = scheduler.req_to_token_pool.mamba_allocator.mamba_pool.kvcached_allocator
     requests, posted = [], []
-    manager.take_step_alloc_blocks = iter([0, 0 if rollback else 4, 0, 0]).__next__
+    # Two decode blocks allocated after a TP miss do not back the retry.
+    allocated = 2 if tp_head else (0 if rollback else 4)
+    manager.take_step_alloc_blocks = iter([0, allocated, 0, 0]).__next__
 
     def token_pages(n):
         requests.append(("tokens", n))
@@ -1659,7 +1676,8 @@ def test_hybrid_miss_posts_only_unbound_state_in_bytes(monkeypatch, rollback, sl
     class Scheduler:
         def _get_new_batch_prefill_raw(self):
             assert batch.add_one_req(first) == "accepted"
-            assert batch.add_one_req(_hybrid_req("b")) == "queued"
+            if not tp_head:
+                assert batch.add_one_req(_hybrid_req("b")) == "queued"
             first.kv.mamba_pool_idx = torch.tensor(1)
             if rollback:
                 raise SGLangPrefillCapacityMiss(
@@ -1677,7 +1695,7 @@ def test_hybrid_miss_posts_only_unbound_state_in_bytes(monkeypatch, rollback, sl
     # A committed request owns its slots. A rolled-back request needs them
     # again, crossing the four-slot page boundary together with the waiter.
     assert (first in scheduler.waiting_queue) == rollback
-    assert requests == [("tokens", 11), ("slots", slots), ("tokens", 0)]
+    assert requests == [("tokens", tokens), ("slots", slots), ("tokens", 0)]
     assert posted == [(2, extra), (0, 0)]
 
 
@@ -1699,6 +1717,53 @@ def test_hybrid_prefill_accounts_for_backed_and_held_slots(monkeypatch):
     req.kv.mamba_ping_pong_track_buffer = torch.tensor([1, 2])
     with _sglang_budget_round(_hybrid_scheduler(12, slots=1)):
         assert adder().add_one_req(req) == "accepted"
+
+
+def test_hybrid_prefill_mamba_only_shortfall(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)
+    scheduler = _hybrid_scheduler(0, tokens=32, slots=2)
+    # The independent pool's native token budget admits both requests.
+    # Each needs three slots, including its two tracking buffers.
+    with _sglang_budget_round(scheduler):
+        assert adder().add_one_req(_hybrid_req("short")) == "queued"
+
+    batch = adder()
+    batch.is_hybrid_ssm_cache = True
+    pinned = []
+
+    @contextlib.contextmanager
+    def pin(node):
+        pinned.append(node)
+        try:
+            yield
+        finally:
+            pinned.pop()
+
+    batch._lock_node = pin
+    batch.tree_cache = types.SimpleNamespace(
+        disable=False, full_evictable_size=lambda: 32, mamba_evictable_size=lambda: 3 if pinned else 4)
+    with _sglang_budget_round(scheduler):
+        assert batch.add_one_req(_hybrid_req("first")) == "accepted"
+        # Two backed plus three evictable slots cannot cover two requests.
+        assert batch.add_one_req(_hybrid_req("second")) == "queued"
+    assert not pinned
+
+
+def test_hybrid_prefill_evictable_tokens_are_whole_blocks(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)
+    for evictable, expected in [(3, "queued"), (4, "accepted")]:
+        batch = adder()
+        batch.page_size = 4
+        batch.per_req_token_overhead = 1
+        batch.is_hybrid_ssm_cache = True
+        batch.tree_cache = types.SimpleNamespace(
+            disable=False, full_evictable_size=lambda: evictable, mamba_evictable_size=lambda: 6)
+        with _sglang_budget_round(_hybrid_scheduler(0, tokens=2)):
+            assert batch.add_one_req(_hybrid_req("first")) == "accepted"
+            # Two prompts plus the native reservation require three blocks.
+            assert batch.add_one_req(_hybrid_req("second")) == expected
 
 
 def test_hybrid_prefill_prices_only_the_first_chunk_and_new_state(monkeypatch):

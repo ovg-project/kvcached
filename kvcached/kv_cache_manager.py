@@ -62,6 +62,17 @@ KV_TENSOR_WAIT_TIMEOUT: float = 10.0  # seconds
 _AVAIL_PHYSICAL_PAGES_TTL_S: float = 0.1
 
 
+# Only confirmed worker misses need faster ledger reads.
+_MISSED_GROWTH_POLL_S = 0.010
+
+
+class _WorkerGrowth:
+    # Map callbacks are serialized by the native transaction lock. They must
+    # neither retain the manager nor take its lock on the preallocation thread.
+    missed_at: Optional[float] = None
+    last_poll: float = float("-inf")
+
+
 def synchronized(method):
     """
     A helper decorator to synchronize access to a method.
@@ -148,6 +159,7 @@ class KVCacheManager:
     # about the cache; available_size() re-fetches when the TTL elapses.
     _avail_physical_pages_cache: Optional[int] = None
     _avail_physical_pages_ts: float = 0.0
+    _worker_growth: Optional[_WorkerGrowth] = None
     _page_release_callbacks: tuple[weakref.WeakMethod, ...] = ()
     _block_backing: Optional[BlockBacking] = None
     _shrink_reclaimers: tuple[weakref.WeakMethod, ...] = ()
@@ -350,41 +362,12 @@ class KVCacheManager:
         if self.world_size > 1 or use_worker_ipc:
             try:
                 from kvcached.tp_ipc_util import (
+                    CapacityRejected,
                     broadcast_map_to_kv_tensors,
                     broadcast_unmap_from_kv_tensors,
                 )
 
-                # The native callback must not own the lifecycle holder:
-                # a recorded error's traceback can lead back to this manager,
-                # forming a cycle hidden from Python's garbage collector.
-                # Both wrappers re-raise unchanged, so alloc_page() and the
-                # prealloc thread see exactly the error they saw before. Only
-                # unmap failures change lifecycle state in phase 1:
-                #
-                # * A failed map broadcast is routinely the expected
-                #   co-tenancy capacity miss (#453): a worker that cannot
-                #   back the page replies status=error, the C++ alloc_page()
-                #   returns the page to its free list, and _alloc() turns the
-                #   re-raised error into a rollback and a scheduling miss
-                #   (None); the C++ prealloc thread likewise absorbs it. But
-                #   tp_ipc_util reports every per-rank failure, transport or
-                #   application, as one RuntimeError shape naming only the
-                #   first failing target (#373 kept that shape, renaming the
-                #   target "pp{p}/rank{r}" and propagating worker-side
-                #   failures that used to report success), so this layer
-                #   cannot tell that recoverable miss from an unknown or
-                #   partial cross-rank outcome without matching message
-                #   text. Rather than publish a sticky false DEGRADED for
-                #   normal memory pressure, phase 1 does not transition on
-                #   map failures; per-rank classification (safe miss stays
-                #   READY, unknown DEGRADED, confirmed partial FAILED) is
-                #   phase 2, once the broadcast returns structured per-rank
-                #   results.
-                # * A failed unmap broadcast has no recoverable caller: the
-                #   Python block ledger is updated before free_pages()
-                #   reaches the broadcast, so ranks may still hold mappings
-                #   the ledger dropped. That is an unknown cross-rank outcome
-                #   and degrades the pool per the #375 rule.
+                self._worker_growth = growth = _WorkerGrowth()
                 lifecycle_ref = weakref.ref(self._lifecycle)
                 # Native callbacks use scheduler geometry; uneven PP stages
                 # translate the same logical page IDs to their local stride.
@@ -400,8 +383,16 @@ class KVCacheManager:
                     group_id: int = self.group_id,
                 ) -> None:
                     """Wrapper for Python broadcast function"""
-                    broadcast_map_to_kv_tensors(
-                        world_size, offsets, pp_rank, group_id, offset_stride=offset_stride)
+                    try:
+                        broadcast_map_to_kv_tensors(
+                            world_size, offsets, pp_rank, group_id, offset_stride=offset_stride)
+                    except CapacityRejected:
+                        # A failed multi-page preallocation can still leave room
+                        # for a single foreground page.
+                        if len(offsets) == 1:
+                            growth.missed_at = time.monotonic()
+                        raise
+                    growth.missed_at = None
 
                 def unmap_callback(
                     world_size: int,
@@ -2550,22 +2541,48 @@ class KVCacheManager:
         """
         now = time.monotonic()
         cached = self._avail_physical_pages_cache
-        if (cached is not None
-                and now - self._avail_physical_pages_ts
-                < _AVAIL_PHYSICAL_PAGES_TTL_S):
+        growth = self._worker_growth
+        refresh = False
+        if (growth is not None and growth.missed_at is not None
+                and getattr(self, "_cross_page", None) is None
+                and getattr(self, "_block_backing", None) is None):
+            # Invalidate both forecasts on a confirmed single-page miss.
+            # If even the refreshed estimate was too optimistic, wait for
+            # the next sample rather than resending the same failed map.
+            refresh = now - growth.last_poll >= _MISSED_GROWTH_POLL_S
+            if refresh:
+                growth.last_poll = now
+            elif growth.missed_at > growth.last_poll:
+                if hasattr(self, "_avail_physical_bytes"):
+                    self._avail_physical_bytes = 0
+                return 0
+        if (not refresh and cached is not None
+                and now - self._avail_physical_pages_ts < _AVAIL_PHYSICAL_PAGES_TTL_S):
             return cached
-        if getattr(self, "_block_backing", None) is None and not hasattr(self, "_avail_physical_bytes"):
-            result: int = self.page_allocator.get_avail_physical_pages()
-        else:
+
+        # Resize may invalidate the driver estimate between available_size()
+        # and alloc(). In that case reuse the most recent ledger sample.
+        control = self._worker_control()
+        states: tuple[dict, ...] = ()
+        if control is not None:
+            states = control.poll(force=True) if refresh else control.poll()
+        # Each rank reports net ledger room in its own PP stage geometry.
+        # Do not issue a driver query while a worker cannot grant one page.
+        room = min((s["available_bytes"] // s["page_bundle_bytes"]
+                    for s in states if s["page_bundle_bytes"]), default=None)
+        if getattr(self, "_block_backing", None) is not None:
             self._avail_physical_bytes = self.page_allocator.get_avail_physical_bytes()
             result = max(0, self._avail_physical_bytes) // self._memory_limit_page_bundle_bytes()
-        control = self._worker_control()
-        if control is not None:
-            # The ledgers are the workers'. Each GPU's state carries what this
-            # instance can still be granted there, net of its watermark.
-            result = min([result] + [
-                state["available_bytes"] // state["page_bundle_bytes"]
-                for state in control.poll() if state["page_bundle_bytes"]])
+        elif hasattr(self, "_avail_physical_bytes"):
+            # A sibling pool can use a remainder smaller than this pool's page.
+            byte_room = min((s["available_bytes"] for s in states if s["page_bundle_bytes"]), default=None)
+            available = 0 if byte_room == 0 else self.page_allocator.get_avail_physical_bytes()
+            self._avail_physical_bytes = available if byte_room is None else min(available, byte_room)
+            result = max(0, self._avail_physical_bytes) // self._memory_limit_page_bundle_bytes()
+        else:
+            result = 0 if room == 0 else self.page_allocator.get_avail_physical_pages()
+        if room is not None:
+            result = min(result, room)
         self._avail_physical_pages_cache = result
         self._avail_physical_pages_ts = now
         return result

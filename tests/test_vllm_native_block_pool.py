@@ -73,7 +73,7 @@ def native_pool_factory(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interface, raising=False)
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0,
-             geometry=None, mha=False):
+             geometry=None, native_lifetimes=False):
         if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.")):
             pytest.skip("Elastic KV event checks target vLLM 0.30–0.35")
         physical = PhysicalPool(size)
@@ -85,13 +85,13 @@ def native_pool_factory(monkeypatch):
         assert ElasticBlockPoolPatch().apply(target)
         cls = target.ElasticBlockPool
         assert issubclass(cls, NativeBlockPoolMixin)
-        if mha:
-            from kvcached.integration.vllm.native_block_pool import native_mha_pool
+        if native_lifetimes:
+            from kvcached.integration.vllm.native_block_pool import native_lifetime_pool
             from kvcached.integration.vllm.patches import VLLM_NATIVE_LIFETIME_RANGE, VersionRange
 
             if not VersionRange(VLLM_NATIVE_LIFETIME_RANGE).contains(installed_version):
                 pytest.skip("Native block ownership requires vLLM 0.34+")
-            cls = native_mha_pool(cls, native.BlockPool)
+            cls = native_lifetime_pool(cls, native.BlockPool)
         pool = cls(
             num_gpu_blocks=size,
             block_size=16,
@@ -106,6 +106,8 @@ def native_pool_factory(monkeypatch):
         )
         assert pool.cache_partial_block.__func__ is native.BlockPool.cache_partial_block
         assert pool.move_block_hashes.__func__ is native.BlockPool.move_block_hashes
+        assert pool._insert_block_hash.__func__ is native.BlockPool._insert_block_hash
+        assert pool._remove_cached_block_hashes.__func__ is native.BlockPool._remove_cached_block_hashes
         return pool, physical
 
     return make
@@ -252,6 +254,24 @@ def test_native_alias_eviction_preserves_duplicate_and_reuses_clean_slot(native_
     assert pool.get_cached_block(b"d", [0]) == [second]
 
 
+def test_native_eviction_invalidates_lookup_but_keeps_a_live_block(native_pool_factory):
+    pool, physical = native_pool_factory(size=3)
+    first, last = pool.get_new_blocks(2)
+    cache_full(pool, first)
+    cache_partial(pool, first, 8)
+    cache_full(pool, last)
+    pool.free_blocks([last])
+    pool.evict_blocks({-1, len(pool.blocks), first.block_id})
+
+    assert pool.get_cached_block(b"b", [0]) is None
+    assert pool.get_cached_block(b"d", [0]) == [last]
+    assert first.block_hash is None and first.ref_cnt == 1
+    assert physical.allocated == {first.block_id, last.block_id}
+    pool.free_blocks([first])
+    assert physical.allocated == {last.block_id}
+    assert pool.reset_prefix_cache() and not physical.allocated
+
+
 def test_native_partial_promotion_drops_old_aliases_and_sets_boundary(native_pool_factory):
     pool, _ = native_pool_factory()
     block, = pool.get_new_blocks(1)
@@ -265,7 +285,7 @@ def test_native_partial_promotion_drops_old_aliases_and_sets_boundary(native_poo
     assert pool.get_cached_block(b"a", [0]) is None
     assert pool.get_cached_block(b"b", [0]) is None
     assert pool.get_cached_block(b"d", [0]) == [block]
-    assert pool._block_id_to_key[block.block_id] == block.block_hash
+    assert block.block_id not in pool.cached_block_hashes_by_block
 
 
 def test_native_cow_move_keeps_copy_endpoints_alive_then_reset_frees_cache(native_pool_factory):
@@ -296,7 +316,7 @@ def test_native_cow_move_keeps_copy_endpoints_alive_then_reset_frees_cache(nativ
     assert pool.get_cached_block(b"b", [0]) is None
     assert pool.get_cached_block(b"d", [0]) is None
     assert not pool.cached_block_hashes_by_block
-    assert not pool._block_id_to_key
+    assert destination.block_hash is None
 
 
 def test_native_cache_cap_evicts_all_aliases_through_existing_lru(native_pool_factory):
@@ -592,10 +612,10 @@ def test_native_event_allocation_failure_keeps_real_evictions(native_pool_factor
 
 @pytest.mark.parametrize("caching", [True, False])
 def test_mha_native_lifetimes(native_pool_factory, caching):
-    first, memory = native_pool_factory(size=4, enable_caching=caching, mha=True)
+    first, memory = native_pool_factory(size=4, enable_caching=caching, native_lifetimes=True)
     from vllm.v1.core.block_pool import BlockPool
 
-    second, other = native_pool_factory(size=4, enable_caching=caching, mha=True)
+    second, other = native_pool_factory(size=4, enable_caching=caching, native_lifetimes=True)
     assert type(first).free_blocks is BlockPool.free_blocks
     assert type(first).touch is BlockPool.touch
     live, cached, partial = first.get_new_blocks(3)
@@ -623,7 +643,7 @@ def test_mha_native_lifetimes(native_pool_factory, caching):
 def test_mha_capacity_miss_preserves_held_prefix(native_pool_factory, monkeypatch):
     from kvcached.utils import KVCachePoolExhausted
 
-    pool, physical = native_pool_factory(size=3, mha=True)
+    pool, physical = native_pool_factory(size=3, native_lifetimes=True)
     held, = pool.get_new_blocks(1)
     cache_full(pool, held)
     with pytest.raises(KVCachePoolExhausted):
@@ -649,3 +669,87 @@ def test_mha_capacity_miss_preserves_held_prefix(native_pool_factory, monkeypatc
     assert new is not held and new.ref_cnt == 1
     pool.free_blocks([held, new])
     assert pool.reset_prefix_cache() and not physical.allocated
+
+
+def hybrid_managers(pool, policy):
+    import torch
+    from vllm.v1 import kv_cache_interface as kv
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+
+    from kvcached.integration.vllm.model_runner_v2 import native_block_plan
+
+    attention = dict(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    state = dict(block_size=16, shapes=((2, 4),), dtypes=(torch.float16,))
+    other = SlidingWindowManager if policy == "window" else MambaManager
+    if hasattr(kv, "KVCacheGroup"):
+        spec = kv.AttentionSpec(**attention)
+        layer = (other.layer_config(spec, sliding_window=17) if policy == "window" else
+                 other.layer_config(kv.MambaSpec(**state), enable_prefix_caching=True))
+        groups = [kv.KVCacheGroup.from_layers({"aux": layer}),
+                  kv.KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)})]
+        inputs = groups
+    else:
+        aux = (kv.SlidingWindowSpec(**attention, sliding_window=17) if policy == "window" else
+               kv.MambaSpec(**state, mamba_cache_mode="align"))
+        inputs = [aux, kv.FullAttentionSpec(**attention)]
+        groups = [kv.KVCacheGroupSpec([name], spec) for name, spec in zip(("aux", "full"), inputs)]
+    assert native_block_plan(groups) == ((other, 16), (FullAttentionManager, 16))
+    return [cls(spec, block_pool=pool, enable_caching=True, kv_cache_group_id=i, scheduler_block_size=16)
+            for i, (cls, spec) in enumerate(zip((other, FullAttentionManager), inputs))]
+
+
+def test_native_window_retires_only_its_own_blocks(native_pool_factory):
+    pool, memory = native_pool_factory(size=7, native_lifetimes=True)
+    window, full = hybrid_managers(pool, "window")
+    dense = full.allocate_new_blocks("r", 48, 48)
+    sliding = list(window.allocate_new_blocks("r", 48, 48))
+    window.remove_skipped_blocks("r", 48)
+    assert window.req_to_blocks["r"] == [pool.null_block, pool.null_block, sliding[2]]
+    assert memory.allocated == {b.block_id for b in [*dense, sliding[2]]}
+    reused = full.allocate_new_blocks("r", 80, 80)
+    assert {b.block_id for b in reused} == {b.block_id for b in sliding[:2]}
+    window.free("r")
+    full.free("r")
+    assert not memory.allocated
+
+
+def test_native_mamba_copy_rolls_back_when_attention_runs_out(native_pool_factory):
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+
+    from kvcached.integration.vllm.allocation_attempt import AllocationAttempt
+    from kvcached.utils import KVCachePoolExhausted
+
+    pool, memory = native_pool_factory(size=4, native_lifetimes=True)
+    state, full = hybrid_managers(pool, "state")
+    source, = state.allocate_new_blocks("r", 8, 8)
+    pool.cache_partial_block(request(), source, 8, 0, 16)
+    state._partial_hit_reqs["r"] = (0, source)
+    blocker, = pool.get_new_blocks(1)
+    coordinator = types.SimpleNamespace(single_type_managers=[state, full], get_num_blocks_to_allocate=lambda: 2,
+                                       allocate_new_computed_blocks=lambda: None)
+    coordinator.allocate_new_blocks = types.MethodType(KVCacheCoordinator.allocate_new_blocks, coordinator)
+    attempt = AllocationAttempt(coordinator)
+    attempt.begin("r")
+    coordinator.get_num_blocks_to_allocate()
+    with pytest.raises(KVCachePoolExhausted):
+        coordinator.allocate_new_blocks("r", 12, 12)
+    attempt.rollback()
+    attempt.end()
+    assert pool.get_cached_block(b"b", [0]) == [source]
+    assert state.take_pending_cow_copies() == [] and source.ref_cnt == 1
+    assert memory.allocated == {source.block_id, blocker.block_id}
+
+    pool.free_blocks([blocker])
+    coordinator.allocate_new_blocks("r", 12, 12)
+    (src, dst), = state.take_pending_cow_copies()
+    state.free("r")
+    full.free("r")
+    assert memory.allocated == {src.block_id, dst.block_id}
+    assert not pool.reset_prefix_cache()
+    pool.free_blocks([src, dst])
+    assert pool.get_cached_block(b"b", [0]) == [dst]
+    assert pool.reset_prefix_cache() and not memory.allocated
