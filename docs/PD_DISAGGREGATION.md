@@ -53,20 +53,23 @@ Run from the repository root on a CUDA machine that already has a vLLM version
 kvcached supports:
 
 ```bash
-INSTALL_VLLM=0 bash tools/run_vllm_nixl_pd_smoke.sh
+bash tools/run_vllm_nixl_pd_smoke.sh
 ```
 
-Without `INSTALL_VLLM=0` the script first installs the vLLM version in
+The script uses the vLLM that is installed and does not install or replace it.
+It installs kvcached from the checkout (`INSTALL_EDITABLE=1`) and, when they
+are missing, `pytest` and `nixl` (`INSTALL_DEPS=1`).
+
+`INSTALL_VLLM=1` is opt-in: the script then first installs the vLLM version in
 `VLLM_VERSION`, replacing the one that is installed. Its default `VLLM_VERSION`
 (0.10.2) is older than the vLLM range kvcached supports (0.20.0 and later), and
 its `transformers<5` and `huggingface-hub<1` pins cannot be combined with vLLM
 0.34 or 0.35, which require `transformers>=5.16.1` and `huggingface_hub>=2.0.0`.
-For those versions install vLLM yourself and keep `INSTALL_VLLM=0`.
+For those versions install vLLM yourself.
 
 Useful overrides:
 
 ```bash
-INSTALL_VLLM=0 \
 MODEL=Qwen/Qwen2.5-1.5B-Instruct \
 PREFILL_GPU=0 \
 DECODE_GPU=1 \
@@ -147,7 +150,7 @@ one decode server:
 | `--kv-transfer-config` | Result |
 |---|---|
 | `"kv_connector": "LMCacheConnectorV1"` | Engine fails at startup: `No module named 'lmcache.integration.vllm.vllm_v1_adapter'`. |
-| The same with `"use_native": true` | Engine fails at startup: `cannot import name 'CudaIPCWrapper' from 'lmcache.v1.multiprocess.custom_types'`. |
+| The same with `"kv_connector_extra_config": {"use_native": true}` | Engine fails at startup: `cannot import name 'CudaIPCWrapper' from 'lmcache.v1.multiprocess.custom_types'`. |
 | `"kv_connector": "LMCacheConnectorV1Dynamic"`, `"kv_connector_module_path": "lmcache.integration.vllm.lmcache_connector_v1"` | The decode server retrieves the transferred KV (512 of 512 tokens), then its engine stops with `Unable to determine preemption status ... unsupported vLLM version`. |
 
 LMCache 0.5.9 no longer ships that in-process connector. Its remaining
@@ -170,8 +173,8 @@ connector registers or exports GPU memory that KVCached can remap`.
    and post the generated `summary.jsonl` plus log paths. It has passed on one
    arm64 host with one shared GPU (vLLM 0.35.0, host-staged transfer, pull and
    push).
-2. Update the smoke script's install step (the `VLLM_VERSION` default and its
-   dependency pins) so that the default command installs a vLLM version
-   kvcached supports.
+2. Update the smoke script's opt-in install step (`INSTALL_VLLM=1`: the
+   `VLLM_VERSION` default and its dependency pins) so that it installs a vLLM
+   version kvcached supports.
 3. Mark a connector `Smoke-tested` only after a reproducible command and
    pass/fail criteria exist in the repository.

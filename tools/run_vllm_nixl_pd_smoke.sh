@@ -4,15 +4,20 @@
 
 # Temporary end-to-end smoke test for kvcached + vLLM NixlConnector P/D disagg.
 #
-# Intended use on a GPU box/container. The default install path targets the
-# RunPod "PyTorch 2.8.0 / CUDA 12.8" template and pins vLLM to avoid pulling
-# CUDA 13 wheels.
+# Intended use on a GPU box/container that already has a vLLM version kvcached
+# supports. The script uses that vLLM and does not install or replace it:
 #
 #   bash tools/run_vllm_nixl_pd_smoke.sh
 #
+# INSTALL_VLLM=1 is opt-in. The script then first installs the pinned vLLM in
+# VLLM_VERSION (default 0.10.2), replacing the installed one. That path targets
+# the RunPod "PyTorch 2.8.0 / CUDA 12.8" template and pins vLLM to avoid pulling
+# CUDA 13 wheels. Its default version is older than the vLLM range kvcached
+# supports, and it cannot install vLLM 0.34 or newer: its transformers and
+# huggingface-hub pins are older than those versions require.
+#
 # Useful overrides:
 #
-#   INSTALL_VLLM=0 \
 #   MODEL=Qwen/Qwen2.5-1.5B-Instruct \
 #   PREFILL_GPU=0 DECODE_GPU=1 \
 #   GPU_MEMORY_UTILIZATION=0.35 \
@@ -37,9 +42,6 @@
 # Set NIXL_TRANSFER_MODE=push to run the connector in push mode
 # (NixlPushConnector) instead of vLLM's default, pull. vLLM reads transfer_mode
 # from 0.34 on, so the script refuses push on older versions.
-# The install step (INSTALL_VLLM=1, the default) cannot install vLLM 0.34 or
-# newer: its transformers and huggingface-hub pins are older than those
-# versions require. Install vLLM yourself and run with INSTALL_VLLM=0.
 # With one GPU both servers share it.
 
 set -euo pipefail
@@ -70,7 +72,9 @@ WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-15}"
 LOG_TAIL_LINES="${LOG_TAIL_LINES:-240}"
 INSTALL_EDITABLE="${INSTALL_EDITABLE:-1}"
 INSTALL_DEPS="${INSTALL_DEPS:-1}"
-INSTALL_VLLM="${INSTALL_VLLM:-1}"
+# Opt-in: 1 installs the pinned vLLM in VLLM_VERSION, replacing the installed
+# one. The default uses the vLLM that is already installed.
+INSTALL_VLLM="${INSTALL_VLLM:-0}"
 RUN_UNIT_TESTS="${RUN_UNIT_TESTS:-1}"
 RUN_BASELINE="${RUN_BASELINE:-1}"
 KVCACHED_NIXL_CONTIGUOUS_LAYOUT="${KVCACHED_NIXL_CONTIGUOUS_LAYOUT:-false}"
@@ -266,7 +270,7 @@ wait_for_server() {
 }
 
 check_torch_cuda() {
-  log "Checking Torch/CUDA before installing vLLM"
+  log "Checking Torch/CUDA"
   python - <<'PY' || return 1
 import sys
 
@@ -320,7 +324,7 @@ PY
     "vllm==${VLLM_VERSION}" \
     nixl \
     pytest; then
-    die "pip could not install vLLM ${VLLM_VERSION}; see its output above. This step pins transformers<5 and huggingface-hub<1, which vLLM 0.34+ cannot use: install such a version yourself and run with INSTALL_VLLM=0"
+    die "pip could not install vLLM ${VLLM_VERSION}; see its output above. This step pins transformers<5 and huggingface-hub<1, which vLLM 0.34+ cannot use: install such a version yourself and run without INSTALL_VLLM=1"
   fi
 
   hash -r
@@ -896,7 +900,11 @@ main() {
   log "Expected substring: ${EXPECTED_SUBSTRING:-<none>}"
   log "Strict expected substring: ${STRICT_EXPECTED_SUBSTRING}"
   log "Minimum remote blocks: ${MIN_REMOTE_BLOCKS}"
-  log "Pinned vLLM version: ${VLLM_VERSION}; INSTALL_VLLM=${INSTALL_VLLM}"
+  if [[ "${INSTALL_VLLM}" == "1" ]]; then
+    log "INSTALL_VLLM=1: installing pinned vLLM ${VLLM_VERSION} unless it is already installed"
+  else
+    log "INSTALL_VLLM=${INSTALL_VLLM}: using the installed vLLM"
+  fi
   log "Run baseline first: ${RUN_BASELINE}"
   log "kvcached NIXL contiguous layout: ${KVCACHED_NIXL_CONTIGUOUS_LAYOUT}"
   log "vLLM logging level: ${VLLM_LOGGING_LEVEL}; NIXL log level: ${NIXL_LOG_LEVEL}"
@@ -908,7 +916,12 @@ main() {
   check_torch_cuda || die "Torch/CUDA is not usable. Use the RunPod PyTorch 2.8.0 CUDA 12.8 template or fix the pod before running this test."
   install_vllm_stack
   ensure_python_deps
-  command -v "${VLLM_BIN}" >/dev/null 2>&1 || die "vLLM binary not found after install: ${VLLM_BIN}"
+  if ! command -v "${VLLM_BIN}" >/dev/null 2>&1; then
+    if [[ "${INSTALL_VLLM}" == "1" ]]; then
+      die "vLLM binary not found after install: ${VLLM_BIN}"
+    fi
+    die "vLLM binary not found: ${VLLM_BIN}. Install a vLLM version kvcached supports first; this script installs vLLM only with INSTALL_VLLM=1"
+  fi
   detect_vllm_version
   resolve_transfer_options
   log "KV buffer device: ${KV_BUFFER_DEVICE:-vLLM default}"
