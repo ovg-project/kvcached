@@ -43,6 +43,8 @@ class Manager:
 
 class Allocator:
     device = "cpu"
+    storage = None
+    has_window_pool = False
 
     def __init__(self, manager, page_size):
         self.kvcached_allocator = manager
@@ -66,6 +68,22 @@ def native():
     base = pytest.importorskip("sglang.srt.mem_cache.base_prefix_cache")
     init = pytest.importorskip("sglang.srt.mem_cache.cache_init_params")
     return types.SimpleNamespace(unified=unified, base=base, init=init)
+
+
+def _tree_options(native, swa, page_size):
+    if "tree_slots" in native.init.CacheInitParams.__dataclass_fields__:
+        from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TREE_WINDOW, TreeSlot
+
+        slots: tuple = (TreeSlot(component="FULL", family=TREE_TOKEN),)
+        if swa:
+            slots += (TreeSlot(component="SWA", family=TREE_WINDOW, window=2 * page_size),)
+        # The eviction and backup assertions inspect actual Python tree nodes.
+        return {"tree_slots": slots, "tree_core_backend": "python"}
+
+    components: tuple = (native.unified.BASE_COMPONENT_TYPE,)
+    if swa:
+        components += (native.unified.ComponentType.SWA,)
+    return {"tree_components": components}
 
 
 def make_cache(native, blocks, page_size=1, policy="lru", swa=False, device="cpu"):
@@ -113,10 +131,7 @@ def make_cache(native, blocks, page_size=1, policy="lru", swa=False, device="cpu
             req_to_token_pool=None,
             token_to_kv_pool_allocator=allocator,
             page_size=page_size,
-            tree_components=(
-                (native.unified.BASE_COMPONENT_TYPE, native.unified.ComponentType.SWA)
-                if swa else (native.unified.BASE_COMPONENT_TYPE,)
-            ),
+            **_tree_options(native, swa, page_size),
             sliding_window_size=2 * page_size if swa else None,
             eviction_policy=policy,
         )
@@ -139,6 +154,9 @@ def match(native, cache, tokens):
             key=native.unified.RadixKey(token_ids=array("q", tokens)),
         )
     )
+    if hasattr(result, "device_prefix_len"):
+        path = cache.path_device_indices(result.last_device_node)
+        return path[:result.device_prefix_len].tolist(), result.last_device_node
     return result.device_indices.tolist(), result.last_device_node
 
 
@@ -355,7 +373,8 @@ def _check_retracted_host_match(scheduler):
             req.reset_for_retract()
         assert retention.request_slot(req) is None
         req.init_next_round_input(cache)
-        assert req.prefix_indices.numel() == 0 and req.host_hit_length == int(resumed)
+        prefix_len = req.prefix_len if hasattr(req, "prefix_len") else req.prefix_indices.numel()
+        assert prefix_len == 0 and req.host_hit_length == int(resumed)
 
 
 def _install_retention_scheduler(cache, patch):
@@ -373,7 +392,9 @@ def _install_retention_scheduler(cache, patch):
     module = types.ModuleType("scheduler")
     setattr(module, "Scheduler", Scheduler)
     cache._enforce_prefix_cache_retention = lambda _: None
-    cache.cache_controller = types.SimpleNamespace(write_policy="write_through", ack_write_queue=[], ack_load_queue=[])
+    cache.cache_controller = types.SimpleNamespace(
+        write_policy="write_through", ack_write_queue=[], ack_load_queue=[], start_writing=lambda: None,
+    )
     # Exercise the installed registry, version filter and scheduler constructor.
     # Other engine patches and model initialization are outside this cache fixture.
     def apply_selected(manager, hook):

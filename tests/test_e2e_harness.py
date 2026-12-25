@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from e2e import client as cl
 from e2e.matrix import ENGINES, PROFILES, Case, Group
-from e2e.run import CaseResult, compare_with_native, ipc_name, parse_log
+from e2e.run import CaseResult, apc_prompts_for, compare_with_native, ipc_name, parse_log
 
 VLLM_LOG = """\
 [kvcached][INFO] Successfully patched vllm: nixl_connector_compat, elastic_block_pool, \
@@ -135,6 +135,7 @@ def test_multirank_pcp_requires_all_four_workers():
             [], 0, stdout=json.dumps(state).encode())
         result = CaseResult(case.name)
         rank_requests(container, server, result)
+        assert container.exec.call_args.args[0].startswith("cd /tmp && python3 -c ")
         assert [c.name for c in result.checks if not c.ok] == (
             [] if workers == [2, 2] else ["rank_membership"])
 
@@ -324,6 +325,24 @@ def test_tp_miss_checks_read_only_the_contention_phase(tmp_path):
 
 def test_ipc_name_is_shm_safe():
     assert ipc_name("vllm-qwen05b-kv_c1", "1007") == "e2e_1007_vllm_qwen05b_kv_c1"
+
+
+def test_qwen35_tp2_apc_uses_distinct_excerpts_from_the_shared_document():
+    original = cl.apc_prompts()
+    prefix = cl.long_document(1300, 4242) + "\n\n"
+    prompts = apc_prompts_for(Case("vllm", "qwen35_9b", None, tp=2))
+    assert len(prompts) == len(set(prompts)) == 4
+    for prompt in prompts:
+        assert prompt.startswith(prefix)
+        cue = prompt.splitlines()[-1]
+        assert len(cue.split()) == 8
+        assert prefix.count(cue) == 1
+        assert len(prefix.split(cue)[1].split()) >= 32
+    for layout in ("c1", "c0"):
+        assert apc_prompts_for(Case("vllm", "qwen35_9b", layout, tp=2)) == prompts
+    assert apc_prompts_for(Case("sglang", "qwen35_9b", None, tp=2)) == original
+    assert apc_prompts_for(Case("vllm", "qwen35_9b", None)) == original
+    assert apc_prompts_for(Case("vllm", "qwen05b", None, tp=2)) == original
 
 
 def test_first_divergence():
@@ -697,13 +716,22 @@ def _retention_check(tmp_path, ct):
     return setup, log.read_text() if log.exists() else None
 
 
+def _retention_probe(version):
+    from kvcached.integration.sglang.hicache import HICACHE_RANGE
+    from kvcached.integration.version_utils import VersionRange
+
+    return json.dumps([VersionRange(HICACHE_RANGE).contains(version), version, HICACHE_RANGE]).encode()
+
+
 def test_retention_check_is_left_out_outside_hicache_range(tmp_path):
-    # SGLang 1.0.0: kvcached registers no HiCache patch, so there is nothing
+    from kvcached.integration.sglang.hicache import HICACHE_RANGE
+
+    # SGLang 0.5.17: kvcached registers no HiCache patch, so there is nothing
     # to test. The setup passes with the install alone and the log says why.
-    ct = _RetentionContainer((0, b'[false, "1.0.0", ">=0.5.18,<0.5.21.dev0"]\n'))
+    ct = _RetentionContainer((0, _retention_probe("0.5.17")))
     setup, log = _retention_check(tmp_path, ct)
     assert [c.name for c in setup.checks] == ["install_kvcached"] and setup.ok
-    assert log == "Not run: SGLang 1.0.0 is outside HICACHE_RANGE >=0.5.18,<0.5.21.dev0\n"
+    assert log == f"Not run: SGLang 0.5.17 is outside HICACHE_RANGE {HICACHE_RANGE}\n"
     assert ct.ran == ["probe"]
 
 
@@ -714,7 +742,7 @@ def test_retention_check_is_left_out_outside_hicache_range(tmp_path):
     ((1, b"FAILED tests/test_x.py::test_y\n"), False),
 ])
 def test_retention_check_runs_inside_hicache_range(tmp_path, test, ok):
-    ct = _RetentionContainer((0, b'warning\n[true, "0.5.20", ">=0.5.18,<0.5.21.dev0"]\n'), test)
+    ct = _RetentionContainer((0, b"warning\n" + _retention_probe("1.0.0")), test)
     setup, log = _retention_check(tmp_path, ct)
     check = setup.checks[-1]
     assert (check.name, check.ok) == ("unified_hicache_retention", ok)

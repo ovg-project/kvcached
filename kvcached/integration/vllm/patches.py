@@ -37,7 +37,12 @@ from kvcached.prefix_cache_retention import (
     _apply_prefix_cache_retention_update,
     _read_prefix_cache_retention_update,
 )
-from kvcached.utils import KVCachedConfigError, KVCachePoolExhausted, get_kvcached_logger
+from kvcached.utils import (
+    KVCachedConfigError,
+    KVCachePoolExhausted,
+    get_kvcached_logger,
+    replica_ipc_name as _replica_name,
+)
 
 if TYPE_CHECKING:
     # These types are imported from vLLM at runtime via getattr()
@@ -427,6 +432,34 @@ def stage_worker_count(parallel_config: Any) -> int:
     the TP group, so every PCP rank owns a KV cache that must be mapped too."""
     return int(parallel_config.tensor_parallel_size) * int(
         getattr(parallel_config, "prefill_context_parallel_size", 1))
+
+
+def _bind_replica(parallel_config: Any) -> dict[str, str]:
+    # vLLM resets rank and size to 0/1 for independent dense engines. The
+    # index still identifies the scheduler, regardless of MoE collectives.
+    index = getattr(parallel_config, "data_parallel_index", None)
+    if index is None:
+        index = getattr(parallel_config, "data_parallel_rank", 0)
+    if not index:
+        return {}
+    from kvcached import tp_ipc_util, utils
+
+    name = _replica_name(utils.DEFAULT_IPC_NAME, index)
+    # EngineCore owns one scheduler for its process lifetime. Spawned workers
+    # inherit the environment; the core and forked workers already imported
+    # the IPC modules, so bind their namespace before creating any pools.
+    os.environ["KVCACHED_IPC_NAME"] = name
+    utils.DEFAULT_IPC_NAME = name
+    tp_ipc_util.SOCKET_DIR = utils.get_tp_socket_dir(name)
+    # A TP1 in-process worker reuses the core's allocator. Match its device
+    # before Worker.init_device() selects it, even when cuda:0 is current.
+    local_gpu = getattr(parallel_config, "get_local_gpu_index", None)
+    if local_gpu is not None:
+        from vllm.platforms import current_platform
+
+        visible = current_platform.logical_device_id_to_visible_device_id(local_gpu(0))
+        return {"device": f"cuda:{visible}"}
+    return {}
 
 
 def stage_rank_and_size(parallel_config: Any) -> tuple[int, int]:
@@ -1232,6 +1265,10 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
                 return free + len(self._evictable_blocks) if self.enable_prefix_cache else free
 
             def begin_demand_step(self) -> None:
+                # vLLM checks the full prompt before allocating. Once a smaller
+                # limit has converged, a waiting request can fail that check
+                # forever and prevent idle callbacks from applying a raise.
+                self.kv_cache_manager.apply_resize_target()
                 self.kv_cache_manager.take_step_alloc_blocks()
                 if self._dense_blocks is not None:
                     self._dense_blocks.step_blocks = 0
@@ -1509,6 +1546,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                         "external_launcher; use the mp executor or disable kvcached"
                     )
                 os.environ["KVCACHED_PP_SIZE"] = str(pp_size)
+                replica = _bind_replica(parallel_config)
 
                 # Keep worker ranks local to each PP stage. A negative PP rank
                 # marks coordinator operations that must reach every stage.
@@ -1518,6 +1556,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                     pp_rank=-1 if pp_size > 1 else 0,
                     is_worker=False,
                     async_sched=_should_enable_async_sched(vllm_config),
+                    **replica,
                 )
             result = original_init(self, vllm_config, *args, **kwargs)
             if enable_kvcached():
@@ -1858,11 +1897,35 @@ def _capture_engine_resources(owner: Any, processes: tuple[Any, ...],
     # Socket discovery is best effort; it must not disable child shutdown on
     # SIGTERM when a directory is missing or its identity cannot be captured.
     try:
-        sockets = _capture_worker_sockets(parallel_config)
+        directories = getattr(owner, "_kvcached_headless_socket_dir", None)
+        if directories is None:
+            sockets = _capture_worker_sockets(parallel_config)
+        else:
+            from kvcached.utils import WorkerSocketCleanup
+            sockets = WorkerSocketCleanup.for_paths(
+                _owned_worker_paths(parallel_config, directories))
         if all(process.exitcode is None for process in processes):
             owner._kvcached_worker_sockets = sockets
     except Exception as error:
         logger.warning("Cannot remember worker socket ownership: %s", error)
+
+
+def _worker_socket_dirs(parallel_config: Any) -> tuple[str, ...]:
+    from kvcached.utils import DEFAULT_IPC_NAME, get_tp_socket_dir
+
+    start = getattr(parallel_config, "data_parallel_rank", 0)
+    count = getattr(parallel_config, "data_parallel_size_local", 1)
+    return tuple(get_tp_socket_dir(_replica_name(DEFAULT_IPC_NAME, index))
+                 for index in range(start, start + count))
+
+
+def _owned_worker_paths(parallel_config: Any, directories: tuple[str, ...]) -> list[str]:
+    from kvcached.utils import get_tp_worker_socket_path
+
+    return [get_tp_worker_socket_path(path, rank, pp_rank)
+            for path in directories
+            for pp_rank in range(max(int(parallel_config.pipeline_parallel_size), 1))
+            for rank in range(max(stage_worker_count(parallel_config), 1))]
 
 
 def _capture_worker_sockets(parallel_config: Any) -> Any:
@@ -1870,11 +1933,10 @@ def _capture_worker_sockets(parallel_config: Any) -> Any:
     workers in each PP stage directory; None without a parallel config."""
     if parallel_config is None:
         return None
-    from kvcached.utils import WorkerSocketCleanup, get_tp_socket_dir
+    from kvcached.utils import WorkerSocketCleanup
 
-    return WorkerSocketCleanup(get_tp_socket_dir(),
-                               stage_worker_count(parallel_config),
-                               int(parallel_config.pipeline_parallel_size))
+    return WorkerSocketCleanup.for_paths(
+        _owned_worker_paths(parallel_config, _worker_socket_dirs(parallel_config)))
 
 
 def _cleanup_stopped_engine_sockets(processes: tuple[Any, ...],
@@ -2031,6 +2093,7 @@ class CoreEngineProcManagerPatch(VersionAwarePatch, BasePatch):
 
         original_init = CoreEngineProcManager.__init__
         init_signature = inspect.signature(original_init)
+        spawn_lock = threading.RLock()
 
         @wraps(original_init)
         def _patched_manager_init(self, *args: Any, **kwargs: Any):
@@ -2042,16 +2105,34 @@ class CoreEngineProcManagerPatch(VersionAwarePatch, BasePatch):
                     self._kvcached_parallel_config = getattr(
                         arguments.get("vllm_config"), "parallel_config", None)
                     if arguments.get("local_client") is False:
-                        from kvcached.utils import get_tp_socket_dir
-
                         # A pre-existing socket directory cannot be adopted by a
                         # new headless owner. Preserve its conservative fallback.
-                        path = get_tp_socket_dir()
-                        if not os.path.exists(path):
-                            self._kvcached_headless_socket_dir = path
+                        paths = _worker_socket_dirs(self._kvcached_parallel_config)
+                        self._kvcached_headless_socket_dir = tuple(
+                            path for path in paths if not os.path.exists(path))
                 except Exception as e:
                     logger.warning("Cannot prepare headless socket capture: %s", e)
-            original_init(self, *args, **kwargs)
+            config = self._kvcached_parallel_config
+            if not (getattr(config, "data_parallel_size", 1) > 1
+                    or getattr(config, "data_parallel_size_local", 1) > 1
+                    or getattr(config, "data_parallel_rank", 0)):
+                return original_init(self, *args, **kwargs)
+
+            # A late-spawned core must not probe again after replica zero has
+            # created its segment. All cores need the supervisor's base name.
+            from kvcached.utils import DEFAULT_IPC_NAME
+            with spawn_lock:
+                previous = os.environ.get("KVCACHED_IPC_NAME")
+                if previous:
+                    return original_init(self, *args, **kwargs)
+                os.environ["KVCACHED_IPC_NAME"] = DEFAULT_IPC_NAME
+                try:
+                    return original_init(self, *args, **kwargs)
+                finally:
+                    if previous is None:
+                        os.environ.pop("KVCACHED_IPC_NAME", None)
+                    else:
+                        os.environ["KVCACHED_IPC_NAME"] = previous
 
         original_monitor = getattr(CoreEngineProcManager, "monitor_engine_liveness", None)
         if original_monitor is not None:
@@ -2066,8 +2147,8 @@ class CoreEngineProcManagerPatch(VersionAwarePatch, BasePatch):
                     from kvcached.utils import register_owner_sigterm_cleanup
 
                     register_owner_sigterm_cleanup(self.shutdown)
-                path = getattr(self, "_kvcached_headless_socket_dir", None)
-                if path is not None and not hasattr(self, "_kvcached_owner_captured"):
+                directories = getattr(self, "_kvcached_headless_socket_dir", None)
+                if directories and not hasattr(self, "_kvcached_owner_captured"):
                     stop = threading.Event()
                     processes = tuple(self.processes)
 
@@ -2077,11 +2158,7 @@ class CoreEngineProcManagerPatch(VersionAwarePatch, BasePatch):
                                 if not processes or any(p.exitcode is not None for p in processes):
                                     return
                                 config = getattr(self, "_kvcached_parallel_config", None)
-                                from kvcached.utils import get_tp_worker_socket_path
-                                paths = [] if config is None else [
-                                    get_tp_worker_socket_path(path, rank, pp_rank)
-                                    for pp_rank in range(max(int(config.pipeline_parallel_size), 1))
-                                    for rank in range(max(stage_worker_count(config), 1))]
+                                paths = [] if config is None else _owned_worker_paths(config, directories)
                                 if paths and all(os.path.exists(item) for item in paths):
                                     _capture_engine_resources(
                                         self, processes, self._kvcached_parallel_config)

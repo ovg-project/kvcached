@@ -694,6 +694,97 @@ def socket_owner(request, monkeypatch, tmp_path, vllm_modules):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_dp_spawn_inherits_resolved_base_even_if_segment_exists(monkeypatch, vllm_modules):
+    _, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.delenv("KVCACHED_IPC_NAME", raising=False)
+    monkeypatch.setattr(kv_utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(kv_utils, "_ipc_segment_exists", lambda name: True)
+    config = _parallel_config(1)
+    config.parallel_config.data_parallel_size_local = 2
+    mod = _fake_engine_utils_module(lambda owner: None)
+
+    def spawn(self, vllm_config):
+        assert kv_utils._obtain_default_ipc_name() == "engine"
+        raise RuntimeError("second core failed")
+
+    mod.CoreEngineProcManager.__init__ = spawn
+    assert patches.CoreEngineProcManagerPatch().patch_manager_shutdown(mod)
+    with pytest.raises(RuntimeError, match="second core failed"):
+        mod.CoreEngineProcManager(vllm_config=config)
+    assert "KVCACHED_IPC_NAME" not in os.environ
+
+
+def test_dp_headless_only_claims_new_replica_directory(tmp_path, monkeypatch, vllm_modules):
+    _, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(kv_utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(kv_utils, "TP_SOCKET_DIR_ROOT", str(tmp_path))
+    monkeypatch.setattr(kv_utils, "_accepts_connections", lambda path: False)
+    config = _parallel_config(1)
+    config.parallel_config.data_parallel_size_local = 2
+    fresh, old = [tmp_path / os.path.basename(kv_utils.get_tp_socket_dir(name)) / "w0.sock"
+                  for name in ("engine", "engine_dp1")]
+    old.parent.mkdir()
+    old.touch()
+    mod = _fake_engine_utils_module(lambda owner: None)
+    captured = threading.Event()
+    capture = patches._capture_engine_resources
+
+    def observe(*args):
+        capture(*args)
+        captured.set()
+
+    def spawn(self, vllm_config, local_client):
+        self._stop_test_children = True
+        self.processes = [types.SimpleNamespace(exitcode=None, join=mock.Mock())]
+        fresh.parent.mkdir()
+        fresh.touch()
+
+    monkeypatch.setattr(patches, "_capture_engine_resources", observe)
+    mod.CoreEngineProcManager.__init__ = spawn
+    mod.CoreEngineProcManager.monitor_engine_liveness = lambda owner: captured.wait(5)
+    assert patches.CoreEngineProcManagerPatch().patch_manager_shutdown(mod)
+    manager = mod.CoreEngineProcManager(vllm_config=config, local_client=False)
+    assert manager.monitor_engine_liveness()
+    manager.shutdown()
+    assert old.exists() and not fresh.exists()
+
+
+@pytest.mark.parametrize("start,count", [(0, 2), (1, 1)])
+def test_dp_owner_removes_only_its_original_worker_nodes(
+    start, count, tmp_path, monkeypatch, vllm_modules,
+):
+    _, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(kv_utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(kv_utils, "TP_SOCKET_DIR_ROOT", str(tmp_path))
+    # Use real file identities and simulate only the socket liveness probe.
+    monkeypatch.setattr(kv_utils, "_accepts_connections", lambda path: False)
+    nodes = {}
+    for dp, name in enumerate(("engine", "engine_dp1", "engine_dp2")):
+        directory = tmp_path / os.path.basename(kv_utils.get_tp_socket_dir(name))
+        directory.mkdir()
+        for rank in (0, 1):
+            node = directory / f"w{rank}.sock"
+            node.touch()
+            nodes[dp, rank] = node
+
+    config = _parallel_config(2)
+    config.parallel_config.data_parallel_rank = start
+    config.parallel_config.data_parallel_size_local = count
+    mod = _fake_engine_utils_module(lambda owner: None)
+    assert patches.CoreEngineProcManagerPatch().patch_manager_shutdown(mod)
+    manager = mod.CoreEngineProcManager(vllm_config=config)
+    replacement = nodes[1, 0]
+    replacement.rename(tmp_path / "old-worker")
+    replacement.touch()
+    manager.shutdown()
+    for (dp, rank), node in nodes.items():
+        owned = start <= dp < start + count
+        assert node.exists() == (not owned or node == replacement)
+
+
 def test_group_sigterm_leaves_no_worker_socket_directory(socket_owner):
     """The process-group SIGTERM shape from the #482 two-GPU run: vLLM's
     process manager kills the engine tree before Worker.shutdown() runs,

@@ -15,6 +15,7 @@ from kv_control import (
     parse_instance_env,
     resolve_ipc_name,
 )
+from kv_policy import KVInstanceTarget, KVPolicyConfig, parse_kv_target
 
 from kvcached.utils import get_kvcached_logger
 
@@ -136,6 +137,47 @@ def resolve_kv_ledger_dir(
             f"managed instances require multiple {_LEDGER_DIR_ENV} values: "
             f"{details}")
     return next(iter(dirs), None)
+
+
+_POLICY_KEYS = ("enabled", "check_interval_seconds",
+                "request_rate_window_seconds")
+
+
+def extract_kv_policy(
+    raw_cfg: Dict[str, Any]
+) -> tuple[KVPolicyConfig, Dict[str, KVInstanceTarget]]:
+    """Parse ``kvcached_policy`` and per-instance policy targets from YAML."""
+    section = raw_cfg.get("kvcached_policy") or {}
+    if not isinstance(section, dict):
+        raise ValueError("'kvcached_policy' must be a mapping")
+    unknown = sorted(set(section) - set(_POLICY_KEYS))
+    if unknown:
+        raise ValueError(
+            f"unknown kvcached_policy keys: {', '.join(unknown)}; "
+            f"allowed keys are {', '.join(_POLICY_KEYS)}")
+    config = KVPolicyConfig(
+        enabled=section.get("enabled", False),
+        check_interval_seconds=section.get(
+            "check_interval_seconds", KVPolicyConfig.check_interval_seconds),
+        request_rate_window_seconds=section.get(
+            "request_rate_window_seconds",
+            KVPolicyConfig.request_rate_window_seconds),
+    )
+    if not config.enabled:
+        return config, {}
+    global_env = extract_global_kvcached_env(raw_cfg)
+    targets: Dict[str, KVInstanceTarget] = {}
+    for inst in raw_cfg.get("instances", []):
+        target = parse_kv_target(inst, global_env=global_env)
+        if target is not None:
+            model = inst["model"]
+            if model in targets:
+                raise ValueError(
+                    f"ambiguous model {model!r}: multiple instances define "
+                    "'kvcached_control' targets")
+            targets[model] = target
+    check_unique_ipc_names({m: t.ipc_name for m, t in targets.items()})
+    return config, targets
 
 
 def extract_kv_instances(raw_cfg: Dict[str, Any]) -> Dict[str, str]:
