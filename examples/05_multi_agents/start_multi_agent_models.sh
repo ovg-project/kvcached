@@ -6,7 +6,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Defaults for multi-agent system
 DEFAULT_RESEARCH_ENGINE="vllm"      # vllm | sglang
 DEFAULT_WRITING_ENGINE="vllm"       # vllm | sglang
-DEFAULT_RESEARCH_MODEL="meta-llama/Llama-3.2-3B"
+DEFAULT_RESEARCH_MODEL="meta-llama/Llama-3.2-3B-Instruct"
 DEFAULT_WRITING_MODEL="Qwen/Qwen3-4B"
 DEFAULT_RESEARCH_PORT=12346
 DEFAULT_WRITING_PORT=12347
@@ -52,7 +52,7 @@ Examples:
   $0
 
   # Use custom models optimized for different tasks
-  $0 --research-model meta-llama/Llama-3.2-3B --writing-model Qwen/Qwen3-8B
+  $0 --research-model meta-llama/Llama-3.2-3B-Instruct --writing-model Qwen/Qwen3-8B
 
   # Mixed engines with custom venv paths
   $0 --research-engine vllm --writing-engine sglang \
