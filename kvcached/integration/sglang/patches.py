@@ -842,6 +842,7 @@ def _sglang_prefill_retry_budgets(adder: Any) -> Any:
         window = "remaining_window_tokens" if hasattr(type(memory), "remaining_window_tokens") else "remaining_swa"
         has_window = adder.is_hybrid_swa
         has_slots = getattr(adder, "rem_mamba_slots", None) is not None
+        has_state_cache = has_slots and _sglang_has_state_cache(adder)
         state_slots = getattr(memory, "has_state_slots", False)
 
         def capacities():
@@ -850,7 +851,7 @@ def _sglang_prefill_retry_budgets(adder: Any) -> Any:
                 values.append(getattr(memory, window) + memory.swa_offset)
             if has_slots:
                 free = memory.allocator.mamba_allocator.schedulable_available_size()
-                values.append(free + (memory.tree_cache.mamba_evictable_size() if _sglang_has_state_cache(adder) else 0))
+                values.append(free + (memory.tree_cache.mamba_evictable_size() if has_state_cache else 0))
             elif state_slots:
                 # Match fixed-pool PrefillBudget.state_slots_fit in 1.0.1.
                 cache = memory.tree_cache
