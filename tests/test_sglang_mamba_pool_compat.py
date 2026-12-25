@@ -556,8 +556,12 @@ def elastic_state_pool_factory(monkeypatch):
                 "cell_size": 128,
             }
 
+        def get_kv_cache_manager(**options):
+            assert options["per_layer"] is not contiguous
+            return FakeManager()
+
         kvi.alloc_mamba_states = alloc_mamba_states
-        kvi.get_kv_cache_manager = lambda **kwargs: FakeManager()
+        kvi.get_kv_cache_manager = get_kv_cache_manager
         _install_interfaces_module(monkeypatch, kvi)
 
         module: Any = types.ModuleType("sglang.srt.mem_cache.memory_pool")
@@ -870,3 +874,18 @@ def test_hicache_descriptor_keeps_all_checkpoint_layers(
                 expected = current.temporal_per_layer[i] if field == "temporal" else current.conv_per_layer[0][i]
             assert layers[i].device == state.device
             assert layers[i].data_ptr() == expected.data_ptr()
+
+
+def test_per_layer_mamba_state_blocks_fused_tracking(elastic_state_pool_factory):
+    pool = elastic_state_pool_factory(contiguous=False)
+    cache = pool.mamba_cache
+    assert not hasattr(cache.conv[0], "dim")
+    assert not hasattr(cache.temporal, "dim")
+    assert not cache.conv[0].is_contiguous() and not cache.temporal.is_contiguous()
+    assert cache.conv[0].shape == (2, 9, 4, 3)
+    assert cache.temporal[1] is cache.at_layer_idx(1).temporal
+
+
+def test_speculative_decoding_rejects_per_layer_mamba_pool(elastic_state_pool_factory):
+    with pytest.raises(NotImplementedError, match="speculative decoding"):
+        elastic_state_pool_factory(contiguous=False, speculative_num_draft_tokens=3)

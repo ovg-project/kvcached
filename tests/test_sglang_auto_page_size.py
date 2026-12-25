@@ -54,7 +54,7 @@ def iface(monkeypatch, request):
 
     def create(size, dtype_size, device, layers, **kwargs):
         assert size % kwargs["page_size"] == 0
-        if request.param:
+        if request.param and not kwargs.get("per_layer", False):
             return [torch.empty(size * layers, dtype=torch.int8)]
         return [torch.empty(size, dtype=torch.int8) for _ in range(layers)]
 
@@ -169,14 +169,114 @@ def test_mamba_padding_and_manager_agree(
         assert torch.all(view == i + 1)
 
 
-def test_large_mamba_pool_does_not_enlarge_attention_pool(iface):
+@pytest.fixture
+def falcon_mamba(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None)
     params = types.SimpleNamespace(
-        shape=types.SimpleNamespace(conv=[(16,)], temporal=(MIB // 2,)),
+        shape=types.SimpleNamespace(conv=[(3584, 3)], temporal=(48, 64, 256)),
         dtype=types.SimpleNamespace(conv=torch.bfloat16, temporal=torch.float32))
-    _, _, layout = iface.alloc_mamba_states(
-        num_slots=3, num_mamba_layers=2, cache_params=params,
-        device="cuda:0", group_id=1)
-    _assert_manager_page(iface, 1, layout["cell_size"], 1, 4, 1)
-    iface.alloc_kv_cache((48, 8, 128), torch.bfloat16, "cuda:0", 2,
-                        page_size=16, group_id=2)
+    return dict(num_mamba_layers=24, cache_params=params, device="cuda:0", group_id=1)
+
+
+@pytest.mark.parametrize("last_slot", [85, 86, 160, 2047])
+def test_mamba_conv_slot_address_fits_uint32(iface, falcon_mamba, last_slot):
+    worker_layout = iface._contiguous_layout
+    with torch.device("meta"):
+        conv, temporal, layout = iface.alloc_mamba_states(
+            num_slots=last_slot + 1, **falcon_mamba)
+
+    layer = conv[0][5]
+    offset = layer[last_slot].storage_offset() - layer.storage_offset()
+    assert (last_slot * layer.stride(0)) % (1 << 32) == offset
+    contiguous = worker_layout and last_slot <= 85
+    assert layout["is_contiguous"] is contiguous
+    assert iface._contiguous_layout is worker_layout
+    assert layer.stride(0) == (24 if contiguous else 1) * 2 * MIB
+    assert temporal[5].stride(0) == layer.stride(0) // 2
+
+
+def test_mamba_rejects_per_layer_uint32_overflow(iface, falcon_mamba):
+    with torch.device("meta"), pytest.raises(iface.KVCachedConfigError, match="2047"):
+        iface.alloc_mamba_states(num_slots=2049, **falcon_mamba)
+    iface.create_kv_tensors.assert_not_called()
+
+
+def test_large_mamba_pool_does_not_enlarge_attention_pool(iface, falcon_mamba):
+    worker_layout = iface._contiguous_layout
+    with torch.device("meta"):
+        _, _, layout = iface.alloc_mamba_states(num_slots=161, **falcon_mamba)
+    assert iface.create_kv_tensors.call_args.kwargs["per_layer"]
+    iface.get_kv_cache_manager(161, 1, layout["cell_size"], 24, num_kv_buffers=1,
+                              group_id=1, per_layer=not layout["is_contiguous"])
+    assert iface.KVCacheManager.call_args.kwargs["page_size"] == 4 * MIB
+    assert not iface.KVCacheManager.call_args.kwargs["contiguous_layout"]
+    keys, _ = iface.alloc_kv_cache((48, 8, 128), torch.bfloat16, "cuda:0", 2,
+                                  page_size=16, group_id=2)
+    assert keys[0].stride(0) == 8 * 128 * (4 if worker_layout else 1)
     _assert_manager_page(iface, 16, 2048, 2, 2, 2)
+    assert iface.KVCacheManager.call_args.kwargs["contiguous_layout"] is worker_layout
+
+
+def _mamba_module(iface, monkeypatch, version):
+    from test_sglang_mamba_pool_compat import (
+        _apply_patch,
+        _install_fake_sglang_distributed,
+        _install_interfaces_module,
+        _make_memory_pool_module,
+    )
+
+    _install_fake_sglang_distributed(monkeypatch)
+    iface.init_kvcached = lambda **kwargs: None
+    _install_interfaces_module(monkeypatch, iface)
+    monkeypatch.setattr("kvcached.integration.sglang.patches._is_supported_gpu_device",
+                        lambda device: True)
+    module = _make_memory_pool_module()
+    _apply_patch(monkeypatch, module, version)
+    return module
+
+
+def test_per_layer_mamba_kda_shape_query(iface, falcon_mamba, monkeypatch):
+    module = _mamba_module(iface, monkeypatch, "0.5.20")
+    size = 160 if iface._contiguous_layout else 8
+    with torch.device("meta"):
+        pool = module.ElasticMambaPool(
+            size=size, spec_state_size=0, cache_params=falcon_mamba["cache_params"],
+            mamba_layer_ids=list(range(24)), device="meta")
+    assert iface.create_kv_tensors.call_args.kwargs["per_layer"]
+    stack = pool.mamba_cache.conv[0]
+    transposed = stack.transpose(-1, -2)
+    assert transposed.shape == (24, size + 1, 3, 3584)
+    assert transposed[0].stride() == stack[0].transpose(-1, -2).stride()
+    assert not isinstance(transposed, torch.Tensor) and not hasattr(transposed, "dim")
+
+
+@pytest.mark.parametrize("iface", [True], indirect=True)
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.14"])
+@pytest.mark.parametrize("size", [102, 103, 160])
+def test_legacy_kda_speculative_pool(iface, falcon_mamba, monkeypatch, version, size):
+    class KimiLinearCacheParams(types.SimpleNamespace):
+        pass
+
+    params = KimiLinearCacheParams(
+        shape=types.SimpleNamespace(conv=[(3, 18432)], temporal=(48, 128, 128)),
+        dtype=falcon_mamba["cache_params"].dtype)
+    module = _mamba_module(iface, monkeypatch, version)
+    module.ElasticMambaPool.SpeculativeState = mock.Mock()
+    module.ElasticMambaPool.SpeculativeState.return_value.mem_usage_bytes.return_value = 0
+    with torch.device("meta"):
+        pool = module.ElasticMambaPool(
+            size=size, spec_state_size=1, cache_params=params, speculative_num_draft_tokens=12,
+            mamba_layer_ids=list(range(20)), device="meta")
+    assert pool._kvcached_layout["cell_size"] == 4 * MIB
+    assert not iface.create_kv_tensors.call_args.kwargs["per_layer"]
+
+
+@pytest.mark.parametrize("is_kda", [True, False])
+def test_mamba_layout_with_explicit_kda_flag(iface, falcon_mamba, is_kda):
+    params = falcon_mamba["cache_params"]
+    params.is_kda = is_kda
+    params.shape.conv = [(3, 18432)]
+    params.shape.temporal = (48, 128, 128)
+    with torch.device("meta"):
+        _, _, layout = iface.alloc_mamba_states(num_slots=161, **falcon_mamba)
+    assert layout["is_contiguous"] is (iface._contiguous_layout and is_kda)
