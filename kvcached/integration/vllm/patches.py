@@ -1469,6 +1469,10 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
             setattr(engine_mod, "get_kv_cache_configs", plan_caches)
 
+        if (planner is not None or hasattr(engine_mod, "plan_kv_cache")) and VersionRange(
+                VLLM_MRV2_RANGE).contains(detected_version or "0"):
+            from kvcached.integration.vllm.model_runner_v2 import cache_geometry, has_qsa_ring
+
             report = getattr(engine_mod, "update_kv_cache_capacity", None)
             if report is not None:
                 @wraps(report)

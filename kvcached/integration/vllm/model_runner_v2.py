@@ -234,7 +234,10 @@ def with_scheduler_geometry(plan):
         # The scheduler owns logical IDs only. Keep its global groups intact.
         # Ratios were checked across PP stages, so any worker can represent
         # their common page numbering. IPC translates byte strides per rank.
-        scheduler._kvcached_geometry = cache_geometry(workers[0])
+        geometry = cache_geometry(workers[0])
+        if geometry.has_qsa_ring:
+            validate_qsa_cache_plan(vllm_config, workers)
+        scheduler._kvcached_geometry = geometry
         plan_groups = native_block_plan(scheduler.kv_cache_groups)
         compatible = bool(plan_groups) and all(
             native_block_plan(cfg.kv_cache_groups) == plan_groups for cfg in workers)
@@ -519,9 +522,8 @@ def cache_geometry(config: Any) -> CacheGeometry:
         raise KVCachedConfigError("kvcached MRV2 requires an attention group")
     if hasattr(groups[0], "manager_config"):
         specs, block_size, has_ring = _manager_geometry_inputs(groups)
-        if has_ring:
-            raise KVCachedConfigError("QSA rings require whole-block admission for elastic KV backing")
     else:
+        has_ring = False
         specs, block_size = _legacy_geometry_inputs(groups)
     # Attention discovery appends borrowers to groups without allocating storage.
     # Count only descriptor-backed owners, across all spec regions in each
@@ -547,7 +549,12 @@ def cache_geometry(config: Any) -> CacheGeometry:
         # share top-k). Keep the largest count that gives equal whole cells.
         owner = _dsa_pool_owner(config)
         planned_pools = getattr(owner, "_kvcached_dsa_pool_count", None)
-        num_pools = planned_pools if planned_pools is not None else _packed_pool_count(cell_bytes, num_pools)
+        if has_ring:
+            # QSA layers can have different populations on each PP stage.
+            # Use the descriptor's whole packed block as one allocation unit.
+            num_pools = 1
+        else:
+            num_pools = planned_pools if planned_pools is not None else _packed_pool_count(cell_bytes, num_pools)
         page_bytes = packed_bytes // num_pools
         for tensor in config.kv_cache_tensors:
             if (tensor.block_stride != packed_bytes or tensor.offset < 0
@@ -636,6 +643,12 @@ def validate_qsa_cache_plan(vllm_config, configs) -> None:
 
         planner = kv_cache_planning
         sizing_args = (get_kv_cache_config_builder(vllm_config), vllm_config)
+        if hasattr(configs[0].kv_cache_groups[0], "manager_config"):
+            if vllm_config.model_config.original_max_model_len == -1:
+                planner._auto_fit_max_model_len(*sizing_args, groups, budgets)
+            for local_groups, budget in zip(groups, budgets):
+                planner._check_enough_kv_cache_memory(*sizing_args, local_groups, budget)
+            return
     if vllm_config.model_config.original_max_model_len == -1:
         planner._auto_fit_max_model_len(*sizing_args, groups, budgets)
     else:
@@ -1039,6 +1052,127 @@ class ExtensibleKVConfigPatch(BasePatch):
         return True
 
 
+def _reserve_warmup_blocks(runner, geometry, stride):
+    from importlib import import_module
+
+    import torch
+
+    from kvcached import vmm_ops
+
+    sizing = import_module("vllm.v1.worker.gpu.warmup")
+
+    config = runner.kv_cache_config
+    query = runner.decode_query_len
+    steps = 1 if runner.is_pooling_model else (5 if runner.vllm_config.num_scheduled_spec_tokens else 3)
+    redirected = getattr(getattr(runner, "block_tables", None), "redirect_writes_to_null_block", False)
+    count = sizing._warmup_block_counter(runner)
+    per_request = sum(count(1 + (steps + 1) * query, group) for group in config.kv_cache_groups)
+    requests = sizing._cap_num_warmup_reqs(runner, runner.scheduler_config.max_num_seqs, query + 1)
+    wanted = 1 + requests * per_request
+    minimum = 1
+    if not hasattr(sizing, "_WarmupBlockIds"):
+        if redirected:
+            # rc0 redirects every appended ID to zero; the zeroer uses [0] too.
+            wanted = 1
+        elif requests:
+            # Its consecutive-ID allocator forces at least one request.
+            minimum = 1 + per_request
+    blocks = min(config.num_blocks, wanted)
+    torch.cuda.synchronize(runner.device)
+    refreshed = False
+    while blocks >= minimum:
+        pages = -(-(blocks * geometry.page_bytes) // geometry.physical_page_size)
+        try:
+            ok, added = vmm_ops.map_to_kv_tensors_with_result(
+                [i * stride for i in range(pages)], 0, bounded=True)
+        except RuntimeError as error:
+            if not str(error).startswith("capacity_exhausted:"):
+                raise
+            if pages == -(-(minimum * geometry.page_bytes) // geometry.physical_page_size):
+                if not refreshed and str(error).startswith((
+                    "capacity_exhausted: shared KV budget", "capacity_exhausted: live GPU headroom"
+                )):
+                    # Another client may already be sampling this GPU.
+                    refreshed = vmm_ops.recalibrate_physical_budget(group_id=0, wait=True)
+                    if refreshed:
+                        continue
+                raise
+            blocks = max(minimum, (pages // 2) * geometry.physical_page_size // geometry.page_bytes)
+            continue
+        if not ok:
+            raise RuntimeError("Could not back synthetic vLLM warmup blocks")
+        return blocks, added, minimum
+    raise RuntimeError("Insufficient GPU headroom for the minimum vLLM warmup reservation")
+
+
+def _with_warmup_backing(warmup):
+    @wraps(warmup)
+    def run(model_runner, worker_execute_model, worker_sample_tokens):
+        runner = model_runner
+        if not enable_kvcached():
+            return warmup(runner, worker_execute_model, worker_sample_tokens)
+        config = runner.kv_cache_config
+        groups = config.kv_cache_groups
+        if not groups or not hasattr(groups[0], "manager_config") or not has_qsa_ring(config):
+            return warmup(runner, worker_execute_model, worker_sample_tokens)
+        import torch
+        from vllm.v1.worker.gpu_worker import _min_across_ranks
+
+        from kvcached import vmm_ops
+
+        owned: list[int] = []
+        failure = None
+
+        def restore():
+            runner.kv_cache_config = config
+            if owned:
+                torch.cuda.synchronize(runner.device)
+                if not vmm_ops.unmap_from_kv_tensors(owned, 0):
+                    raise RuntimeError("Could not release vLLM warmup KV pages")
+
+        try:
+            try:
+                geometry = cache_geometry(config)
+                stride = vmm_ops.kv_mapping_page_size(group_id=0)
+                local_blocks, owned, minimum = _reserve_warmup_blocks(runner, geometry, stride)
+            except Exception as error:
+                local_blocks, failure = 0, error
+            blocks = _min_across_ranks(local_blocks)
+            if not blocks:
+                if failure is not None:
+                    raise failure
+                raise RuntimeError("Another rank could not back vLLM warmup KV")
+            try:
+                if blocks < minimum:
+                    raise RuntimeError("Agreed capacity cannot back the minimum vLLM warmup reservation")
+                pages = -(-(blocks * geometry.page_bytes) // geometry.physical_page_size)
+                surplus = [offset for offset in owned if offset >= pages * stride]
+                if surplus:
+                    if not vmm_ops.unmap_from_kv_tensors(surplus, 0):
+                        raise RuntimeError("Could not release surplus vLLM warmup KV pages")
+                    owned = [offset for offset in owned if offset < pages * stride]
+                if blocks < config.num_blocks:
+                    runner.kv_cache_config = replace(config, num_blocks=blocks)
+            except Exception as error:
+                failure = error
+            if not _min_across_ranks(int(failure is None)):
+                if failure is not None:
+                    raise failure
+                raise RuntimeError("Another rank could not prepare the agreed vLLM warmup extent")
+        except BaseException:
+            # The rank votes already prevented a forward. Release local pages
+            # even if a peer failed or the collective itself raised.
+            restore()
+            raise
+        # A failed pipeline forward may have a peer waiting for its send.
+        # Return the error to the executor without another collective.
+        try:
+            return warmup(runner, worker_execute_model, worker_sample_tokens)
+        finally:
+            restore()
+
+    return run
+
 class KVLayoutV2Patch(BasePatch):
     library = "vllm"
     target_module = "vllm.v1.worker.gpu_worker"
@@ -1065,5 +1199,7 @@ class KVLayoutV2Patch(BasePatch):
             return compatible
 
         self._mark_as_patched(supported_layouts)
+        if hasattr(module, "warmup_kernels"):
+            module.warmup_kernels = _with_warmup_backing(module.warmup_kernels)
         worker.get_supported_kv_cache_layouts = supported_layouts
         return True
