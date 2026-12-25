@@ -111,6 +111,10 @@ def native_class(parallel):
         defaultdict=defaultdict,
         _pp_can_skip_output_comm=lambda batch: getattr(batch, "skip_output", False),
         PPProxyTensors=Proxy,
+        # No PD transfers or speculative output rows in this loop.
+        PPSyncSendWindow=lambda rounds: NoOp(),
+        pp_output_rows_to_host=lambda tensors: False,
+        pp_output_rows_to_lists=lambda *args: None,
         logger=NoOp(),
     )
     exec(
@@ -161,7 +165,8 @@ def probe(size, early_flush, scenario="busy"):
         increment_scheduler_iterations = _pp_apply_war_barrier = NoOp().noop
         _pp_init_stage_capacity = _pp_mark_capacity_digest = NoOp().noop
         _pp_check_capacity_digest = _pp_send_capacity_digest = NoOp().noop
-        _pp_answer_release_requests = NoOp().noop
+        _pp_answer_release_requests = _pp_answer_verdict_requests = NoOp().noop
+        _pp_finish_flush = _pp_finish_checkpoint = NoOp().noop
         _pp_send_reqs_to_next_stage = _pp_send_pyobj_to_next_stage
 
         def _pp_result_done_event(self, metadata):

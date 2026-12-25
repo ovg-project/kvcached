@@ -1187,11 +1187,16 @@ def patch_rank_coordination(scheduler_module) -> bool:
         state_slots_fit: Any = getattr(budget, "state_slots_fit", None)
         own_slots_fit = getattr(budget, "__dict__", {}).get("state_slots_fit")
 
+        initial_slot_check = True
+
         def coordinated_slots_fit(count):
-            # This check precedes _select_prefill_admission in the native
-            # adder. A local early return would skip the peers' next vote.
-            if _ACTIVE.get() is None:
+            nonlocal initial_slot_check
+            # Only the gate before selection is unconditional. After commit,
+            # admits_more() may skip the slot check on a token-starved rank.
+            # budget_state() already votes on that combined verdict.
+            if not initial_slot_check or _ACTIVE.get() is None:
                 return state_slots_fit(count)
+            initial_slot_check = False
             ready, error = False, None
             try:
                 ready = state_slots_fit(count)
