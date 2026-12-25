@@ -27,6 +27,7 @@ class QSAIndexBacking:
         self.failed_prefill: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
         self.failed_decode: tuple[int, ...] = ()
         self._decode_attempt: tuple[int, ...] | None = None
+        self._pp_decode_pages: list[int] = []
         self.forward_stream = None
         self.posted_bytes = 0
         native_bytes = (page_size // pool.qsa_compress_ratio * pool.qsa_index_kv_heads
@@ -120,6 +121,36 @@ class QSAIndexBacking:
             return ok
         finally:
             self._decode_attempt = None
+
+    def reserve_pipeline_decode(self, count: int) -> bool:
+        """Hold concrete full pages and their index tiles until all stages vote."""
+        missing = count - len(self._pp_decode_pages)
+        if missing > 0:
+            pages = self.full_manager.alloc_packed(missing)
+            if pages is None:
+                return False
+            self._pp_decode_pages.extend(pages)
+        return True
+
+    def take_pipeline_decode(self, count: int) -> list[int]:
+        if count > len(self._pp_decode_pages):
+            raise KVCachedConfigError("QSA decode exceeded its coordinated page reservation")
+        pages = self._pp_decode_pages[:count]
+        del self._pp_decode_pages[:count]
+        return pages
+
+    def release_pipeline_decode(self) -> None:
+        if self._pp_decode_pages:
+            self.fence_unpublished_writes()
+            self.full_manager.free(self._pp_decode_pages)
+            self._pp_decode_pages.clear()
+
+    def fence_unpublished_writes(self) -> None:
+        if self.flat.device.type == "cuda":
+            stream = torch.cuda.current_stream(self.flat.device)
+            stream.synchronize()
+            if self.forward_stream is not None and self.forward_stream != stream:
+                self.forward_stream.synchronize()
 
     def _plan(self, missing: set[int], full_ids: list[int] | None, count: int = 0):
         full = self.full_manager
@@ -266,7 +297,17 @@ def qsa_initializer(cls):
     from sglang.srt.mem_cache.memory_pool import ElasticMHATokenToKVPool
 
     class QSAFullKVPool(ElasticMHATokenToKVPool):
+        k_buffer: list[torch.Tensor]
+        v_buffer: list[torch.Tensor]
         _kvcached_qsa_full_pool = True
+
+        def _create_buffers_elastic(self):
+            super()._create_buffers_elastic()
+            # The raw VA covers the GPU. QSA's page IDs and native buffer
+            # descriptors address only the configured capacity plus page zero.
+            rows = self.size + self.page_size
+            self.k_buffer = [buf[:rows] for buf in self.k_buffer]
+            self.v_buffer = [buf[:rows] for buf in self.v_buffer]
 
     def unsupported_transfer(*args, **kwargs):
         raise KVCachedConfigError(
@@ -281,7 +322,32 @@ def qsa_initializer(cls):
         if not enable_kvcached() or not str(options["device"]).startswith("cuda"):
             return original(pool, **options)
         if pipeline_stages() > 1:
-            raise KVCachedConfigError("Elastic QSA requires pipeline parallel size 1 for coordinated admission")
+            from kvcached.integration.sglang.scheduler.config import (
+                rank_coordination_fallback_reason,
+            )
+            from kvcached.integration.sglang.scheduler.rank_coordination import installed
+
+            if not installed():
+                raise KVCachedConfigError("Elastic QSA requires pipeline parallel size 1 without coordinated admission")
+            try:
+                from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+            except ImportError as exc:
+                raise KVCachedConfigError("QSA pipeline decode requires native static KV storage") from exc
+            if not callable(getattr(StaticKVStorage, "take_decode", None)):
+                raise KVCachedConfigError("QSA pipeline decode requires native static KV storage")
+            reason = rank_coordination_fallback_reason()
+            if reason:
+                raise KVCachedConfigError(f"Unsupported QSA pipeline configuration: {reason}")
+            from sglang.srt.runtime_context import get_exec, get_memory
+
+            mamba = getattr(get_exec(), "mamba", None)
+            if getattr(mamba, "enable_mamba_extra_buffer_lazy", False):
+                raise KVCachedConfigError("Pipeline QSA requires eager Mamba tracking; use --mamba-radix-cache-strategy extra_buffer")
+
+            memory = get_memory()
+            if (getattr(memory, "enable_flexkv", False) or getattr(memory, "enable_lmcache", False)
+                    or getattr(memory, "radix_cache_backend", None)):
+                raise KVCachedConfigError("Pipeline QSA requires the built-in device radix cache")
         # The 0.5.20 configurator enables KV copy for every speculative
         # algorithm. Its draft pool shares target page IDs, not target backing.
         if options.get("enable_kv_cache_copy"):

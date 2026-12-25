@@ -278,7 +278,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     if (
         getattr(scheduler, "enable_lora", False)
         or getattr(scheduler, "enable_priority_preemption", False)
-        or scheduler.tree_cache.supports_mamba()
+        or (scheduler.tree_cache.supports_mamba()
+            and getattr(scheduler.token_to_kv_pool_allocator, "_pipeline_index", None) is None)
         or getattr(scheduler, "enable_hicache_storage", False)
         or (getattr(scheduler, "min_free_slots_delayer", None) is not None)
         or (getattr(scheduler, "prefill_delayer", None) is not None)
@@ -304,7 +305,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     if slots <= 0 and chunk is None:
         return result
     backend = scheduler.tp_worker.model_runner.attn_backend
-    adder = PrefillAdder(
+    adder_type = scheduler.get_prefill_adder_class() if hasattr(scheduler, "get_prefill_adder_class") else PrefillAdder
+    adder = adder_type(
         scheduler.page_size,
         scheduler.tree_cache,
         scheduler.token_to_kv_pool_allocator,

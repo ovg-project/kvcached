@@ -1,52 +1,47 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-import ast
-from pathlib import Path
+from types import ModuleType
+
+import pytest
 
 
-def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
-    autopatch_path = (
-        Path(__file__).parents[1]
-        / "kvcached"
-        / "integration"
-        / "sglang"
-        / "autopatch.py"
-    )
-    tree = ast.parse(autopatch_path.read_text(encoding="utf-8"))
+def _registered(monkeypatch, version):
+    from kvcached.integration.sglang import autopatch
 
-    patch_sglang = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_patch_sglang"
-    )
-    registration_calls = [
-        node
-        for node in ast.walk(patch_sglang)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "register_patches_with_versions"
-    ]
-    assert len(registration_calls) == 1
+    manager = autopatch.PatchManager("sglang")
+    monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
+    monkeypatch.setattr(manager.version_manager, "detect_version", lambda _: version)
+    monkeypatch.setattr(autopatch, "PatchManager", lambda _: manager)
+    monkeypatch.setattr(autopatch, "enable_kvcached", lambda: False)
+    monkeypatch.setattr(manager, "apply_all_patches", lambda: {})
+    autopatch._patch_sglang(ModuleType("sglang"))
+    return {type(patch).__name__: spec for patch, spec in manager.patches}
 
-    registration = registration_calls[0]
-    assert len(registration.args) == 1
-    patch_list = registration.args[0]
-    assert isinstance(patch_list, ast.List)
 
-    patch_names = []
-    patch_versions = {}
-    for entry in patch_list.elts:
-        assert isinstance(entry, ast.Tuple) and len(entry.elts) == 2
-        constructor = entry.elts[0]
-        assert isinstance(constructor, ast.Call)
-        assert isinstance(constructor.func, ast.Name)
-        patch_name = constructor.func.id
-        patch_names.append(patch_name)
+@pytest.mark.parametrize("version,enabled", [
+    ("0.5.20", True), ("0.5.21", False), ("0.5.23", False),
+    ("0.5.24.dev1+gcd1dc28", True),
+    ("1.0.0", True), ("1.0.0+cu130", True), ("1.0.1", True), ("1.0.1+cu130", True),
+])
+def test_qsa_is_separate_from_engine_support(monkeypatch, version, enabled):
+    patches = _registered(monkeypatch, version)
+    assert "ElasticAllocatorPatch" in patches
+    assert ("QSAIndexPatch" in patches) is enabled
 
-        version = entry.elts[1]
-        if isinstance(version, ast.Constant):
-            patch_versions[patch_name] = version.value
+
+def test_unrecognized_qsa_preview_registers_no_patches(monkeypatch):
+    assert not _registered(monkeypatch, "0.5.24.dev1+g123")
+
+
+@pytest.mark.parametrize("version", ["1.0.1rc1", "1.0.2"])
+def test_qsa_does_not_expand_the_release_window(monkeypatch, version):
+    assert not _registered(monkeypatch, version)
+
+
+def test_virtual_capacity_patch_runs_after_memory_pool_aliases(monkeypatch):
+    patch_versions = _registered(monkeypatch, "1.0.0")
+    patch_names = list(patch_versions)
 
     assert patch_versions["DeepSeekV4PoolStatsPatch"] == ">=0.5.20"
     assert patch_versions["DeepSeekV4FullPoolCheckPatch"] == patch_versions["DeepSeekV4PoolStatsPatch"]
@@ -56,7 +51,6 @@ def test_virtual_capacity_patch_runs_after_memory_pool_aliases():
         "SGLangLegacyVirtualKVCapacityPatch"
     )
     virtual_index = patch_names.index("SGLangVirtualKVCapacityPatch")
-    assert patch_versions["QSAIndexPatch"] == "==0.5.20"
     assert patch_names.index("ElasticHybridLinearKVPoolPatch") < patch_names.index("QSAIndexPatch") < virtual_index
     assert patch_names.index("ElasticAllocatorPatch") < patch_names.index(
         "ElasticSWAAllocatorPatch"

@@ -85,7 +85,18 @@ def select_rank_coordination(scheduler):
         local = managed_dsv4_allocator(scheduler) is not None
         model, cache = "DeepSeek-V4", "SWA"
     else:
-        return False
+        if ps.pp_size == 1:
+            return False
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        if parse_qsa_profile(scheduler.model_config.hf_config) is None:
+            return False
+        allocator = scheduler.token_to_kv_pool_allocator
+        count = sum_pipeline_counts(scheduler, int(getattr(allocator, "_pipeline_index", None) is not None),
+                                    phase="qsa-index")
+        if count not in (0, ps.tp_size * ps.pp_size):
+            raise RuntimeError("Managed QSA index storage must be available on every TP/PP rank")
+        return count != 0
 
     managed = sum_pipeline_counts(scheduler, int(local), phase="backing")
     if managed not in (0, ps.tp_size * ps.pp_size):
