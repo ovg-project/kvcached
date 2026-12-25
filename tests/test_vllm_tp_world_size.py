@@ -158,6 +158,67 @@ def test_engine_core_records_tp_world_size_before_original_init(
     original_init.assert_called_once()
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("moe,ep", [(False, False), (True, False), (True, True)])
+def test_dp_replica_binds_before_executor_start(monkeypatch, vllm_modules, tp, moe, ep):
+    from kvcached import tp_ipc_util, utils
+
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "1")
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "engine")
+    monkeypatch.setattr(utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(tp_ipc_util, "SOCKET_DIR", utils.get_tp_socket_dir())
+    ns = types.SimpleNamespace
+    platform = ns(logical_device_id_to_visible_device_id=lambda i: i + 2)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", ns(current_platform=platform))
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    parent = ns(data_parallel_rank=0, data_parallel_size_local=2,
+                tensor_parallel_size=tp, pipeline_parallel_size=1)
+    directories = patches._worker_socket_dirs(parent)
+    owned = patches._owned_worker_paths(parent, directories)
+    assert len(set(owned)) == 2 * tp
+    seen: list[str] = []
+
+    class EngineCore:
+        def __init__(self, config):
+            index = config.parallel_config.data_parallel_index
+            name = "engine_dp1" if index else "engine"
+            assert utils.DEFAULT_IPC_NAME == utils._obtain_default_ipc_name() == name
+            assert initialize.call_args.kwargs["world_size"] == tp
+            if index:
+                assert initialize.call_args.kwargs["device"] == f"cuda:{tp + 2}"
+            seen.extend(tp_ipc_util.get_worker_socket_path(rank) for rank in range(tp))
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = "0.35.0"
+    assert patch.patch_engine_init(ns(EngineCore=EngineCore))
+    for rank in range(2):
+        config = ns(tensor_parallel_size=tp, pipeline_parallel_size=1,
+                    data_parallel_size=2 if moe else 1,
+                    data_parallel_rank=rank if moe else 0, data_parallel_index=rank,
+                    get_local_gpu_index=lambda i, dp=rank: dp * tp + i,
+                    enable_expert_parallel=ep)
+        EngineCore(ns(parallel_config=config))
+    assert seen == owned
+    assert initialize.call_count == 2
+
+
+def test_dp_long_instance_names_survive_spawn(monkeypatch, vllm_modules):
+    from kvcached import utils
+
+    _, patches = vllm_modules
+    names = set()
+    for base in ("a" * 63 + "b", "a" * 63 + "c"):
+        for index in (1, 2):
+            name = patches._replica_name(base, index)
+            monkeypatch.setenv("KVCACHED_IPC_NAME", name)
+            assert utils._obtain_default_ipc_name() == name
+            names.add(name)
+    assert len(names) == 4
+
+
 def test_engine_core_propagates_kvcached_initialization_failure(
     monkeypatch, vllm_modules
 ):
@@ -567,16 +628,38 @@ def test_engine_checks_qsa_worker_plans(monkeypatch, vllm_modules, version, pp, 
     assert validate.call_args_list == ([mock.call(engine, configs)] if checked else [])
 
 
-@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled", [
-    ("0.20.0", 1, 1, 2, 1, True),
-    ("0.28.0", 2, 1, 2, 1, True),
-    ("0.35.0", 1, 1, 2, 1, True),
-    ("0.35.0", 2, 2, 2, 1, True),
-    ("0.35.0", 2, 1, 1, 2, True),
-    ("0.35.0", 1, 1, 2, 1, False),
+@pytest.mark.parametrize("tp,pcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_stage_ranks_are_unique_across_pcp(monkeypatch, vllm_modules, tp, pcp):
+    _, patches = vllm_modules
+    config = types.SimpleNamespace(prefill_context_parallel_size=pcp)
+    parallel_state = types.SimpleNamespace(get_tensor_model_parallel_world_size=lambda: tp)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", parallel_state)
+
+    ranks = []
+    for pcp_rank in range(pcp):
+        parallel_state.get_pcp_group = lambda rank=pcp_rank: types.SimpleNamespace(rank_in_group=rank)
+        for tp_rank in range(tp):
+            parallel_state.get_tensor_model_parallel_rank = lambda rank=tp_rank: rank
+            rank, size = patches.stage_rank_and_size(config)
+            assert size == tp * pcp
+            ranks.append(rank)
+    assert ranks == list(range(tp * pcp))
+
+
+@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled,supported", [
+    ("0.20.0", 1, 1, 2, 1, True, False),
+    ("0.27.0", 1, 1, 2, 1, True, False),
+    ("0.28.0", 2, 1, 2, 1, True, True),
+    ("0.35.0", 1, 1, 2, 1, True, True),
+    ("0.35.0", 2, 1, 2, 1, True, True),
+    ("0.28.0", 2, 2, 2, 1, True, False),
+    ("0.35.0", 2, 2, 2, 1, True, False),
+    ("0.35.0", 2, 2, 1, 1, True, True),
+    ("0.35.0", 2, 1, 1, 2, True, True),
+    ("0.35.0", 2, 2, 2, 1, False, True),
 ])
 def test_engine_core_prefill_context_parallelism(
-    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled
+    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled, supported
 ):
     interfaces, patches = vllm_modules
     monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
@@ -598,7 +681,7 @@ def test_engine_core_prefill_context_parallelism(
             prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp,
         ),
     )
-    if enabled and pcp > 1:
+    if not supported:
         with pytest.raises(patches.KVCachedConfigError, match="--prefill-context-parallel-size 1"):
             EngineCore(config)
         initialize.assert_not_called()
@@ -609,7 +692,8 @@ def test_engine_core_prefill_context_parallelism(
         original_init.assert_called_once()
         if enabled:
             initialize.assert_called_once()
-            assert initialize.call_args.kwargs["world_size"] == tp
+            assert initialize.call_args.kwargs["world_size"] == tp * pcp
+            assert initialize.call_args.kwargs["pp_rank"] == (-1 if pp > 1 else 0)
         else:
             initialize.assert_not_called()
 

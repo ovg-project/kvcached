@@ -43,7 +43,7 @@ def test_native_metadata_is_selected_from_026(version, use_native):
         # Select native lookup, eviction cleanup, and pending-copy retention
         # together; selecting only the lookup path would leave stale owners.
         assert pool_cls.get_cached_block is NativeBlockPoolMixin.get_cached_block
-        assert pool_cls._remove_cached_block is NativeBlockPoolMixin._remove_cached_block
+        assert pool_cls._evict_prefix is NativeBlockPoolMixin._evict_prefix
         assert pool_cls.free_blocks is NativeBlockPoolMixin.free_blocks
 
 

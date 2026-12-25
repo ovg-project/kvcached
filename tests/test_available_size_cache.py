@@ -111,6 +111,56 @@ def test_available_size_caches_get_avail_physical_pages():
     assert manager.page_allocator.get_avail_call_count == 1
 
 
+def test_worker_miss_refreshes_both_caches_at_most_once_per_interval(monkeypatch):
+    clock = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    manager = make_manager()
+    growth = manager._worker_growth = _kvc_mod._WorkerGrowth()
+    manager.num_avail_blocks = 2
+    manager.reserved_blocks = [42]
+    monkeypatch.setattr(manager.page_allocator, "get_num_reserved_pages", lambda: 1)
+    resident = 3 + BLOCKS_PER_PAGE
+    polls = []
+    # Unequal PP stages. The worker with more free bytes fits fewer pages.
+    room = [48, 64]
+
+    def poll(*, force=False):
+        polls.append(force)
+        return tuple({"available_bytes": free, "page_bundle_bytes": size}
+                     for free, size in zip(room, (16, 32)))
+
+    monkeypatch.setattr(manager, "_runtime_control", types.SimpleNamespace(worker_ipc=True, poll=poll), raising=False)
+    assert manager.available_size() == resident + 2 * BLOCKS_PER_PAGE
+    room[1] = 0
+    growth.missed_at = clock[0]
+    for _ in range(100):
+        assert manager.available_size() == resident
+    assert polls == [False, True]
+    assert manager.page_allocator.get_avail_call_count == 1
+
+    # A peer releases two pages. The next poll sees the release, even
+    # though neither 100 ms cache would normally have expired.
+    room[1] = 65
+    clock[0] += 0.011
+    assert manager.available_size() == resident + 2 * BLOCKS_PER_PAGE
+    clock[0] += 0.001
+    growth.missed_at = clock[0]
+    manager.invalidate_physical_capacity()
+    assert manager.available_size() == resident
+    assert polls == [False, True, True]
+
+    # A rollback returns one page. A smaller request can use it.
+    room[0] = 16
+    clock[0] += 0.010
+    assert manager.available_size() == resident + BLOCKS_PER_PAGE
+    growth.missed_at = None
+    clock[0] += 0.020
+    assert manager.available_size() == resident + BLOCKS_PER_PAGE
+    assert polls == [False, True, True, True]
+    manager.in_shrink = True
+    assert manager.available_size() == 3
+
+
 def test_available_size_honors_logical_block_limit():
     manager = make_manager()
     manager.num_blocks = 10

@@ -842,3 +842,31 @@ def test_per_layer_single_request_cpu_checkpoint(elastic_state_pool_factory):
     for i, layer in enumerate(cache.temporal_per_layer):
         assert (layer[dst] == i + 10).all()
     assert torch.equal(sibling.rows[src], sibling.rows[dst])
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_hicache_descriptor_keeps_all_checkpoint_layers(
+        elastic_state_pool_factory, contiguous, version):
+    class DescriptorPool(_Native0520MambaPool):
+        def get_device_pool_infos(self):
+            # MambaStateBufferInfo captures the two leading axes and unbinds
+            # the layer axis when the host pool builds its transfer tables.
+            cache = self.mamba_cache
+            return self.mamba_layer_ids, cache.temporal, tuple(cache.conv)
+
+    pool = elastic_state_pool_factory(contiguous=contiguous, version=version,
+                                      native_pool=DescriptorPool)
+    layer_ids, temporal, conv = pool.get_device_pool_infos()
+    assert layer_ids == [3, 7]
+    for state, field in ((temporal, "temporal"), (conv[0], "conv")):
+        assert state.ndim >= 2 and state.shape[0] == len(layer_ids)
+        layers = state.unbind(0)
+        for i in range(len(layer_ids)):
+            current = pool.mamba_cache
+            if contiguous:
+                expected = current.temporal[i] if field == "temporal" else current.conv[0][i]
+            else:
+                expected = current.temporal_per_layer[i] if field == "temporal" else current.conv_per_layer[0][i]
+            assert layers[i].device == state.device
+            assert layers[i].data_ptr() == expected.data_ptr()

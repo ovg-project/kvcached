@@ -106,6 +106,8 @@ def native_pool_factory(monkeypatch):
         )
         assert pool.cache_partial_block.__func__ is native.BlockPool.cache_partial_block
         assert pool.move_block_hashes.__func__ is native.BlockPool.move_block_hashes
+        assert pool._insert_block_hash.__func__ is native.BlockPool._insert_block_hash
+        assert pool._remove_cached_block_hashes.__func__ is native.BlockPool._remove_cached_block_hashes
         return pool, physical
 
     return make
@@ -256,6 +258,24 @@ def test_native_alias_eviction_preserves_duplicate_and_reuses_clean_slot(native_
     assert pool.get_cached_block(b"d", [0]) == [second]
 
 
+def test_native_eviction_invalidates_lookup_but_keeps_a_live_block(native_pool_factory):
+    pool, physical = native_pool_factory(size=3)
+    first, last = pool.get_new_blocks(2)
+    cache_full(pool, first)
+    cache_partial(pool, first, 8)
+    cache_full(pool, last)
+    pool.free_blocks([last])
+    pool.evict_blocks({-1, len(pool.blocks), first.block_id})
+
+    assert pool.get_cached_block(b"b", [0]) is None
+    assert pool.get_cached_block(b"d", [0]) == [last]
+    assert first.block_hash is None and first.ref_cnt == 1
+    assert physical.allocated == {first.block_id, last.block_id}
+    pool.free_blocks([first])
+    assert physical.allocated == {last.block_id}
+    assert pool.reset_prefix_cache() and not physical.allocated
+
+
 def test_native_partial_promotion_drops_old_aliases_and_sets_boundary(native_pool_factory):
     pool, _ = native_pool_factory()
     block, = pool.get_new_blocks(1)
@@ -269,7 +289,7 @@ def test_native_partial_promotion_drops_old_aliases_and_sets_boundary(native_poo
     assert pool.get_cached_block(b"a", [0]) is None
     assert pool.get_cached_block(b"b", [0]) is None
     assert pool.get_cached_block(b"d", [0]) == [block]
-    assert pool._block_id_to_key[block.block_id] == block.block_hash
+    assert block.block_id not in pool.cached_block_hashes_by_block
 
 
 def test_native_cow_move_keeps_copy_endpoints_alive_then_reset_frees_cache(native_pool_factory):
@@ -300,7 +320,7 @@ def test_native_cow_move_keeps_copy_endpoints_alive_then_reset_frees_cache(nativ
     assert pool.get_cached_block(b"b", [0]) is None
     assert pool.get_cached_block(b"d", [0]) is None
     assert not pool.cached_block_hashes_by_block
-    assert not pool._block_id_to_key
+    assert destination.block_hash is None
 
 
 def test_native_cache_cap_evicts_all_aliases_through_existing_lru(native_pool_factory):

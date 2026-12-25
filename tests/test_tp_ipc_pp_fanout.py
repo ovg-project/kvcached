@@ -129,7 +129,8 @@ def test_uneven_pp_maps_and_retires_the_same_logical_pages(
 
 
 @pytest.mark.parametrize("abort", ["aborted", "error"])
-def test_prepare_rejection_aborts_only_reserved_peers(monkeypatch, abort):
+@pytest.mark.parametrize("capacity", [True, False])
+def test_prepare_rejection_aborts_only_reserved_peers(monkeypatch, abort, capacity):
     from kvcached.errors import StateConsistencyError
 
     ipc = _import_tp_ipc_util(monkeypatch)
@@ -141,13 +142,15 @@ def test_prepare_rejection_aborts_only_reserved_peers(monkeypatch, abort):
         status = abort
         if cmd == "prepare_map_to_kv_tensors":
             status = "rejected" if pp_rank == 0 else "reserved"
-        return {"status": status, "transaction_id": message["transaction_id"]}
+        return {"status": status, "transaction_id": message["transaction_id"],
+                "capacity_rejected": capacity and status == "rejected"}
 
     monkeypatch.setenv("KVCACHED_PP_SIZE", "2")
     monkeypatch.setattr(ipc, "_send_and_receive_message", send)
     with pytest.raises(RuntimeError) as error:
         ipc.broadcast_map_to_kv_tensors(1, [0, 32], pp_rank=-1, offset_stride=32)
     assert isinstance(error.value, StateConsistencyError) == (abort == "error")
+    assert isinstance(error.value, ipc.CapacityRejected) == (capacity and abort == "aborted")
     assert calls == [(0, "prepare_map_to_kv_tensors"), (1, "prepare_map_to_kv_tensors"),
                      (1, "abort_prepared_map")]
 
@@ -160,3 +163,26 @@ def test_worker_rejects_invalid_offset_geometry(monkeypatch, stride, offsets):
                         lambda group_id=0: 64, raising=False)
     with pytest.raises(ValueError, match="offset"):
         ipc._worker_offsets({"offset_stride": stride, "offsets": offsets}, 0)
+
+
+def test_capacity_rejection_survives_lost_reply(monkeypatch):
+    ipc = _import_tp_ipc_util(monkeypatch)
+    records = ipc._MapTransactions()
+    calls = []
+
+    def prepare(*args, **kwargs):
+        calls.append(args)
+        return {"success": False, "capacity_rejections": 1}
+
+    async def send(rank, message, pp_rank):
+        result = records.dispatch(message, 0)
+        if message["cmd"] == "prepare_map_to_kv_tensors":
+            raise OSError("lost reply")
+        assert message["cmd"] == "get_map_transaction_state"
+        return result
+
+    monkeypatch.setattr(ipc.vmm_ops, "prepare_map_to_kv_tensors", prepare, raising=False)
+    monkeypatch.setattr(ipc, "_send_and_receive_message", send)
+    with pytest.raises(ipc.CapacityRejected):
+        ipc.broadcast_map_to_kv_tensors(1, [0])
+    assert len(calls) == 1
