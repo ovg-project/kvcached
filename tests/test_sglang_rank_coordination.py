@@ -164,6 +164,7 @@ class CoordinationFixture(ContextTestCase):
                     raise RuntimeError("simulated decode allocation failure")
 
         class Adder:
+            memory_budget: Any
             chunked_req_limit: int | None
 
             def __init__(self, available):
@@ -186,9 +187,18 @@ class CoordinationFixture(ContextTestCase):
             def budget_state(self):
                 if self.available < 0:
                     return Result.OTHER
-                return Result.NO_TOKEN if self.available == 0 else Result.CONTINUE
+                if self.available == 0:
+                    return Result.NO_TOKEN
+                if hasattr(self, "memory_budget") and not self.memory_budget.state_slots_fit(1):
+                    return Result.NO_TOKEN
+                return Result.CONTINUE
 
             def add_one_req(self, req, **kwargs):
+                if hasattr(self, "memory_budget"):
+                    if not self.memory_budget.state_slots_fit(2):
+                        return Result.NO_TOKEN
+                    self.accepted.append(req)
+                    return self.budget_state()
                 if self.rem_total_tokens < len(req.origin_input_ids):
                     return Result.NO_TOKEN
                 admission = self._select_prefill_admission(req)
@@ -1021,6 +1031,23 @@ class SplitPlannerTests(CoordinationFixture):
 
 class SeparateBudgetTests(CoordinationFixture):
     separate_budget = True
+
+    def test_only_initial_state_slot_check_votes_before_asymmetric_budget_verdict(self):
+        def worker(rank):
+            adder = self.Adder(0 if rank == 2 else 8192)
+            fit = mock.Mock(side_effect=lambda slots: slots <= 1 or rank != 0)
+            adder.memory_budget = NS(state_slots_fit=fit)
+            token = coord._ACTIVE.set(coord.RankCoordinator(self.Scheduler(rank, 8192)))
+            try:
+                rejected = adder.add_one_req(Req("first"))
+                fit.side_effect = lambda slots: True
+                admitted = adder.add_one_req(Req("second"))
+                self.assertIs(adder.memory_budget.state_slots_fit, fit)
+                return rejected, admitted, [r.rid for r in adder.accepted]
+            finally:
+                coord._ACTIVE.reset(token)
+
+        self.assertEqual(self.world.run(worker), [(self.Result.NO_TOKEN, self.Result.NO_TOKEN, ["second"])] * 4)
 
     def test_post_commit_verdict_is_common_even_when_local_checks_short_circuit(self):
         def worker(rank):
