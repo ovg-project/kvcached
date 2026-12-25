@@ -103,6 +103,11 @@ def _get_vllm_kv_cache_manager(engine_core: Any) -> Any:
     return getattr(block_pool, "kv_cache_manager", None)
 
 
+def _release_after_recovery(engine_core: Any) -> None:
+    for manager in engine_core._kvcached_control_managers:
+        _release_retired_pages_if_idle(engine_core, manager)
+
+
 def _publish_kv_cache_events_if_idle(engine_core: Any) -> None:
     """Publish control-path cache mutations without waiting for model output."""
     scheduler = engine_core.scheduler
@@ -1788,6 +1793,27 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
             _patched_step_with_batch_queue, "async_batch_lifetime"
         )
         EngineCore.step_with_batch_queue = _patched_step_with_batch_queue
+
+        # vLLM 0.27+ can abort requests outside step_with_batch_queue.
+        # There may be no next step to drain retired pages. The engine
+        # thread only runs idle callbacks after recovery has resumed it.
+        sentinel = getattr(engine_mod, "EngineCoreSentinel", None)
+        on_fault = getattr(sentinel, "on_fault", None)
+        if sentinel is not None and on_fault is not None and not self._is_already_patched(on_fault):
+
+            @wraps(on_fault)
+            def _patched_on_fault(self, *args: Any, **kwargs: Any) -> Any:
+                result = on_fault(self, *args, **kwargs)
+                engine = self.engine
+                if (getattr(engine, "_kvcached_control_managers", ())
+                        and engine.batch_queue is not None):
+                    callbacks = engine._idle_state_callbacks
+                    if _release_after_recovery not in callbacks:
+                        callbacks.append(_release_after_recovery)
+                return result
+
+            self._mark_as_patched(_patched_on_fault)
+            sentinel.on_fault = _patched_on_fault
 
         original_reset = getattr(EngineCore, "reset_prefix_cache", None)
         if original_reset is not None:
