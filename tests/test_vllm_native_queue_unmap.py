@@ -75,7 +75,8 @@ def exercise_native_queue(native_step, deferred_sampling, worker_failure):
         else lambda: result("newer-result")
     )
     next_output = SimpleNamespace(total_num_scheduled_tokens=1,
-                                  pending_structured_output_tokens=deferred_sampling)
+                                  pending_structured_output_tokens=deferred_sampling,
+                                  has_structured_output_spec_decode=False)
 
     def update(*_):
         if manager.marker == 0:
@@ -92,6 +93,15 @@ def exercise_native_queue(native_step, deferred_sampling, worker_failure):
                                            sample_tokens=Mock(return_value=newer))
     engine.batch_queue = deque([(older, object(), older)])
     engine.batch_queue_size = 2
+    # Keep the stub aligned with the 0.34/0.35 EngineCore queue entry.
+    engine.scheduler.should_schedule = engine.scheduler.has_requests
+    engine.is_mm_encoder_only = False
+    engine.num_executed_steps = 0
+    engine.deferred_step = None
+    engine._wait_for_new_request = lambda *_: False
+    engine._wait_for_output = lambda future: future.result()
+    engine._untimed_iteration_details = lambda *_: None
+    engine._attach_weight_version = lambda *_: None
     engine.is_ec_consumer = True
     engine.is_pooling_model = False
     engine.check_for_draft_tokens = False

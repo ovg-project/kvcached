@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import partial, wraps
 from math import gcd, lcm, prod
-from typing import Any
+from typing import Any, Callable
 
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.kv_geometry import (
@@ -954,6 +954,7 @@ class ExtensibleKVConfigPatch(BasePatch):
     target_module = "vllm.config.vllm"
     target_class = "VllmConfig"
     patch_name = "extensible_kv_config"
+    compose_offload: Callable[[Any, Any], Any] | None = None
 
     def apply(self, module) -> bool:
         config = self._get_target_class(module)
@@ -963,6 +964,7 @@ class ExtensibleKVConfigPatch(BasePatch):
         if self._is_already_patched(original):
             return True
         finalize_transfer = config._post_init_kv_transfer_config
+        compose_offload = self.compose_offload
         external_backing_error = (
             "This KV connector registers or exports GPU memory that KVCached can remap. "
             "Use an in-process or host-staged transfer mode, or disable KVCached."
@@ -991,7 +993,10 @@ class ExtensibleKVConfigPatch(BasePatch):
 
         @wraps(finalize_transfer)
         def check_transfer(self):
-            result = finalize_transfer(self)
+            if compose_offload is not None and enable_kvcached():
+                result = compose_offload(self, finalize_transfer)
+            else:
+                result = finalize_transfer(self)
             transfer = self.kv_transfer_config
             if enable_kvcached() and transfer is not None:
                 from vllm.config.kv_transfer import KVCacheAccess

@@ -102,6 +102,9 @@ def test_native_block_plan_checks_all_groups(monkeypatch, legacy):
     b = group(window, swa if legacy else attention)
     c = group(state, mamba)
     assert native_block_plan([a]) == ((full, 16),)
+    # Resident DSA can use the full-attention manager but requires the
+    # elastic pool's own release path for MLA and the index cache.
+    assert not native_block_plan([group(full, type("MLA", (dense if legacy else attention,), {}))])
     assert native_block_plan([a, b]) == ((full, 16), (window, 16))
     assert native_block_plan([c, a]) == ((state, 32), (full, 16))
     assert not native_block_plan([c])
