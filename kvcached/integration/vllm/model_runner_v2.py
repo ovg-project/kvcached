@@ -399,10 +399,12 @@ def native_block_plan(groups) -> tuple[tuple[type, int], ...]:
         if getattr(group, "host_resident", False) or getattr(group, "role", "default") != "default":
             return ()
         if hasattr(group, "manager_config"):
+            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
             from vllm.v1.kv_cache_interface import AttentionSpec
 
             manager = group.manager_cls
-            if manager not in (FullAttentionManager, SlidingWindowManager, MambaManager):
+            if manager not in (FullAttentionManager, SlidingWindowManager,
+                               DFlashSlidingWindowManager, MambaManager):
                 return ()
             expected = MambaSpec if manager is MambaManager else AttentionSpec
             # A PP stage may have no local layers but still shares the global block table.
@@ -478,16 +480,18 @@ def _legacy_geometry_inputs(groups):
 def _manager_geometry_inputs(groups):
     from vllm.v1.core.single_type_kv_cache_manager import (
         CircularBufferManager,
+        DFlashSlidingWindowManager,
         FullAttentionManager,
         MambaManager,
         SlidingWindowManager,
     )
     from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
-    attention_managers = (FullAttentionManager, SlidingWindowManager)
+    attention_managers = (FullAttentionManager, SlidingWindowManager, DFlashSlidingWindowManager)
     layouts = {
         FullAttentionManager: (AttentionSpec, MLAAttentionSpec),
         SlidingWindowManager: (AttentionSpec, MLAAttentionSpec),
+        DFlashSlidingWindowManager: (AttentionSpec,),
         CircularBufferManager: (AttentionSpec,),
         MambaManager: (MambaSpec,),
     }
