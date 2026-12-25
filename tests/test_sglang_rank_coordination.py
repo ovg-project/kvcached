@@ -106,6 +106,7 @@ class ContextTestCase(unittest.TestCase):
 
 class CoordinationFixture(ContextTestCase):
     separate_budget = False
+    split_planner = False
 
     def setUp(self):
         super().setUp()
@@ -210,7 +211,8 @@ class CoordinationFixture(ContextTestCase):
                 )
                 self.accepted.append(req)
 
-            def add_chunked_req(self, req):
+            def add_chunked_req(self, req, truncation_align_size=None):
+                self.alignment = truncation_align_size
                 if hasattr(self, "chunked_req_limit"):
                     req.set_extend_range(0, min(self.available, self.chunked_req_limit or self.available))
                 self.accepted.append(req)
@@ -222,6 +224,7 @@ class CoordinationFixture(ContextTestCase):
 
             def calc_priority(self, *args, **kwargs):
                 self.calls += 1
+                self.ranking = (args[1], kwargs)
                 if hasattr(args[0], "reorder"):
                     return list(args[0])
 
@@ -333,6 +336,14 @@ class CoordinationFixture(ContextTestCase):
         self.context.enter_context(mock.patch.object(coord, "preview", side_effect=preview))
         pipeline = importlib.import_module(package.__name__ + ".pipeline")
         self.context.enter_context(mock.patch.object(pipeline, "select_rank_coordination", return_value=True))
+        if self.split_planner:
+            self.context.enter_context(mock.patch.dict(sys.modules, {
+                "sglang.srt.managers.scheduler_components.prefill_admission": NS(
+                    PrefillAdder=Adder, AddReqResult=Result, CLIP_MAX_NEW_TOKENS=4096
+                ),
+                "sglang.srt.managers.schedule_policies.planner": NS(SchedulePlanner=Policy),
+            }))
+            del sys.modules["sglang.srt.managers.schedule_policy"]
         self.assertTrue(coord.patch_rank_coordination(sys.modules["sglang.srt.managers.scheduler"]))
 
     def execute(
@@ -599,6 +610,48 @@ class CoordinationTests(CoordinationFixture):
         results = self.world.run(worker)
         self.assertTrue(all((isinstance(r, coord.RankConsensusError) for r in results)), results)
         self.assertTrue(all(("attention-DP" in str(r) for r in results)))
+
+
+class SplitPlannerTests(CoordinationFixture):
+    separate_budget = split_planner = True
+
+    def test_planner_receives_running_requests_and_bootstrap_queue_once(self):
+        def configure(rank, scheduler, batch):
+            scheduler.schedule_planner = scheduler.policy
+            scheduler.disagg_prefill_bootstrap_queue = NS(queue=[rank])
+            scheduler.processed_tokens_counter = 17
+            scheduler.running_reqs = batch.reqs
+
+        schedulers, _ = self.execute([65536] * 4, configure=configure)
+        for rank, scheduler in enumerate(schedulers):
+            self.assertEqual(scheduler.schedule_planner.calls, 1)
+            running, kwargs = scheduler.schedule_planner.ranking
+            self.assertIs(running, scheduler.running_reqs)
+            self.assertEqual(kwargs, {"processed_tokens": 17, "bootstrap_queue": [rank]})
+
+    def test_chunk_defers_decode_and_credits_native_window(self):
+        req: Any = Req("0", tokens=4096, host=0)
+        req.prefix_len, req.extend_end, req.window_host_hit_lengths = 0, 4096, {}
+        admission = NS(prefix_len=0, extend_len=512, max_new_tokens=200, branch_cut=True,
+                       is_chunked=True, replay_len=0, chunk_limit=512)
+        update = mock.Mock()
+        adder = NS(memory_budget=NS(state_slots_fit=lambda n: True, total_offset=0, current_offset=0),
+                   is_hybrid_swa=False, can_run_list=[], _lock_node=nullcontext, ceil_paged_tokens=int,
+                   _prefill_charge=lambda r: (4096, 0), _request_rows_for_req=lambda r: 1,
+                   _select_prefill_admission=lambda r, **kw: admission,
+                   _credited_window_tokens=lambda r, start: 128, _admitted_decode_tokens=lambda r: 32,
+                   _update_prefill_budget=update)
+        with ExitStack() as pins:
+            self.assertTrue(plans._preview_budget(adder, req, pins, None, False, 200))
+        self.assertEqual(update.call_args.args[2], 0)
+        self.assertEqual(update.call_args.kwargs["deferred_max_new_tokens"], 32)
+        self.assertEqual(update.call_args.kwargs["credited_window_tokens"], 128)
+        self.assertTrue(update.call_args.kwargs["commit_unfinished"])
+
+    def test_chunk_forwards_native_alignment(self):
+        adder = self.Adder(4096)
+        adder.add_chunked_req(Req("chunk"), 128)
+        self.assertEqual(adder.alignment, 128)
 
 
 class SeparateBudgetTests(CoordinationFixture):

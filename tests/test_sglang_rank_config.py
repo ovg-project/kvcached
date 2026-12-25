@@ -182,7 +182,8 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     ("1.0.0", True, True),
     ("1.0.0+cu130", True, True),
     ("1.0.1.dev0", False, False),
-    ("1.0.1", False, False),
+    ("1.0.1", True, True),
+    ("1.0.2", False, False),
 ])
 def test_source_install_defers_metrics_and_rank_hooks(
     monkeypatch, version, metrics_enabled, rank_enabled

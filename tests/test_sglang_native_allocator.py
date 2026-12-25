@@ -187,9 +187,9 @@ class Fallback:
 
 
 def make(budget=100, size=16 * PAGE, need_sort=False, eligible=True,
-         mixin=native_allocator.NativeBackedPagedAllocatorMixin):
+         mixin=native_allocator.NativeBackedPagedAllocatorMixin, paged=NativePaged):
     cls = native_allocator.build_native_paged_allocator_cls(
-        NativePaged, lambda: Fallback, lambda size, kvcache: eligible, mixin)
+        paged, lambda: Fallback, lambda size, kvcache: eligible, mixin)
     pool = Pool(size, budget)
     return cls(size, page_size=PAGE, dtype=None, device="cuda", kvcache=pool,
                need_sort=need_sort), pool.kvcached_allocator
@@ -250,6 +250,32 @@ def test_available_size_counts_native_free_pages_and_supply():
     assert allocator.available_size() == 2 * PAGE
     allocator, _ = make(budget=100)
     assert allocator.available_size() == 16 * PAGE
+
+
+@pytest.mark.parametrize("triton,debug", [(True, False), (False, False), (True, True)])
+def test_native_fused_decode_writes_only_after_supply(triton, debug):
+    writes = []
+
+    class FusedPaged(NativePaged):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.use_triton_kernels = triton
+            self.debug_mode = debug
+            self.supports_fused_decode_write = False
+
+        def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc, req_to_token_write=None):
+            writes.append(req_to_token_write)
+            return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
+
+    allocator, manager = make(budget=0, paged=FusedPaged)
+    assert allocator.supports_fused_decode_write == (triton and not debug)
+    lens = [PAGE + 1, 3]
+    write = (object(), object()) if allocator.supports_fused_decode_write else None
+    assert allocator.alloc_decode(lens, lens, None, req_to_token_write=write) is None
+    assert not writes
+    manager.budget = 1
+    assert allocator.alloc_decode(lens, lens, None, req_to_token_write=write) == [1]
+    assert writes == [write]
 
 
 def test_decode_gate_supplies_the_pages_decode_takes():
@@ -457,7 +483,9 @@ def platform_module(monkeypatch):
     rocm.RocmSRTPlatform = type("RocmSRTPlatform", (), {})
     sail: Any = types.ModuleType("sglang.srt.platforms.sail")
     sail.is_sail_available = lambda: False
-    monkeypatch.setitem(sys.modules, "sglang.srt.platforms", types.ModuleType("sglang.srt.platforms"))
+    platforms = types.ModuleType("sglang.srt.platforms")
+    monkeypatch.setattr(platforms, "_is_cpu_available", lambda: os.getenv("SGLANG_USE_CPU_ENGINE") == "1", raising=False)
+    monkeypatch.setitem(sys.modules, "sglang.srt.platforms", platforms)
     monkeypatch.setitem(sys.modules, "sglang.srt.platforms.cuda", cuda)
     monkeypatch.setitem(sys.modules, "sglang.srt.platforms.rocm", rocm)
     monkeypatch.setitem(sys.modules, "sglang.srt.platforms.sail", sail)
@@ -511,11 +539,13 @@ def test_platform_serves_the_allocator_hook_on_both_gpus(platform_module, monkey
         assert cls().get_paged_allocator_cls() == "native"
 
 
-@pytest.mark.parametrize("override", ["cpu_engine", "sail"])
+@pytest.mark.parametrize("override", ["cpu_engine", "cpu_dist", "sail"])
 def test_platform_stays_default_where_sglang_picks_another_platform(
         platform_module, monkeypatch, override):
     if override == "cpu_engine":
         monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
+    elif override == "cpu_dist":
+        monkeypatch.setattr(sys.modules["sglang.srt.platforms"], "_is_cpu_available", lambda: True)
     else:
         monkeypatch.setattr(sys.modules["sglang.srt.platforms.sail"], "is_sail_available", lambda: True)
     assert platform_module.activate() is None
@@ -544,8 +574,8 @@ def test_paged_swa_allocator_keeps_its_dispatch_under_the_hook():
         version = importlib.metadata.version("sglang")
     except importlib.metadata.PackageNotFoundError:
         pytest.skip("Requires an installed SGLang")
-    if version != "1.0.0":
-        pytest.skip("The paged allocator hook exists in SGLang 1.0.0")
+    if version not in ("1.0.0", "1.0.1"):
+        pytest.skip("Requires SGLang 1.0.0 or 1.0.1")
     env = dict(os.environ, ENABLE_KVCACHED="true", KVCACHED_AUTOPATCH="true")
     subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_native_swa_hook.py")],
                    env=env, check=True, timeout=300)

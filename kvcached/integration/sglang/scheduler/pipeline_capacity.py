@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional
 
+from kvcached.integration.sglang.scheduler.admission import admission_module, running_limit
 from kvcached.utils import get_kvcached_logger
 
 if TYPE_CHECKING:
@@ -194,7 +195,7 @@ class PipelineCapacity:
         ``new_token_ratio``; a waiting or arriving one its whole input and
         output, as ``PrefillAdder`` charges it.
         """
-        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+        CLIP_MAX_NEW_TOKENS = admission_module().CLIP_MAX_NEW_TOKENS
 
         from kvcached.integration.sglang.patches import _sglang_request_need_tokens
 
@@ -212,7 +213,7 @@ class PipelineCapacity:
                 ratio = 1.0 if getattr(params, "ignore_eos", False) else new_token_ratio
                 left = max(0, min(max_new - len(req.output_ids), CLIP_MAX_NEW_TOKENS)) * ratio
                 pages += -(-int(left) // page) + 1
-        slots = scheduler.max_running_requests - len(seen)
+        slots = running_limit(scheduler) - len(seen)
         waiting = list(itertools.islice(scheduler.waiting_queue, max(0, slots)))
         chunked = scheduler.chunked_req
         if chunked is not None and id(chunked) not in seen:
@@ -270,7 +271,8 @@ def activate(capacity: PipelineCapacity) -> None:
 def request_stream_blocker() -> Optional[str]:
     """Why the capacity cannot ride this SGLang's request stream, if it cannot."""
     try:
-        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS  # noqa: F401
+        if not hasattr(admission_module(), "CLIP_MAX_NEW_TOKENS"):
+            return "SGLang has no prefill token limit"
         from sglang.srt.managers.scheduler import Scheduler
         from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (  # noqa: F401
             NewTokenRatioTracker,
