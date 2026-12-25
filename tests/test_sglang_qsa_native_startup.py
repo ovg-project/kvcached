@@ -22,9 +22,9 @@ def test_release_autopatch_creates_qsa_pipeline_index():
     try:
         version = importlib.metadata.version("sglang")
     except importlib.metadata.PackageNotFoundError:
-        pytest.skip("requires SGLang 1.0.0")
-    if version != "1.0.0":
-        pytest.skip("release startup regression runs on SGLang 1.0.0")
+        pytest.skip("requires SGLang 1.0.0 or 1.0.1")
+    if version not in ("1.0.0", "1.0.1"):
+        pytest.skip("release startup regression runs on SGLang 1.0.0 or 1.0.1")
     env = dict(os.environ, ENABLE_KVCACHED="1", KVCACHED_AUTOPATCH="1", KVCACHED_PAGE_SIZE_MB="2")
     subprocess.run([sys.executable, str(Path(__file__).resolve())], env=env, check=True, timeout=120)
 
@@ -67,12 +67,21 @@ def _start():
         for name, value in config.items():
             ctx.enter_context(patch.object(runtime_context, name, return_value=value))
         try:
+            widened_ring = importlib.metadata.version("sglang") == "1.0.1"
+            if widened_ring:
+                # This getter is bound when Scheduler imports disaggregation.mode.
+                ctx.enter_context(patch("sglang.srt.disaggregation.mode.get_disagg", return_value=config["get_disagg"]))
             pool = QSATokenToKVPool(
                 size=4096, page_size=64, dtype=torch.bfloat16, head_num=1, head_dim=256,
                 full_attention_layer_ids=[3, 7], device="cuda:0", mamba_pool=NS(mem_usage=0.0),
                 qsa_index_kv_heads=1, qsa_index_head_dim=128, qsa_compress_ratio=4,
                 qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16,
+                **({"qsa_max_rows_per_request": 3} if widened_ring else {}),
             )
+            ring_rows = 8 * (8 if widened_ring else 4)
+            assert pool.qsa_rope_position_buffer.shape == (ring_rows, 3)
+            assert all(t.shape[0] == ring_rows for t in pool.qsa_key_state_buffer_pool)
+            assert pool.qsa_compressed_capacity == (4096 + 64) // 4
             pages = allocator.PagedTokenToKVPoolAllocator(4096, 64, torch.bfloat16, "cuda:0", pool, False)
             assert pages._pipeline_index is pool._kvcached_qsa_index
             def start_worker(scheduler, model_config, resources):

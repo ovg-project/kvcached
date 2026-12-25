@@ -228,6 +228,29 @@ def test_dsv4_pool_patch_takes_over_only_swa_during_construction(monkeypatch):
     assert calls["manager"][1]["reserve_null_block"] is True
 
 
+def test_dsv4_pool_uses_runtime_context_without_legacy_getters(monkeypatch):
+    interfaces, patches, _ = _load_modules(monkeypatch)
+    module = _make_dsv4_module()
+    # SGLang 0.5.21+ omits the TP/PP getters from the distributed package.
+    distributed = types.ModuleType("sglang.srt.distributed")
+    monkeypatch.setitem(sys.modules, distributed.__name__, distributed)
+    parallel = types.SimpleNamespace(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context",
+                        types.SimpleNamespace(get_parallel=lambda: parallel))
+
+    init = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", init)
+    monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache",
+                        lambda **kwargs: ([FakeTensor() for _ in range(kwargs["num_layers"])], []))
+    monkeypatch.setattr(patches, "_new_tp_scoped_kvcached_allocator", mock.Mock())
+    assert patches.DeepSeekV4KVPoolPatch().inject_dsv4_swa_pool(module)
+
+    pool = module.DeepSeekV4TokenToKVPool()
+    assert pool.swa_kv_pool._kvcached_managed is True
+    init.assert_called_once_with(tp_rank=0, world_size=1, pp_rank=0,
+                                 device="cuda:0", async_sched=True)
+
+
 def test_dsv4_pool_patch_leaves_unified_layout_runtime_owned(monkeypatch):
     _interfaces, patches, _torch_mock = _load_modules(monkeypatch)
     dsv4_module = _make_dsv4_module()
@@ -581,7 +604,7 @@ def test_swa_allocator_dispatches_by_pool_ownership(monkeypatch, version):
     assert managed.full.kind == "native-paged"
     assert managed.swa.kind == "native-paged"
     assert not hasattr(managed_cache, "full_kv_pool")
-    bind.assert_called_once_with(managed, managed_cache.swa_kv_pool._kvcached_dsv4_backing, None,
+    bind.assert_called_once_with(managed, managed_cache.swa_kv_pool._kvcached_dsv4_backing,
                                  full_backings=(), swa_backings=(),
                                  on_capacity_miss=patches._sglang_capacity_miss,
                                  on_priority_miss=mock.ANY,
@@ -661,7 +684,7 @@ def test_alloc_dsv4_swa_cache_resolves_backing_geometry(
     assert buffers[0].view_shape == (5, bytes_per_page)
 
 
-@pytest.mark.parametrize("bytes_per_page", [4 * 1024 * 1024, 3 * 1024 * 1024 // 2])
+@pytest.mark.parametrize("bytes_per_page", [4 * 1024 * 1024, 5 * 1024 * 1024 // 2])
 def test_alloc_dsv4_swa_cache_validates_explicit_geometry_before_backing(
     monkeypatch, bytes_per_page
 ):
@@ -777,15 +800,17 @@ def test_compressed_factory_selects_only_useful_supported_storage(monkeypatch, s
     kwargs = dict(size=size, page_size=2, dtype=types.SimpleNamespace(itemsize=1),
                   layer_num=layers, device="cuda:0", enable_memory_saver=False,
                   global_page_size=2 * ratio)
-    pool.c128_kv_pool = pool._make_kv_pool(**kwargs)
-    assert bool(getattr(pool.c128_kv_pool, "_kvcached_managed", False)) is managed
+    compressed = pool._make_kv_pool(**kwargs)
+    pool.kv_pools = {ratio: compressed}
+    assert bool(getattr(compressed, "_kvcached_managed", False)) is managed
     breakdown = patches._collect_dsv4_runtime_reservations(pool)
-    assert breakdown["dsv4.c128_kv_pool"] == (0 if managed else 101 * layers)
-    assert breakdown["dsv4.c4_kv_pool"] == 101
+    assert breakdown[f"dsv4.c{ratio}_kv_pool"] == (0 if managed else 101 * layers)
+    if ratio != 4:
+        assert breakdown["dsv4.c4_kv_pool"] == 101
     if managed:
         assert managers[-1]["pool_name"] == f"dsv4_c{ratio}_kv"
         assert managers[0]["group_id"] != managers[1]["group_id"]
-        assert pool.c128_kv_pool.bytes_per_page_padded == 1728
+        assert compressed.bytes_per_page_padded == 1728
     token = patches._dsv4_pool_context.set((True, types.SimpleNamespace(
         page_size=2 * ratio, size_full=4096 * ratio)))
     try:
@@ -800,32 +825,36 @@ def test_compressed_factory_selects_only_useful_supported_storage(monkeypatch, s
         patches._dsv4_pool_context.reset(token)
 
 
-@pytest.mark.parametrize("layout,managed", [("fp8", True), ("fp4", True), ("aiter", False),
-                                          ("small", False), ("hisparse", False)])
-def test_c4_indexer_preserves_native_layout_and_ownership(monkeypatch, layout, managed):
+@pytest.fixture
+def index_factory(monkeypatch):
+    from test_sglang_dsv4_native_backing import Manager
+
     interfaces, patches, _ = _load_modules(monkeypatch)
     monkeypatch.setattr(interfaces, "PAGE_SIZE", 2 * 1024 * 1024)
     module = _make_dsv4_module()
 
     class Indexer:
+        layout = "fp8"
+
         def __init__(self, size, page_size, dtype, index_head_dim, layer_num,
-                     device, enable_memory_saver):
+                     device, enable_memory_saver, use_fp4_indexer=False):
             self.size, self.page_size = size, page_size
             self.index_head_dim, self.layer_num = index_head_dim, layer_num
             self.device = device
-            self.uses_aiter_fp4_layout = layout == "aiter"
+            self.uses_aiter_fp4_layout = self.layout == "aiter"
+            self.use_fp4_indexer = use_fp4_indexer or self.layout in ("fp4", "aiter")
             self._create_buffer()
 
         def get_bytes_per_token(self):
-            return 68 if layout in ("fp4", "aiter") else 132
+            return 68 if self.use_fp4_indexer else 132
 
         def _create_buffer(self):
             self.index_k_with_scale_buffer = [FakeTensor(103)]
 
     def make_indexer(self, size, page_size, dtype, index_head_dim, layer_num,
-                     device, enable_memory_saver):
+                     device, enable_memory_saver, force_fp4=False, index_k_page8=False):
         return Indexer(size, page_size, dtype, index_head_dim, layer_num,
-                       device, enable_memory_saver)
+                       device, enable_memory_saver, use_fp4_indexer=force_fp4)
 
     module.DeepSeekV4IndexerPool = Indexer
     module.DeepSeekV4TokenToKVPool._make_indexer_pool = make_indexer
@@ -840,7 +869,7 @@ def test_c4_indexer_preserves_native_layout_and_ownership(monkeypatch, layout, m
 
     def manager(_kvi, **kwargs):
         managers.append(kwargs)
-        return object()
+        return Manager()
 
     monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache", allocate)
     monkeypatch.setattr(patches, "_new_tp_scoped_kvcached_allocator", manager)
@@ -848,17 +877,26 @@ def test_c4_indexer_preserves_native_layout_and_ownership(monkeypatch, layout, m
     pool = module.DeepSeekV4TokenToKVPool()
     pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
 
+    return module, pool, patches, allocations, managers
+
+
+@pytest.mark.parametrize("layout,managed", [("fp8", True), ("fp4", True), ("aiter", False),
+                                          ("small", False), ("hisparse", False)])
+def test_c4_indexer_preserves_native_layout_and_ownership(index_factory, layout, managed):
+    module, pool, patches, allocations, managers = index_factory
+    module.DeepSeekV4IndexerPool.layout = layout
     original_single = module.DeepSeekV4SingleKVPool
 
     HiSparse = type("HiSparse", (original_single,), {})
+    index_size = 64 if layout == "small" else 32768
+    pool.compressed_pool_configs = {4: types.SimpleNamespace(kv_size=32768, indexer_size=index_size)}
 
     c4 = pool._make_kv_pool(size=32768, page_size=64, dtype=object(), layer_num=1,
                            device="cuda:0", enable_memory_saver=False, global_page_size=256,
                            cls=HiSparse if layout == "hisparse" else module.DeepSeekV4SingleKVPool)
     pool.c4_kv_pool = None  # Native factory creates aliases after indexer construction.
     pool.kv_pools = {4: c4}
-    indexer = pool._make_indexer_pool(64 if layout == "small" else 32768,
-                                    64, object(), 128, 1, "cuda:0", False)
+    indexer = pool._make_indexer_pool(index_size, 64, object(), 128, 1, "cuda:0", False)
     pool.c4_kv_pool, pool.c4_indexer_kv_pool = c4, indexer
     assert bool(getattr(indexer, "_kvcached_managed", False)) is managed
     breakdown = patches._collect_dsv4_runtime_reservations(pool)
@@ -876,6 +914,52 @@ def test_c4_indexer_preserves_native_layout_and_ownership(monkeypatch, layout, m
         assert not hasattr(draft, "_kvcached_managed")
     finally:
         patches._dsv4_pool_context.reset(token)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_source_pools_follow_full_ids_across_index_rows(index_factory, ratio):
+    from test_sglang_dsv4_native_backing import Composite, Tensor
+
+    from kvcached.integration.sglang import dsv4_backing, dsv4_pools
+
+    # SGLang ddda5e37 _init_compressed_pools: one source for two layers.
+    # Native KV uses a full page's compressed width. Packed indices use 64.
+    _, pool, patches, _, _ = index_factory
+    pool.full_size = 256 * 1024
+    pool.compressed_pool_configs = {}
+    pool.sources_by_ratio = {ratio: [0]}
+    pool.compression_ratios = [ratio, ratio]
+    pool.kv_pools = {}
+    width, size = 256 // ratio, pool.full_size // ratio
+    kv = pool._make_kv_pool(size=size, page_size=width, dtype=object(), layer_num=1,
+                            device="cuda:0", enable_memory_saver=False, global_page_size=256)
+    pool.kv_pools[ratio] = kv
+    args = (size + width, 64, object(), 128, 1, "cuda:0", False)
+    index = pool._make_indexer_pool(*args, force_fp4=True)
+    pool.index_pools = {ratio: index}
+    assert index.use_fp4_indexer and index.index_k_rne
+    assert not hasattr(pool._make_indexer_pool(*args, force_fp4=True, index_k_page8=True),
+                       "_kvcached_managed")
+    assert not hasattr(pool._make_indexer_pool(args[0], 96, *args[2:], force_fp4=True),
+                       "_kvcached_managed")
+    assert patches._collect_dsv4_runtime_reservations(pool)[f"dsv4.c{ratio}_indexer_kv_pool"] == 0
+
+    full = dsv4_pools.full_page_backings(pool, 256)
+    assert full == (kv._kvcached_dsv4_backing, index._kvcached_dsv4_backing)
+    assert full[1].native_page_bytes == width * 68
+    with pytest.raises(patches.KVCachedConfigError, match="geometry"):
+        dsv4_pools.full_page_backings(pool, 512)
+
+    allocator = Composite(256)
+    allocator.full_attn_allocator.size = pool.full_size
+    allocator.full_attn_allocator.output = [pool.full_size + 255]
+    swa = pool.swa_kv_pool._kvcached_dsv4_backing
+    dsv4_backing.bind_native_swa(allocator, swa, full_backings=full)
+    result = allocator.alloc()
+    allocator.swa_attn_allocator.free(Tensor([3 * 256]))
+    assert not swa.live and all(b.live == {1024} for b in full)
+    allocator.full_attn_allocator.free(result)
+    assert all(not b.live and not b.manager.live for b in full)
 
 
 @pytest.mark.parametrize("mode", ["managed", "small", "c128", "unified", "native_swa", "saver"])

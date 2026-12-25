@@ -26,12 +26,17 @@ from typing import Any, Callable, List, NamedTuple, Optional, Tuple
 
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
+from kvcached.integration.sglang import SGLANG_1X_RANGE
 from kvcached.integration.version_utils import VersionAwarePatch, version_range
 from kvcached.utils import KVCachedConfigError, get_kvcached_logger
 
 logger = get_kvcached_logger()
 
-HICACHE_RANGE = ">=0.5.18,<0.5.21.dev0"
+HICACHE_RANGE = f"stable,>=0.5.18,<0.5.24 || {SGLANG_1X_RANGE}"
+# 0.5.21 retired HiRadixCache. From 0.5.22 native host copies understand
+# strided KV and Mamba rows. Host pools take buffer descriptors from 0.5.23.
+HIRADIX_RANGE = "stable,>=0.5.18,<0.5.21"
+LEGACY_HOST_COPY_RANGE = "stable,>=0.5.18,<0.5.22"
 _REMEDY = "or disable --enable-hierarchical-cache or kvcached (ENABLE_KVCACHED=false)"
 
 
@@ -169,12 +174,19 @@ class _LayerStack:
         self._layers = layers
         self.shape = torch.Size((len(layers), *layers[0].shape))
         self.dtype = layers[0].dtype
+        self.device = layers[0].device
+        self.ndim = len(self.shape)
+
+    def unbind(self, dim: int = 0) -> Tuple[Any, ...]:
+        if dim != 0:
+            raise ValueError("Mamba host transfers unbind the layer axis only")
+        return tuple(self._layers)
 
     def __getitem__(self, layer: int) -> Any:
         return self._layers[layer]
 
 
-class _StackedMambaPool:
+class StackedMambaPool:
     """A per-layer elastic Mamba pool, seen by MambaPoolHost.__init__."""
 
     def __init__(self, pool: Any) -> None:
@@ -285,6 +297,9 @@ def copy_mamba(host: Any, host_indices: Any, device_indices: Any, layer: Optiona
 
 def device_pool_bytes(pool: Any) -> float:
     """A device pool's size for splitting --hicache-size between pools."""
+    capacity = getattr(pool, "host_capacity_bytes", None)
+    if capacity is not None:
+        return sum(capacity) if isinstance(capacity, tuple) else capacity
     size = pool.get_kv_size_bytes()
     total = sum(size) if isinstance(size, tuple) else size
     buffers = getattr(pool, "k_buffer", None) or getattr(pool, "kv_buffer", None)
@@ -347,7 +362,7 @@ class _HostKVBackupPatch(VersionAwarePatch, BasePatch):
             return False
         return self.patch_host_pool(target_module)
 
-    @version_range(HICACHE_RANGE)
+    @version_range(LEGACY_HOST_COPY_RANGE)
     def patch_host_pool(self, target_module: types.ModuleType) -> bool:
         host_cls = self._get_target_class(target_module)
         if host_cls is None:
@@ -456,7 +471,7 @@ class HiCacheMambaHostPoolPatch(VersionAwarePatch, BasePatch):
             return False
         return self.patch_host_pool(target_module)
 
-    @version_range(HICACHE_RANGE)
+    @version_range(LEGACY_HOST_COPY_RANGE)
     def patch_host_pool(self, target_module: types.ModuleType) -> bool:
         host_cls = self._get_target_class(target_module)
         if host_cls is None:
@@ -477,7 +492,7 @@ class HiCacheMambaHostPoolPatch(VersionAwarePatch, BasePatch):
                     "HiCache cannot restore PLE slot state from the elastic Mamba host pool; "
                     "disable hierarchical caching for this model")
             original_init(host, device_pool if device_pool._is_contiguous
-                          else _StackedMambaPool(device_pool), *args, **kwargs)
+                          else StackedMambaPool(device_pool), *args, **kwargs)
             host.device_pool = device_pool
             check_mamba_host_pool(host)
 

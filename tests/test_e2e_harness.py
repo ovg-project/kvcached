@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU-free checks of the e2e driver's parsing and comparison logic."""
 
+import json
+import subprocess
 import sys
 import time
 import types
@@ -9,7 +11,7 @@ import types
 import pytest
 from e2e import client as cl
 from e2e.matrix import ENGINES, PROFILES, Case, Group
-from e2e.run import CaseResult, compare_with_native, ipc_name, parse_log
+from e2e.run import CaseResult, apc_prompts_for, compare_with_native, ipc_name, parse_log
 
 VLLM_LOG = """\
 [kvcached][INFO] Successfully patched vllm: nixl_connector_compat, elastic_block_pool, \
@@ -197,6 +199,24 @@ def test_tp_miss_checks_read_only_the_contention_phase(tmp_path):
 
 def test_ipc_name_is_shm_safe():
     assert ipc_name("vllm-qwen05b-kv_c1", "1007") == "e2e_1007_vllm_qwen05b_kv_c1"
+
+
+def test_qwen35_tp2_apc_uses_distinct_excerpts_from_the_shared_document():
+    original = cl.apc_prompts()
+    prefix = cl.long_document(1300, 4242) + "\n\n"
+    prompts = apc_prompts_for(Case("vllm", "qwen35_9b", None, tp=2))
+    assert len(prompts) == len(set(prompts)) == 4
+    for prompt in prompts:
+        assert prompt.startswith(prefix)
+        cue = prompt.splitlines()[-1]
+        assert len(cue.split()) == 8
+        assert prefix.count(cue) == 1
+        assert len(prefix.split(cue)[1].split()) >= 32
+    for layout in ("c1", "c0"):
+        assert apc_prompts_for(Case("vllm", "qwen35_9b", layout, tp=2)) == prompts
+    assert apc_prompts_for(Case("sglang", "qwen35_9b", None, tp=2)) == original
+    assert apc_prompts_for(Case("vllm", "qwen35_9b", None)) == original
+    assert apc_prompts_for(Case("vllm", "qwen05b", None, tp=2)) == original
 
 
 def test_first_divergence():
@@ -493,3 +513,141 @@ def test_ledger_baseline_and_pairs_need_explicit_charges():
     # sample, so a missing field may still read as 0 there.
     assert ledger.peak("e2e_1_hi", "charged_bytes") == 970
     assert ledger.peak("e2e_1_lo", "watermark_bytes") == 64
+
+
+def test_ledger_sampler_output_parses(tmp_path):
+    from e2e.priority import LEDGER_SAMPLER, read_samples
+
+    # A stand-in kvctl that prints what `kvctl list --json` prints. The
+    # sampler runs from tmp_path, as the real one runs from /tmp, so it
+    # imports the stand-in, not the checkout's kvcached.
+    cli = tmp_path / "kvcached" / "cli"
+    cli.mkdir(parents=True)
+    (tmp_path / "kvcached" / "__init__.py").write_text("")
+    (cli / "__init__.py").write_text("")
+    (cli / "kvctl.py").write_text(
+        "import json\n"
+        "def cmd_list(ipcs, json_out=False):\n"
+        "    print(json.dumps([{'ipc': i, 'gpus': [{'charged_bytes': 7,\n"
+        "                       'shortfall_bytes': 3}]} for i in ipcs]))\n")
+    ipcs = ("e2e_1_lo", "e2e_1_hi")
+    proc = subprocess.run(
+        [sys.executable, "-c", LEDGER_SAMPLER, "0.01", "0.3", *ipcs],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    samples = read_samples(proc.stdout, ipcs)
+    # It samples repeatedly until its deadline, then exits by itself.
+    assert len(samples) >= 3
+    assert [t for t, _ in samples] == sorted(t for t, _ in samples)
+    assert all(s == {i: {"watermark_bytes": 0, "shortfall_bytes": 3,
+                         "charged_bytes": 7} for i in ipcs} for _, s in samples)
+
+
+def test_ledger_keeps_a_one_sample_demand():
+    from e2e.priority import Ledger, read_samples
+
+    ipcs = ("e2e_1_lo", "e2e_1_hi")
+
+    def line(t, demand):
+        out = json.dumps([
+            {"ipc": "e2e_1_lo", "gpus": [{"charged_bytes": 9, "watermark_bytes": demand}]},
+            {"ipc": "e2e_1_hi", "gpus": [{"charged_bytes": 1, "shortfall_bytes": demand}]}])
+        return json.dumps([t, out])
+
+    # H's demand can show in one 50 ms sample among zeros; run 50398266954
+    # sampled every 2 s and saw none. A traceback and a line cut off when the
+    # sampler stopped are skipped.
+    text = "\n".join([line(1.00, 0), line(1.05, 96 << 20), line(1.10, 0),
+                      "Traceback (most recent call last):", '[1.15, "[{\\"ipc'])
+    samples = read_samples(text, ipcs)
+    assert [t for t, _ in samples] == [1.00, 1.05, 1.10]
+    ledger = Ledger.__new__(Ledger)
+    ledger.ipcs, ledger.samples = ipcs, samples
+    assert ledger.peak("e2e_1_hi", "shortfall_bytes", since=1.0) == 96 << 20
+    assert ledger.peak("e2e_1_lo", "watermark_bytes", since=1.0) == 96 << 20
+
+
+class _RetentionContainer:
+    """Answers the HICACHE_RANGE probe and the retention test."""
+
+    def __init__(self, probe, test=(0, b"")):
+        self.probe, self.test, self.ran = probe, test, []
+
+    def exec(self, script, timeout=None, input_bytes=None):
+        kind = "probe" if "HICACHE_RANGE" in script else "test"
+        self.ran.append(kind)
+        code, out, err = (*self.probe, b"")[:3] if kind == "probe" else (*self.test, b"")
+        return subprocess.CompletedProcess([], code, out, err)
+
+
+def _retention_check(tmp_path, ct):
+    from e2e.run import check_unified_retention
+
+    setup = CaseResult("sglang-setup")
+    setup.add("install_kvcached", True)
+    check_unified_retention(ct, setup, tmp_path, "pytest retention")
+    log = tmp_path / "sglang-unified-retention.log"
+    return setup, log.read_text() if log.exists() else None
+
+
+def _retention_probe(version):
+    from kvcached.integration.sglang.hicache import HICACHE_RANGE
+    from kvcached.integration.version_utils import VersionRange
+
+    return json.dumps([VersionRange(HICACHE_RANGE).contains(version), version, HICACHE_RANGE]).encode()
+
+
+def test_retention_check_is_left_out_outside_hicache_range(tmp_path):
+    from kvcached.integration.sglang.hicache import HICACHE_RANGE
+
+    # SGLang 0.5.17: kvcached registers no HiCache patch, so there is nothing
+    # to test. The setup passes with the install alone and the log says why.
+    ct = _RetentionContainer((0, _retention_probe("0.5.17")))
+    setup, log = _retention_check(tmp_path, ct)
+    assert [c.name for c in setup.checks] == ["install_kvcached"] and setup.ok
+    assert log == f"Not run: SGLang 0.5.17 is outside HICACHE_RANGE {HICACHE_RANGE}\n"
+    assert ct.ran == ["probe"]
+
+
+@pytest.mark.parametrize("test, ok", [
+    ((0, b"PASSED tests/test_x.py::test_y\n1 passed\n"), True),
+    # A skipped or failed test is not a pass.
+    ((0, b"SKIPPED [1] tests/test_x.py:1: no commit_backup\n1 skipped\n"), False),
+    ((1, b"FAILED tests/test_x.py::test_y\n"), False),
+])
+def test_retention_check_runs_inside_hicache_range(tmp_path, test, ok):
+    ct = _RetentionContainer((0, b"warning\n" + _retention_probe("1.0.0")), test)
+    setup, log = _retention_check(tmp_path, ct)
+    check = setup.checks[-1]
+    assert (check.name, check.ok) == ("unified_hicache_retention", ok)
+    assert check.detail == "sglang-unified-retention.log"
+    assert log == test[1].decode()
+    assert ct.ran == ["probe", "test"]
+
+
+@pytest.mark.parametrize("probe", [
+    (1, b"", b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'kvcached'\n"),
+    (0, b"not json\n"),
+    (0, b""),
+    (0, b"1\n"),
+    (0, b'["true", "0.5.20", ">=0.5.18"]\n'),
+])
+def test_retention_check_fails_when_the_range_cannot_be_read(tmp_path, probe):
+    # Unknown is never a skip: a broken probe must not hide the check.
+    ct = _RetentionContainer(probe)
+    setup, log = _retention_check(tmp_path, ct)
+    check = setup.checks[-1]
+    assert (check.name, check.ok) == ("unified_hicache_retention", False)
+    assert check.detail.startswith("could not read SGLang's version or kvcached's HICACHE_RANGE")
+    assert check.detail.endswith("No module named 'kvcached'") == (probe[0] == 1)
+    assert log is None and ct.ran == ["probe"] and not setup.ok
+
+
+def test_retention_check_fails_when_the_probe_times_out(tmp_path):
+    class Hung(_RetentionContainer):
+        def exec(self, script, timeout=None, input_bytes=None):
+            raise subprocess.TimeoutExpired(script, timeout)
+
+    setup, log = _retention_check(tmp_path, Hung(None))
+    assert not setup.checks[-1].ok and "timed out" in setup.checks[-1].detail
+    assert log is None

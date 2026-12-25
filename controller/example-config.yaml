@@ -21,6 +21,13 @@ sleep_manager: # sleep configuration
                                      # (unset = min_sleep_duration); /action/wakeup ignores it
   vllm_sleep_mode: abort             # abort (default) or wait; wait requires vLLM >= 0.17.0
   vllm_sleep_timeout_seconds: 30     # Controller HTTP timeout, including drain and offload
+  idle_empty_cache_enabled: false    # Return an idle vLLM model's PyTorch cache to the GPU
+  idle_empty_cache_seconds: 30       # Idle time before that, once per idle period
+
+kvcached_policy: # optional: traffic-driven per-instance kvcached controls
+  enabled: false                     # opt-in; set true to publish configured bounds
+  check_interval_seconds: 30         # how often each instance is reconciled
+  request_rate_window_seconds: 60    # traffic window that counts as active
 
 instances: # instances configuration
   - name: instance1
@@ -39,6 +46,14 @@ instances: # instances configuration
       - "--port=12346"
       - "--gpu-memory-utilization 0.5"
       - "--enable-sleep-mode"
+    kvcached_control: # optional: register an explicit ledger IPC name for /kv/status
+      ipc_name: instance1
+      max: 12G
+      min: 1G
+      priority: 10
+      headroom: 1G
+      prefix_cache_retention: 2000000
+      idle_prefix_cache_retention: 0
   - name: instance2
     model: Qwen/Qwen3-0.6B
     engine: sglang
@@ -54,3 +69,6 @@ instances: # instances configuration
       - "--host=localhost"
       - "--port=30000"
       - "--enable-memory-saver"
+      - "--enable-weights-cpu-backup" # Resume from CPU without reloading weights from disk
+    kvcached_control:
+      ipc_name: instance2

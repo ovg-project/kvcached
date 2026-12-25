@@ -17,7 +17,9 @@ def supports_qsa() -> bool:
     if not detected:
         return False
     version = Version(detected)
-    return version in (Version("0.5.20"), Version(QSA_PREVIEW_VERSION)) or version.public == "1.0.0"
+    return version in (Version("0.5.20"), Version(QSA_PREVIEW_VERSION)) or version.public in (
+        "1.0.0", "1.0.1",
+    )
 
 
 def rank_coordination_fallback_reason() -> str | None:

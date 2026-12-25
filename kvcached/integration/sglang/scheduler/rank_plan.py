@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Policy-free, CPU-only plans for ordinary SGLang 0.5.20 scheduling.
+"""Policy-free, CPU-only plans for ordinary SGLang scheduling.
 
 Previews do not reserve physical memory: the caller must also compare actual
 batches before model forward.
@@ -12,18 +12,35 @@ import copy
 from contextlib import ExitStack
 from typing import Any
 
+from .admission import admission_module, running_limit
 
-def matched_prefix_len(req):
-    return req.prefix_len if hasattr(req, "prefix_len") else len(req.prefix_indices)
+
+def prefix_length(req):
+    return int(req.prefix_len) if hasattr(req, "extend_end") else len(req.prefix_indices)
+
+
+def set_extend(req, start, end):
+    if hasattr(req, "extend_end"):
+        req.prefix_len = start
+        req.extend_end = end
+    else:
+        req.set_extend_range(start, end)
+
+
+def window_hit(req):
+    hits = getattr(req, "window_host_hit_lengths", None)
+    if hits is not None:
+        return max(hits.values(), default=0)
+    return int(getattr(req, "swa_host_hit_length", 0))
 
 
 def request_row(req, mode, *, start=None, tokens=None):
     if mode == "P":
-        if start is None:
-            start = req.prefix_len if hasattr(req, "extend_end") else req.extend_range.start
+        begin = req.prefix_len if hasattr(req, "extend_end") else req.extend_range.start
+        start = int(begin if start is None else start)
         if tokens is None:
-            tokens = req.extend_end - start if hasattr(req, "extend_end") else req.extend_range.length
-        start, tokens = int(start), int(tokens)
+            tokens = req.extend_end - begin if hasattr(req, "extend_end") else req.extend_range.length
+        tokens = int(tokens)
     else:
         start = int(
             (req.kv_committed_len if hasattr(req, "kv_committed_len") else req.kv.kv_committed_len)
@@ -38,7 +55,7 @@ def plan(mode, rows):
     return {"mode": mode, "rows": rows} if rows else None
 
 
-def common_plan(plans, mode, *, continuing=None):
+def common_plan(plans, mode):
     """P admits only the common ordered prefix; D requires the whole batch."""
     if not plans or any((p is None for p in plans)):
         return None
@@ -47,15 +64,15 @@ def common_plan(plans, mode, *, continuing=None):
         logical = [
             {key: value for key, value in row.items() if key != "host_load"} for row in candidates
         ]
-        # The continuing request is always first. Its smaller native preview
-        # is already page/grid aligned. Later rows were priced against
-        # different chunk lengths, so only replay this chunk this pass.
-        if mode == "P" and not rows and continuing is not None and all(
-            row["rid"] == continuing and row["context"] == logical[0]["context"] for row in logical
-        ) and any(row["tokens"] != logical[0]["tokens"] for row in logical[1:]):
-            rows.append(dict(logical[0], tokens=min(row["tokens"] for row in logical), limit_chunk=True))
-            break
         if any((row != logical[0] for row in logical[1:])):
+            # Only a resumed chunk can be shortened through the native limit.
+            # Its suffix was priced at different lengths: retry that suffix
+            # next round so the offsets can be recomputed.
+            if mode == "P" and not rows and logical[0].get("continuation"):
+                tokens = min(item["tokens"] for item in logical)
+                common = dict(logical[0], tokens=tokens)
+                if tokens > 0 and all(dict(item, tokens=tokens) == common for item in logical):
+                    rows.append(common)
             break
         row = dict(logical[0])
         if any(("host_load" in candidate for candidate in candidates)):
@@ -139,7 +156,7 @@ def match_preview_requests(scheduler, running_batch):
     preview below only consumes these snapshots and temporarily pins nodes.
     """
     matched: dict[str, Any] = {}
-    limit = max(0, scheduler.max_running_requests - len(running_batch.reqs))
+    limit = max(0, running_limit(scheduler) - len(running_batch.reqs))
     for original in scheduler.waiting_queue:
         if len(matched) >= limit:
             break
@@ -151,62 +168,84 @@ def match_preview_requests(scheduler, running_batch):
     return matched
 
 
-def _preview_current_request(adder, req, scheduler, pending_chunk, pins, verdict):
-    """Preview a 0.5.22+ request on its private cursor and native budget."""
-    from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+def _preview_budget(adder, req, pins, align, has_chunk, max_new):
+    """Price a private request on the adder's native budget, without loading KV."""
+    policy = admission_module()
+    CLIP_MAX_NEW_TOKENS, AddReqResult = policy.CLIP_MAX_NEW_TOKENS, policy.AddReqResult
 
-    if adder.prefill_max_requests is not None and len(adder.can_run_list) >= adder.prefill_max_requests:
-        return None
-    host = req.host_hit_length
     budget = adder.memory_budget
-    if hasattr(adder, "_prefill_charge"):
-        total, slots = adder._prefill_charge(req)
+    host = max(int(req.host_hit_length), 0)
+    window = max(window_hit(req), 0)
+    charge = getattr(adder, "_prefill_charge", None)
+    if charge is not None:
+        total, slots = charge(req)
         if not budget.state_slots_fit(slots):
-            return None
-        window_hits = req.window_host_hit_lengths
-        selection = {"window_host_hit_lengths": window_hits, "state_slots": slots}
+            return False
+        options = dict(window_host_hit_lengths=req.window_host_hit_lengths, state_slots=slots)
     else:
-        slots = adder._mamba_gap_budget_for_req(req, include_host_hit=True)
-        if adder.rem_mamba_slots is not None and slots > adder.rem_mamba_slots * adder._mamba_slot_cost:
-            return None
-        max_new = min(max(req.sampling_params.max_new_tokens - len(req.output_ids), 0), CLIP_MAX_NEW_TOKENS)
-        total = (len(req.full_untruncated_fill_ids) - req.prefix_len + max_new
-                 + adder.per_req_token_overhead + slots + adder._request_slot_reserve_for_req(req))
-        window_hits = {"swa": req.swa_host_hit_length}
-        selection = {"swa_host_hit_length": req.swa_host_hit_length}
+        gap = adder._mamba_gap_budget_for_req(req)
+        total = (len(req.full_untruncated_fill_ids) - prefix_length(req)
+                 + max_new + adder.per_req_token_overhead + gap)
+        if hasattr(adder, "_request_slot_reserve_for_req"):
+            total += adder._request_slot_reserve_for_req(req)
+        options = dict(swa_host_hit_length=window)
+
     pins.enter_context(adder._lock_node(req.last_node))
     admission = adder._select_prefill_admission(
-        req, total_tokens=total, host_hit_length=host,
-        truncation_align_size=scheduler.truncation_align_size, has_chunked_req=pending_chunk, **selection,
+        req, total_tokens=total, host_hit_length=host, truncation_align_size=align,
+        has_chunked_req=has_chunk, **options,
     )
-    if isinstance(admission, verdict):
-        return None
+    if isinstance(admission, AddReqResult):
+        return False
 
-    # Charge the native replay, request-row and state-slot costs. Only this
-    # private adder sees the predicted H2D prefix. Keep live cache metrics and
-    # the request's original lock untouched.
-    req.prefix_len = admission.prefix_len
-    original_lock = req.lock
-    adder._account_prefill_cache_admission = lambda *args: None
-    try:
-        adder._commit_prefill_admission(req, admission, slots)
-    finally:
-        if req.lock is not original_lock:
-            adder.tree_cache.unlock(req.lock)
-            req.lock = original_lock
-    budget.total_offset += adder.ceil_paged_tokens(host)
-    budget.current_offset += adder.ceil_paged_tokens(host)
-    for name, hit in window_hits.items():
-        if not hit:
-            continue
+    start, length = admission.prefix_len, admission.extend_len
+    set_extend(req, start, start + length)
+    adder.can_run_list.append(req)
+    extra = {}
+    if hasattr(adder, "_request_slot_reserve_for_req"):
+        extra["request_slot_reserve"] = adder._request_slot_reserve_for_req(
+            req, extend_input_len=length
+        )
+    if hasattr(admission, "replay_len"):
+        extra["replay_len"] = admission.replay_len
+    else:
+        extra["compute_charge"] = length if adder.exact_chunk_fill else None
+    if charge is not None:
+        extra.update(
+            state_slots=slots,
+            request_rows=adder._request_rows_for_req(req),
+            unfinished_input_len=len(req.full_untruncated_fill_ids) - start - length
+            if admission.is_chunked else 0,
+            deferred_max_new_tokens=min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            if admission.is_chunked else 0,
+            admitted_chunk_limit=admission.chunk_limit,
+        )
+    else:
+        extra["mamba_gap_reserve"] = gap
+    decode_tokens = admission.max_new_tokens
+    if hasattr(adder, "_credited_window_tokens"):
+        if admission.is_chunked:
+            decode_tokens = 0
+            extra["deferred_max_new_tokens"] = adder._admitted_decode_tokens(req)
+        extra["credited_window_tokens"] = adder._credited_window_tokens(req, start)
+        extra["commit_unfinished"] = admission.is_chunked and admission.branch_cut
+    adder._update_prefill_budget(
+        start, length, decode_tokens,
+        req.retracted_stain, **extra,
+    )
+    # No load-back in preview: the allocator still counts these pages as free.
+    host_tokens = adder.ceil_paged_tokens(host)
+    budget.total_offset += host_tokens
+    budget.current_offset += host_tokens
+    if adder.is_hybrid_swa and window:
         if hasattr(budget, "window_offsets"):
-            budget.window_offsets[name] += adder.ceil_paged_tokens(hit)
-            budget.window_current_offsets[name] += adder.ceil_paged_tokens(hit)
-        elif name == "swa" and adder.is_hybrid_swa and not getattr(adder, "_swa_req_ring", False):
-            budget.swa_offset += adder.ceil_paged_tokens(hit)
-    row = request_row(req, "P")
-    row["host_load"] = bool(req.needs_host_load_back())
-    return row
+            for name, count in req.window_host_hit_lengths.items():
+                tokens = adder.ceil_paged_tokens(count)
+                budget.window_offsets[name] += tokens
+                budget.window_current_offsets[name] += tokens
+        else:
+            budget.swa_offset += adder.ceil_paged_tokens(window)
+    return True
 
 
 def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache=None):
@@ -218,8 +257,11 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     request-slot allocation, eviction or speculative GPU execution is allowed.
     Unsupported admission modes fail closed instead of silently going native.
     """
-    from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS, AddReqResult, PrefillAdder
     from sglang.srt.runtime_context import get_schedule
+
+    policy = admission_module()
+    PrefillAdder, AddReqResult = policy.PrefillAdder, policy.AddReqResult
+    CLIP_MAX_NEW_TOKENS = policy.CLIP_MAX_NEW_TOKENS
 
     running = [r for r in running_batch.reqs if not r.finished() and (not r.is_retracted)]
     queue = scheduler.waiting_queue
@@ -273,32 +315,41 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
         scheduler.max_prefill_tokens,
         scheduler.chunked_prefill_size,
         max_prefill_bs=int(scheduler.max_prefill_bs),
-        max_running_requests=scheduler.max_running_requests,
+        max_running_requests=running_limit(scheduler),
         prefill_max_requests=get_schedule().prefill_max_requests,
         waiting_queue_len=len(queue),
         prefill_tile_block_m=getattr(backend, "extend_attention_block_m", 64),
     )
     rows = []
     used_new_slots = 0
-    memory_budget = getattr(adder, "memory_budget", None)
-    pending_chunk = False
+    has_chunk = False
     with ExitStack() as pins:
         if chunk is not None:
             if new_slots is not None and new_slots <= 0 and (request_slot(chunk) is None):
                 return result
             shadow = _clone_request(chunk)
             shadow.init_next_round_input()
-            chunk_limit = getattr(getattr(scheduler, "policy", None), "shortest_prefill_chunk_limit", None)
-            if chunk_limit is not None:
-                adder.chunked_req_limit = chunk_limit(shadow, queue, adder.rem_chunk_tokens or 0, scheduler.page_size,
-                                                      processed_tokens=scheduler.processed_tokens_counter)
-            pending_chunk = adder.add_chunked_req(shadow) is not None
+            planner = getattr(scheduler, "schedule_planner", None)
+            limit = (planner.chunked_req_limit if planner is not None else
+                     getattr(getattr(scheduler, "policy", None), "shortest_prefill_chunk_limit", None))
+            if limit is not None:
+                options = {}
+                if hasattr(adder, "_prefill_charge"):
+                    options["processed_tokens"] = scheduler.processed_tokens_counter
+                adder.chunked_req_limit = limit(
+                    shadow, queue, adder.rem_chunk_tokens or 0, scheduler.page_size, **options
+                )
+            args = (scheduler.truncation_align_size,) if planner is not None else ()
+            has_chunk = adder.add_chunked_req(shadow, *args) is not None
+            if getattr(adder, "chunked_req_waits", False):
+                return result
             if adder.can_run_list:
-                rows.append(request_row(shadow, "P"))
+                row = request_row(shadow, "P")
+                if hasattr(adder, "memory_budget"):
+                    row["continuation"] = True
+                rows.append(row)
                 used_new_slots += request_slot(chunk) is None
         for original in queue:
-            if getattr(adder, "chunked_req_waits", False) is True:
-                break
             if len(adder.can_run_list) >= slots:
                 break
             if original.finished():
@@ -311,18 +362,6 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
                 raise ValueError(
                     "rank coordination does not support ignore_eos without radix cache"
                 )
-            if hasattr(req, "extend_end"):
-                policy = scheduler.policy
-                if pending_chunk and hasattr(policy, "can_join_continuing_chunk") and not policy.can_join_continuing_chunk(req):
-                    break
-                row = _preview_current_request(adder, req, scheduler, pending_chunk, pins, AddReqResult)
-                if row is None:
-                    break
-                rows.append(row)
-                used_new_slots += needs_row
-                if adder.budget_state() != AddReqResult.CONTINUE:
-                    break
-                continue
             if (
                 adder.prefill_max_requests is not None
                 and len(adder.can_run_list) >= adder.prefill_max_requests
@@ -332,55 +371,48 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
                 max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
                 CLIP_MAX_NEW_TOKENS,
             )
-            gap = adder._mamba_gap_budget_for_req(req)
-            total = (
-                len(req.full_untruncated_fill_ids)
-                - len(req.prefix_indices)
-                + max_new
-                + getattr(adder, "per_req_token_overhead", adder.page_size)
-                + gap
-            )
-            if total >= adder.rem_total_tokens:
-                break
-            pins.enter_context(adder._lock_node(req.last_node))
-            host = max(int(req.host_hit_length), 0)
-            swa_host = max(int(getattr(req, "swa_host_hit_length", 0)), 0)
-            admission = adder._select_prefill_admission(
-                req,
-                total_tokens=total,
-                host_hit_length=host,
-                swa_host_hit_length=swa_host,
-                truncation_align_size=scheduler.truncation_align_size,
-                **({"has_chunked_req": pending_chunk} if memory_budget is not None else {}),
-            )
-            if isinstance(admission, AddReqResult):
-                break
-            req.set_extend_range(admission.prefix_len, admission.prefix_len + admission.extend_len)
-            adder.can_run_list.append(req)
-            adder._update_prefill_budget(
-                admission.prefix_len,
-                admission.extend_len,
-                admission.max_new_tokens,
-                req.retracted_stain,
-                mamba_gap_reserve=gap,
-                **{"compute_charge": admission.extend_len if adder.exact_chunk_fill else None},
-            )
-            # Preview never loads host hits. Charge their pages to the same
-            # private budget the native adder will consult for the next row.
-            host_pages = adder.ceil_paged_tokens(host)
-            swa_pages = (adder.ceil_paged_tokens(swa_host)
-                         if adder.is_hybrid_swa and not getattr(adder, "_swa_req_ring", False)
-                         else 0)
-            if memory_budget is None:
-                adder.rem_total_token_offset += host_pages
-                adder.cur_rem_token_offset += host_pages
-                if swa_pages:
-                    adder.rem_swa_token_offset += swa_pages
+            if hasattr(adder, "memory_budget"):
+                if not _preview_budget(
+                    adder, req, pins, scheduler.truncation_align_size, has_chunk, max_new
+                ):
+                    break
             else:
-                memory_budget.total_offset += host_pages
-                memory_budget.current_offset += host_pages
-                if swa_pages:
-                    memory_budget.swa_offset += swa_pages
+                gap = adder._mamba_gap_budget_for_req(req)
+                total = (
+                    len(req.full_untruncated_fill_ids)
+                    - len(req.prefix_indices)
+                    + max_new
+                    + adder.page_size
+                    + gap
+                )
+                if total >= adder.rem_total_tokens:
+                    break
+                pins.enter_context(adder._lock_node(req.last_node))
+                host = max(int(req.host_hit_length), 0)
+                swa_host = max(int(getattr(req, "swa_host_hit_length", 0)), 0)
+                admission = adder._select_prefill_admission(
+                    req,
+                    total_tokens=total,
+                    host_hit_length=host,
+                    swa_host_hit_length=swa_host,
+                    truncation_align_size=scheduler.truncation_align_size,
+                )
+                if isinstance(admission, AddReqResult):
+                    break
+                req.set_extend_range(admission.prefix_len, admission.prefix_len + admission.extend_len)
+                adder.can_run_list.append(req)
+                adder._update_prefill_budget(
+                    admission.prefix_len,
+                    admission.extend_len,
+                    admission.max_new_tokens,
+                    req.retracted_stain,
+                    mamba_gap_reserve=gap,
+                    **{"compute_charge": admission.extend_len if adder.exact_chunk_fill else None},
+                )
+                adder.rem_total_token_offset += adder.ceil_paged_tokens(host)
+                adder.cur_rem_token_offset += adder.ceil_paged_tokens(host)
+                if adder.is_hybrid_swa and (not getattr(adder, "_swa_req_ring", False)):
+                    adder.rem_swa_token_offset += adder.ceil_paged_tokens(swa_host)
             row = request_row(req, "P")
             row["host_load"] = bool(req.needs_host_load_back())
             rows.append(row)

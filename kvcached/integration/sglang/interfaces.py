@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import torch
 
 from kvcached import runtime_reservations
+from kvcached.integration.sglang.rank_groups import independent_replica
 from kvcached.kv_cache_manager import KVCacheManager
 from kvcached.kv_geometry import check_page_geometry
 from kvcached.observability import (
@@ -45,6 +46,7 @@ from kvcached.vmm_ops import (
 logger = get_kvcached_logger()
 
 _kvcached_initialized: bool = False
+_startup_cleanup_pending = False
 _kvcached_device = None
 _async_sched = False
 _contiguous_layout = CONTIGUOUS_LAYOUT
@@ -52,6 +54,7 @@ _world_size: int = 1
 _pp_rank: int = 0
 _defer_physical_release = False
 _pipeline_release_barrier: Optional[Callable[[], None]] = None
+_restore_replica: Optional[Callable[[], None]] = None
 
 # Single source of truth for what this shim accepts. The capability record
 # in kvcached.observability reports these, so the guards below and the
@@ -68,6 +71,33 @@ def per_layer_layout_available() -> bool:
     return os.getenv("KVCACHED_CONTIGUOUS_LAYOUT", "").lower() != "true"
 
 
+def _bind_replica() -> Optional[Callable[[], None]]:
+    """Bind an independent scheduler before it creates a pool or listener."""
+    index = independent_replica()
+    if not index:
+        return None
+
+    from kvcached import tp_ipc_util, utils
+
+    base = utils.DEFAULT_IPC_NAME
+    previous = os.environ.get("KVCACHED_IPC_NAME")
+    directory = tp_ipc_util.SOCKET_DIR
+    name = utils.replica_ipc_name(base, index)
+    tp_ipc_util.SOCKET_DIR = utils.get_tp_socket_dir(name)
+    utils.DEFAULT_IPC_NAME = name
+    os.environ["KVCACHED_IPC_NAME"] = name
+
+    def restore() -> None:
+        tp_ipc_util.SOCKET_DIR = directory
+        utils.DEFAULT_IPC_NAME = base
+        if previous is None:
+            os.environ.pop("KVCACHED_IPC_NAME", None)
+        else:
+            os.environ["KVCACHED_IPC_NAME"] = previous
+
+    return restore
+
+
 def init_kvcached(
     tp_rank: int = 0,
     world_size: int = 1,
@@ -79,7 +109,10 @@ def init_kvcached(
     contiguous_layout: Optional[bool] = None,
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _async_sched, _world_size, _pp_rank
-    global _contiguous_layout, _defer_physical_release
+    global _contiguous_layout, _defer_physical_release, _restore_replica
+    global _startup_cleanup_pending
+    if _startup_cleanup_pending:
+        raise RuntimeError("Retry shutdown_kvcached() to complete listener cleanup before initialization")
     if _kvcached_initialized:
         if contiguous_layout is not None and contiguous_layout != _contiguous_layout:
             raise KVCachedConfigError("Cannot change KV layout after worker initialization")
@@ -94,7 +127,27 @@ def init_kvcached(
     device = normalize_gpu_device(device)
 
     layout = _contiguous_layout if contiguous_layout is None else contiguous_layout
-    _init_kvcached_impl(device, PAGE_SIZE, layout)
+    restore = _bind_replica()
+    try:
+        _init_kvcached_impl(device, PAGE_SIZE, layout)
+    except BaseException:
+        if restore is not None:
+            restore()
+        raise
+    _restore_replica = restore
+    if world_size > 1:
+        try:
+            start_worker_listener_thread(
+                tp_rank,
+                pp_rank,
+                device_index=resolve_gpu_device_index(device),
+            )
+        except BaseException:
+            # Keep the replica bound until all listeners have drained.
+            _startup_cleanup_pending = True
+            shutdown_kvcached()
+            raise
+
     _contiguous_layout = layout
     _kvcached_initialized = True
     _kvcached_device = device
@@ -103,20 +156,13 @@ def init_kvcached(
     _pp_rank = pp_rank
     _defer_physical_release = defer_physical_release
 
-    if world_size > 1:
-        # start the listener thread for tensor parallel kv cache management
-        start_worker_listener_thread(
-            tp_rank,
-            pp_rank,
-            device_index=resolve_gpu_device_index(device),
-        )
-
 
 def shutdown_kvcached() -> bool:
     """Release KV resources, or return False if an active listener needs a retry."""
     global _kvcached_initialized, _kvcached_device, _async_sched, _contiguous_layout
-    global _defer_physical_release, _pipeline_release_barrier
-    if not _kvcached_initialized:
+    global _defer_physical_release, _pipeline_release_barrier, _restore_replica
+    global _startup_cleanup_pending
+    if not _kvcached_initialized and not _startup_cleanup_pending:
         clear_registered_kv_cache_pools(integration="sglang")
         runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
         return True
@@ -125,9 +171,13 @@ def shutdown_kvcached() -> bool:
         logger.warning("KV shutdown deferred: a worker IPC listener is still active")
         return False
     _shutdown_kvcached_impl()
+    if _restore_replica is not None:
+        _restore_replica()
+        _restore_replica = None
     clear_registered_kv_cache_pools(integration="sglang")
     runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
     _kvcached_initialized = False
+    _startup_cleanup_pending = False
     _contiguous_layout = CONTIGUOUS_LAYOUT
     _kvcached_device = None
     _async_sched = False
