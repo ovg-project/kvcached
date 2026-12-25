@@ -188,12 +188,20 @@ SGLANG_SPEC_DECODE = {
     "eagle3": ("--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "3",
                "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
                "--json-model-override-args", '{"tie_word_embeddings": false}'),
+    # The same head drafting a tree: 4 candidates a step, 8 of the tree's
+    # tokens verified a round. After each round SGLang moves the accepted
+    # branch's KV to the front of the request's slots, a copy inside the KV
+    # pool that a chain of drafts (top-k 1) never makes.
+    "eagle3_tree": ("--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "5",
+                    "--speculative-eagle-topk", "4", "--speculative-num-draft-tokens", "8",
+                    "--json-model-override-args", '{"tie_word_embeddings": false}'),
     # SGLang's name for a model's own MTP head, which it loads from a draft
     # path: the target's.
     "mtp": ("--speculative-algorithm", "NEXTN", "--speculative-num-steps", "3",
             "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4"),
 }
-DRAFT_MODEL = {"draft": "qwen05b", "eagle3": "qwen3_17b_eagle3"}
+DRAFT_MODEL = {"draft": "qwen05b", "eagle3": "qwen3_17b_eagle3",
+               "eagle3_tree": "qwen3_17b_eagle3"}
 
 
 @dataclass(frozen=True)
@@ -379,7 +387,8 @@ PROFILES = {
         Group("sglang", "qwen15b", spec_decode="draft"),
         Group("sglang", "qwen3_17b", spec_decode="eagle3"),
         Group("vllm", "qwen35_4b", spec_decode="mtp"),
-        Group("sglang", "qwen35_4b", layouts=("c1",), spec_decode="mtp"))),
+        Group("sglang", "qwen35_4b", layouts=("c1",), spec_decode="mtp"),
+        Group("sglang", "qwen3_17b", spec_decode="eagle3_tree"))),
     # On pull requests, by /ci run.
     "basic": Profile(
         groups=groups(("vllm", "sglang"), ("qwen05b", "qwen35_4b", "gemma4e2b")),
