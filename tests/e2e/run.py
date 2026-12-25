@@ -479,7 +479,8 @@ CHECKS = {
 SPEC_DECODE_CHECKS = {
     "spec_decode_active": "the server drafted tokens and accepted some of them",
     "spec_decode_acceptance": "the share of its drafted tokens that the server accepted is at "
-                              "least half of native's",
+                              "least half of native's; with a draft model, separately before "
+                              "and after the prefix cache reset",
 }
 
 
@@ -512,6 +513,8 @@ def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: 
     if ready:
         res.phases["gen_seq"] = client.run_phase("gen_seq", cl.gen_prompts(), 64, 1)
         res.phases["gen_conc"] = client.run_phase("gen_conc", cl.gen_prompts(), 64, 9)
+        if case.draft:
+            res.log["spec_decode_before_reset"] = client.spec_decode_counters()
         res.add("prefix_cache_reset", client.reset_prefix_cache())
         prompts = apc_prompts_for(case)
         for rnd in range(3):
@@ -555,12 +558,27 @@ def compare_with_native(kv: CaseResult, native: CaseResult) -> list[Check]:
             checks.append(Check(f"{phase}_cached_tokens_equal", ca == cb,
                                 f"kvcached {ca} vs native {cb}"))
     if "spec_decode_counters" in kv.log:
-        checks.append(compare_acceptance(kv.log["spec_decode_counters"],
-                                         native.log.get("spec_decode_counters", {})))
+        native_parts = acceptance_parts(native.log)
+        checks += [compare_acceptance(part, native_parts.get(name, {}), name)
+                   for name, part in acceptance_parts(kv.log).items()]
     return checks
 
 
-def compare_acceptance(kv: dict[str, int], native: dict[str, int]) -> Check:
+def acceptance_parts(log: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """A case's speculative decoding counters by check name: the whole run's,
+    or for a case that read them before the prefix cache reset, the requests
+    before it and those after it. Over the whole run, drafts that go bad only
+    after the reset are averaged out."""
+    total, before = log.get("spec_decode_counters", {}), log.get("spec_decode_before_reset")
+    if before is None:
+        return {"spec_decode_acceptance": total}
+    after = {name: value - before.get(name, 0) for name, value in total.items()}
+    return {"spec_decode_acceptance_before_reset": before,
+            "spec_decode_acceptance_after_reset": after}
+
+
+def compare_acceptance(kv: dict[str, int], native: dict[str, int],
+                       name: str = "spec_decode_acceptance") -> Check:
     """Greedy output is the target model's whatever was drafted, so the tokens
     cannot show drafts that kvcached made worse; the share of drafted tokens
     that were accepted can. Like the tokens it moves a little between runs, so
@@ -572,7 +590,7 @@ def compare_acceptance(kv: dict[str, int], native: dict[str, int]) -> Check:
     def text(counters: dict[str, int]) -> str:
         return (f"{counters.get('accepted_tokens', 0)} of {counters.get('draft_tokens', 0)} "
                 f"({share(counters):.1%})")
-    return Check("spec_decode_acceptance", share(native) > 0 and 2 * share(kv) >= share(native),
+    return Check(name, share(native) > 0 and 2 * share(kv) >= share(native),
                  f"kvcached accepted {text(kv)} drafted tokens vs native {text(native)}")
 
 

@@ -286,6 +286,20 @@ def test_speculative_decoding_checks():
     assert failed(case(400), case(982)) == ["spec_decode_acceptance"]
     assert failed(case(977), case(0)) == ["spec_decode_acceptance"]
 
+    # A draft model zeroed from the prefix cache reset on, against a healthy
+    # run: it passes over the whole run and fails once the run is split there.
+    def run(accepted, drafted, before=None):
+        res = case(accepted)
+        res.log["spec_decode_counters"]["draft_tokens"] = drafted
+        if before:
+            res.log["spec_decode_before_reset"] = dict(
+                zip(("accepted_tokens", "draft_tokens"), before))
+        return res
+
+    assert failed(run(791, 3675), run(965, 2840)) == []
+    assert failed(run(791, 3675, (747, 2075)), run(965, 2840, (734, 2090))) == [
+        "spec_decode_acceptance_after_reset"]
+
 
 def test_tokens_differing_in_fewer_than_half_of_the_prompts_pass():
     def case(name, differing):
