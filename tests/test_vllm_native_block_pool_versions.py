@@ -26,7 +26,7 @@ from kvcached.integration.vllm.patches import ElasticBlockPoolPatch
     ("0.34.0", True),
     ("0.35.0rc0", True),
     ("0.35.0", True),
-    ("0.36.0rc1", True),
+    ("0.36.0rc1", False),
     ("0.36.0", True),
     ("0.36.0.dev0", False),
 ])
