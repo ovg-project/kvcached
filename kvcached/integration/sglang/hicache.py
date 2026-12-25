@@ -163,9 +163,9 @@ class _MambaRows(NamedTuple):
     host_layers: int
 
 
-class _LayerStack:
-    """Per-layer (slots, *shape) states as the (layers, slots, *shape) tensor
-    that MambaPoolHost.__init__ reads its shape, dtype and layers from."""
+class MambaLayerStack:
+    """Expose layer indexing and metadata without Tensor.dim(), so multi-layer
+    fused kernels cannot mistake per-layer reservations for one tensor."""
 
     def __init__(self, layers: List[Any]) -> None:
         import torch
@@ -184,6 +184,9 @@ class _LayerStack:
     def __getitem__(self, layer: int) -> Any:
         return self._layers[layer]
 
+    def is_contiguous(self) -> bool:
+        return False
+
 
 class StackedMambaPool:
     """A per-layer elastic Mamba pool, seen by MambaPoolHost.__init__."""
@@ -192,8 +195,8 @@ class StackedMambaPool:
         cache = pool.mamba_cache
         self._pool = pool
         self.mamba_cache = types.SimpleNamespace(
-            conv=[_LayerStack(layers) for layers in cache.conv_per_layer],
-            temporal=_LayerStack(cache.temporal_per_layer))
+            conv=[MambaLayerStack(layers) for layers in cache.conv_per_layer],
+            temporal=MambaLayerStack(cache.temporal_per_layer))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._pool, name)

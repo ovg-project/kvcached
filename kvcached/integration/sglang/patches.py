@@ -2825,50 +2825,21 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
             State = getattr(MambaPool, "State")
 
             class _PerLayerMambaState:
-                """Mamba state holder for kvcached non-contiguous layout.
-
-                In non-contiguous layout each mamba layer has its own VM
-                reservation, so a single ``(num_mamba_layers, num_slots,
-                *shape)`` tensor that spans all layers is impossible.  We
-                therefore keep per-layer 2D state tensors and expose the
-                same ``at_layer_idx`` API the rest of SGLang uses — every
-                hot-path consumer (e.g. ``Mamba2AttnBackend.forward``) goes
-                through ``mamba2_layer_cache(layer_id)`` which calls
-                ``at_layer_idx`` and only ever sees per-layer slices.
-
-                Multi-layer code paths that index the state directly as a
-                3D tensor — currently only
-                ``HybridLinearAttnBackend.update_mamba_state_after_mtp_verify``
-                in the speculative-decode flow — are not supported in
-                non-contiguous layout (caught at __init__ time).
-                """
+                """Mamba state holder with one VMM reservation per layer."""
 
                 def __init__(
                     self,
                     conv_per_layer: List[List["torch.Tensor"]],
                     temporal_per_layer: List["torch.Tensor"],
                 ) -> None:
+                    from kvcached.integration.sglang.hicache import MambaLayerStack
+
                     # conv_per_layer[shape_idx][layer_idx] -> (slots, *shape)
                     self.conv_per_layer = conv_per_layer
                     # temporal_per_layer[layer_idx] -> (slots, *temporal_shape)
                     self.temporal_per_layer = temporal_per_layer
-
-                # GDNAttnBackend (and similar) introspect
-                # ``mamba_cache.conv[0].shape`` / ``.temporal`` at attention-
-                # backend init time to learn the per-slot state shape.  We
-                # expose layer-0's per-layer tensor as a stand-in: trailing
-                # dims (slots, *shape) are identical across layers, and
-                # consumers only read .shape[-1] / .shape from it.  Any
-                # multi-layer 3D indexing would silently mis-target layer 0
-                # — but in this codebase those paths only run during
-                # speculative decode, which we already block at __init__.
-                @property
-                def conv(self) -> List["torch.Tensor"]:
-                    return [c[0] for c in self.conv_per_layer]
-
-                @property
-                def temporal(self) -> "torch.Tensor":
-                    return self.temporal_per_layer[0]
+                    self.conv = [MambaLayerStack(layers) for layers in conv_per_layer]
+                    self.temporal = MambaLayerStack(temporal_per_layer)
 
                 def at_layer_idx(self, layer: int) -> Any:
                     return State(
@@ -2884,8 +2855,6 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     for t in self.temporal_per_layer:
                         total += t.numel() * t.element_size()
                     return total
-
-            describe_mamba = getattr(MambaPool, "get_device_pool_infos", None)
 
             class ElasticMambaPool(MambaPool):  # type: ignore[misc, valid-type]
                 """MambaPool variant whose conv + temporal state tensors are
@@ -3045,9 +3014,10 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         # tensor.  Per-layer tensors can't satisfy that.
                         raise NotImplementedError(
                             "ElasticMambaPool does not support speculative "
-                            "decoding with non-contiguous kvcached layout. "
-                            "Re-launch with KVCACHED_CONTIGUOUS_LAYOUT=true "
-                            "if you need spec decode for hybrid linear models."
+                            "decoding with per-layer layout (set "
+                            "KVCACHED_CONTIGUOUS_LAYOUT=true and keep "
+                            "--max-mamba-cache-size within the uint32 "
+                            "conv-state stride limit)."
                         )
 
                     if self._is_contiguous:
@@ -3112,6 +3082,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         num_kv_buffers=1,
                         group_id=self._group_id,
                         pool_name="mamba",
+                        per_layer=not self._is_contiguous,
                         logical_num_blocks=logical_num_blocks,
                         max_block_id=logical_num_blocks,
                     )
@@ -3163,17 +3134,6 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
 
                 def clear(self) -> None:
                     self.kvcached_allocator.clear()
-
-                if describe_mamba is not None:
-                    def get_device_pool_infos(self):
-                        # Native HiCache descriptors need all checkpoint layers.
-                        # The per-layer state's public properties expose layer 0
-                        # only for attention backends that inspect the shape.
-                        if self._is_contiguous:
-                            return super().get_device_pool_infos()
-                        from kvcached.integration.sglang.hicache import StackedMambaPool
-
-                        return describe_mamba(StackedMambaPool(self))
 
                 def clear_slots(self, indices: "torch.Tensor") -> None:
                     if self._is_contiguous:
