@@ -92,6 +92,10 @@ def _pending_copy(cache, kind, *, active=False):
     ("0.5.18", True),
     ("0.5.20.post1", True),
     ("0.5.21.dev0", False),
+    ("0.5.23rc1", False),
+    ("1.0.0rc0", False),
+    ("1.0.1", True),
+    ("1.0.2", False),
 ])
 def test_completion_patch_respects_hicache_range(adapter, monkeypatch, version, supported):
     patch, module, cache_cls = adapter
@@ -147,3 +151,49 @@ def test_direct_loading_check_trims_after_unpin(adapter):
 
     assert cache.events == ["load-finished", "unpin-finished", "evict"]
     assert not node.device
+
+
+@pytest.mark.parametrize("policy", ["write_through", "write_through_selective"])
+def test_unified_on_release_trims_local_hicache_after_unlock(monkeypatch, policy):
+    class Cache:
+        def __init__(self):
+            self.cache_controller = types.SimpleNamespace(write_policy=policy, enable_storage=False)
+            # Native HiCache creates this even without a storage backend.
+            self._storage_attachment = object()
+            self.enable_storage = False
+            self.tp_world_size = self.pp_size = 1
+            self.calls = []
+
+        def on_release(self, req, *, inserted):
+            self.calls.append("released")
+
+        def loading_check(self):
+            self.calls.append("unlocked")
+
+    monkeypatch.setenv("ENABLE_KVCACHED", "1")
+    monkeypatch.setattr(retention, "_policy", retention._PrefixCacheRetentionPolicy(0))
+    patch = UnifiedHiCacheRetentionPatch()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda _: "0.5.21")
+    _install_prefix_cache_retention_hooks(
+        patch, Cache, Cache.on_release, lambda cache, limit: cache.calls.append(limit))
+    module = types.ModuleType(patch.target_module)
+    setattr(module, patch.target_class, Cache)
+    assert patch.apply(module)
+
+    cache = Cache()
+    cache.on_release(None, inserted=True)
+    cache.loading_check()
+    assert cache.calls == ["released", 0, "unlocked", 0]
+
+    for changes in (
+        {"tp_world_size": 2}, {"pp_size": 2},
+        {"attn_cp_group": types.SimpleNamespace(size=lambda: 2)},
+        {"enable_storage": True}, {"linker": object()},
+        {"cache_controller": types.SimpleNamespace(write_policy=policy, enable_storage=True)},
+        {"cache_controller": types.SimpleNamespace(write_policy="write_back", enable_storage=False)},
+    ):
+        cache = Cache()
+        vars(cache).update(changes)
+        cache.on_release(None, inserted=True)
+        cache.loading_check()
+        assert cache.calls == ["released", "unlocked"]

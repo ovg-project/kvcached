@@ -207,33 +207,41 @@ class PrefillScheduleSnapshot:
 
     def record_admission(self, req):
         if hasattr(req, "lock"):
-            self.admitted.append((req, req.lock))
+            self.admitted.append((req.last_node, req.lock, True))
         else:
-            self.admitted.append((req, (req.last_node, req.lock_receipt)))
+            self.admitted.append((req.last_node, req.lock_receipt, False))
 
     def rollback(self, running_batch):
-        for req, lock in reversed(self.admitted):
-            if hasattr(req, "lock"):
-                self.scheduler.tree_cache.unlock(lock)
+        for node, receipt, bound_lock in reversed(self.admitted):
+            if bound_lock:
+                self.scheduler.tree_cache.unlock(receipt)
+            elif receipt is None:
+                self.scheduler.tree_cache.dec_lock_ref(node)
             else:
-                node, receipt = lock
-                if receipt is None:
-                    self.scheduler.tree_cache.dec_lock_ref(node)
-                else:
-                    self.scheduler.tree_cache.dec_lock_ref(node, receipt)
-        if hasattr(self.scheduler, "chunked_reqs"):
+                self.scheduler.tree_cache.dec_lock_ref(node, receipt)
+        indexed = hasattr(self.scheduler, "chunked_reqs")
+        if indexed:
             from sglang.srt.managers.scheduler_components.request_list import move
 
+            # In 1.0 admission moves live requests between lists. The retirer
+            # clears ownership after sending an abort, which rollback cannot undo.
             waiting = self.scheduler.waiting_queue
-            for position, req in enumerate(self.waiting):
-                if req.owner_list is not waiting:
-                    move([req], waiting, at=position)
-            if self.chunk is not None and self.chunk.owner_list is not self.scheduler.chunked_reqs:
-                move([self.chunk], self.scheduler.chunked_reqs)
+            live = [req for req in self.waiting if req.owner_list is not None]
+            move([req for req in live if req.owner_list is not waiting], waiting)
+            waiting.reorder(live)
+            chunks = self.scheduler.chunked_reqs
+            if (
+                self.chunk is not None
+                and self.chunk.owner_list is not None
+                and self.chunk.owner_list is not chunks
+            ):
+                move([self.chunk], chunks)
         else:
             self.scheduler.waiting_queue = self.waiting
             self.scheduler.chunked_req = self.chunk
         for req, state in self.requests:
+            if indexed and req.owner_list is None:
+                continue
             _restore(req, state)
         for kv, state in self.cow_state:
             _restore(kv, state)

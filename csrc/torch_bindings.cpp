@@ -29,6 +29,7 @@
 
 #include "allocator.hpp"
 #include "constants.hpp"
+#include "cross_page.hpp"
 #include "gpu_vmm.hpp"
 #include "page_allocator.hpp"
 #include "torch_utils.hpp"
@@ -90,10 +91,10 @@ bool unmap_from_kv_tensors(std::vector<int64_t> offsets, int64_t group_id) {
 
 std::pair<bool, std::vector<offset_t>>
 map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets,
-                              int64_t group_id = 0) {
+                              int64_t group_id = 0, bool bounded = false) {
   py::gil_scoped_release release;
   auto allocator = FTensorAllocator::global_allocator(group_id);
-  return allocator->map_to_kv_tensors_with_result(offsets);
+  return allocator->map_to_kv_tensors_with_result(offsets, bounded);
 }
 
 size_t kv_mapping_page_size(int64_t group_id = 0) {
@@ -244,10 +245,10 @@ std::string set_instance_budget_limit(uint64_t bytes, uint64_t revision,
       ->set_instance_budget_limit(bytes, revision);
 }
 
-bool recalibrate_physical_budget(int64_t group_id = 0) {
+bool recalibrate_physical_budget(int64_t group_id = 0, bool wait = false) {
   py::gil_scoped_release release;
   return FTensorAllocator::global_allocator(group_id)
-      ->recalibrate_physical_budget();
+      ->recalibrate_physical_budget(wait);
 }
 
 bool has_prepared_map(const std::string &transaction_id, int64_t group_id = 0) {
@@ -636,6 +637,10 @@ STABLE_TORCH_LIBRARY_IMPL(kvcached, CompositeExplicitAutograd, m) {
 // are registered via the dispatcher above.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "kvcached VMM plugin";
+  m.def("plan_cross_page", &kvcached::cross_page::plan, py::arg("gain"),
+        py::arg("join"), py::arg("order"), py::arg("budget"), py::arg("need"),
+        py::arg("count_only"), py::arg("reserved") = 0,
+        py::call_guard<py::gil_scoped_release>());
   auto errors = py::module_::import("kvcached.errors");
   py::register_exception<kvcached::MapQuarantinedError>(
       m, "MapQuarantinedError", errors.attr("MapQuarantinedError").ptr());
@@ -681,7 +686,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("map_to_kv_tensors_with_result",
         &kvcached::map_to_kv_tensors_with_result,
         "map_to_kv_tensors_with_result", py::arg("offsets"),
-        py::arg("group_id") = 0);
+        py::arg("group_id") = 0, py::kw_only(), py::arg("bounded") = false);
   m.def("physical_budget_state", &kvcached::physical_budget_state,
         py::arg("group_id") = 0);
   m.def("startup_physical_budget_state",
@@ -691,7 +696,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_instance_budget_limit", &kvcached::set_instance_budget_limit,
         py::arg("bytes"), py::arg("revision"), py::arg("group_id") = 0);
   m.def("recalibrate_physical_budget", &kvcached::recalibrate_physical_budget,
-        py::arg("group_id") = 0);
+        py::arg("group_id") = 0, py::arg("wait") = false);
   m.def("set_kv_demand", &kvcached::set_kv_demand, py::arg("bytes"),
         py::arg("group_id") = 0);
   m.def("set_kv_reclaimable", &kvcached::set_kv_reclaimable, py::arg("empty"),
@@ -789,6 +794,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("reset_free_page_order",
            &kvcached::page_allocator_reset_free_page_order)
       .def("get_num_free_pages", &kvcached::page_allocator_get_num_free_pages)
+      .def("allocatable_page_ids",
+           &kvcached::PageAllocator::allocatable_page_ids,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{})
+      .def("allocatable_page_snapshot",
+           &kvcached::PageAllocator::allocatable_page_snapshot,
+           py::arg("limit") = -1,
+           py::arg("neighbors") = std::vector<kvcached::page_id_t>{},
+           py::call_guard<py::gil_scoped_release>())
+      .def("request_preallocation",
+           &kvcached::PageAllocator::trigger_preallocation)
       .def("get_allocatable_block_capacity",
            &kvcached::PageAllocator::get_allocatable_block_capacity,
            py::arg("block_mem_size"), py::arg("new_page_limit"),

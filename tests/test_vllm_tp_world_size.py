@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import os
 import sys
 import types
 from typing import Any
@@ -157,6 +158,67 @@ def test_engine_core_records_tp_world_size_before_original_init(
     original_init.assert_called_once()
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("moe,ep", [(False, False), (True, False), (True, True)])
+def test_dp_replica_binds_before_executor_start(monkeypatch, vllm_modules, tp, moe, ep):
+    from kvcached import tp_ipc_util, utils
+
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "1")
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "engine")
+    monkeypatch.setattr(utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(tp_ipc_util, "SOCKET_DIR", utils.get_tp_socket_dir())
+    ns = types.SimpleNamespace
+    platform = ns(logical_device_id_to_visible_device_id=lambda i: i + 2)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", ns(current_platform=platform))
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    parent = ns(data_parallel_rank=0, data_parallel_size_local=2,
+                tensor_parallel_size=tp, pipeline_parallel_size=1)
+    directories = patches._worker_socket_dirs(parent)
+    owned = patches._owned_worker_paths(parent, directories)
+    assert len(set(owned)) == 2 * tp
+    seen: list[str] = []
+
+    class EngineCore:
+        def __init__(self, config):
+            index = config.parallel_config.data_parallel_index
+            name = "engine_dp1" if index else "engine"
+            assert utils.DEFAULT_IPC_NAME == utils._obtain_default_ipc_name() == name
+            assert initialize.call_args.kwargs["world_size"] == tp
+            if index:
+                assert initialize.call_args.kwargs["device"] == f"cuda:{tp + 2}"
+            seen.extend(tp_ipc_util.get_worker_socket_path(rank) for rank in range(tp))
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = "0.35.0"
+    assert patch.patch_engine_init(ns(EngineCore=EngineCore))
+    for rank in range(2):
+        config = ns(tensor_parallel_size=tp, pipeline_parallel_size=1,
+                    data_parallel_size=2 if moe else 1,
+                    data_parallel_rank=rank if moe else 0, data_parallel_index=rank,
+                    get_local_gpu_index=lambda i, dp=rank: dp * tp + i,
+                    enable_expert_parallel=ep)
+        EngineCore(ns(parallel_config=config))
+    assert seen == owned
+    assert initialize.call_count == 2
+
+
+def test_dp_long_instance_names_survive_spawn(monkeypatch, vllm_modules):
+    from kvcached import utils
+
+    _, patches = vllm_modules
+    names = set()
+    for base in ("a" * 63 + "b", "a" * 63 + "c"):
+        for index in (1, 2):
+            name = patches._replica_name(base, index)
+            monkeypatch.setenv("KVCACHED_IPC_NAME", name)
+            assert utils._obtain_default_ipc_name() == name
+            names.add(name)
+    assert len(names) == 4
+
+
 def test_engine_core_propagates_kvcached_initialization_failure(
     monkeypatch, vllm_modules
 ):
@@ -192,6 +254,106 @@ class FakeElasticBlockPool:
     def __init__(self, *args, **kwargs):
         self.null_block = object()
         self.kwargs = kwargs
+
+
+@pytest.mark.parametrize("version,tp,pp,peer,expected", [
+    ("0.33.0", 2, 1, "full", False),
+    ("0.34.0", 2, 1, "full", True),
+    ("0.34.0", 1, 2, "full", True),
+    ("0.35.0", 4, 1, "full", True),
+    ("0.35.0", 2, 2, "full", True),
+    ("0.35.0", 2, 2, "missing", False),
+    ("0.35.0", 2, 2, "special", False),
+    ("0.34.0", 1, 2, "different_tokens", False),
+    ("0.34.0", 1, 1, "state", True),
+    ("0.34.0", 2, 2, "window", True),
+    ("0.35.0", 2, 2, "state", True),
+    ("0.35.0", 1, 2, "different_order", False),
+    ("0.34.0", 2, 1, "different_size", False),
+    ("0.34.0", 1, 1, "custom", False),
+    ("0.34.0", 1, 1, "collapsed", False),
+])
+def test_native_pool_requires_all_worker_plans(monkeypatch, vllm_modules, version, tp, pp, peer, expected):
+    from kvcached.integration.vllm import model_runner_v2 as adapter
+
+    interfaces, patches = vllm_modules
+    ns = types.SimpleNamespace
+    monkeypatch.setenv("KVCACHED_PP_SIZE", str(pp))
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(interfaces, "get_world_size", lambda: tp)
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    monkeypatch.setitem(sys.modules, "vllm.v1.core", ns(kv_cache_planning=ns()))
+    monkeypatch.setitem(sys.modules, "vllm.v1.core.block_pool", ns(
+        ElasticBlockPool=FakeElasticBlockPool,
+        BlockPool=ns(touch=object(), free_blocks=object()),
+    ))
+    full, swa, mamba = (type(name, (), {}) for name in ("Full", "Window", "State"))
+    classes = {"full": full, "window": swa, "state": mamba}
+    monkeypatch.setattr(adapter, "native_block_plan", lambda groups: (
+        tuple((classes[g.kind], g.size) for g in groups) if all(g.kind in classes for g in groups) else ()
+    ))
+    monkeypatch.setattr(adapter, "cache_geometry", lambda cfg: cfg.geometry)
+
+    def worker(pools):
+        groups = [ns(kind="full", size=16, prefix_cacheable=True)]
+        if peer in ("window", "state", "different_order", "different_size", "custom"):
+            groups.append(ns(kind="window" if peer == "window" else "state", size=16, prefix_cacheable=True))
+        for group in groups:
+            if version == "0.35.0":
+                group.manager_config = object()
+            else:
+                group.kv_cache_spec = object()
+        geometry = adapter.CacheGeometry(16, 96, pools, 256)
+        return ns(kv_cache_groups=groups, num_blocks=16, geometry=geometry)
+
+    plans = [worker(3 - stage) for stage in range(pp) for _ in range(tp)]
+    if peer == "missing":
+        plans.pop()
+    elif peer == "special":
+        plans[-1].kv_cache_groups[0].kind = "other"
+    elif peer == "different_order":
+        plans[-1].kv_cache_groups.reverse()
+    elif peer == "different_size":
+        plans[-1].kv_cache_groups[-1].size = 32
+    elif peer == "different_tokens":
+        plans[-1].geometry = adapter.CacheGeometry(8, 96, 2, 256)
+
+    def scheduler_config(configs):
+        result = ns(**vars(configs[0]))
+        if peer == "collapsed":
+            result.kv_cache_groups = [ns(kind="full", size=16, prefix_cacheable=True)]
+        return result
+
+    if peer == "collapsed":
+        plans[0].kv_cache_groups[0].kind = "other"
+    engine = ns(EngineCore=type("EngineCore", (), {}), generate_scheduler_kv_cache_config=scheduler_config)
+    engine_patch = patches.EngineCorePatch()
+    engine_patch.detected_version = version
+    assert engine_patch.patch_engine_init(engine)
+    if peer == "different_tokens":
+        with pytest.raises(patches.KVCachedConfigError, match="different physical pages"):
+            engine.generate_scheduler_kv_cache_config(plans)
+        return
+    config = engine.generate_scheduler_kv_cache_config(plans)
+
+    class Coordinator:
+        def __init__(self):
+            self.kv_cache_config = config
+            self.block_pool = ns(hash_block_size=16)
+            self.single_type_managers = [classes[g.kind]() for g in config.kv_cache_groups]
+            if peer == "custom":
+                self.single_type_managers[-1] = ns()
+
+    patch = patches.KVCacheCoordinatorPatch()
+    patch.detected_version = version
+    assert patch.patch_coordinator(ns(KVCacheCoordinator=Coordinator))
+    coordinator = Coordinator()
+    assert isinstance(coordinator.block_pool, FakeElasticBlockPool)
+    assert hasattr(coordinator.block_pool, "free_block_queue") is expected
+    assert all(m.block_pool is coordinator.block_pool for m in coordinator.single_type_managers)
+    assert initialize.call_args.kwargs["world_size"] == tp
+    assert initialize.call_args.kwargs["pp_rank"] == (-1 if pp > 1 else 0)
 
 
 def test_coordinator_uses_recorded_world_size(monkeypatch, vllm_modules):
@@ -314,7 +476,16 @@ def test_coordinator_propagates_uninitialized_world_size(
         ("0.29.0", True, False, True),
         ("0.30.0", True, True, False),
         ("0.30.0", True, False, True),
-        ("0.31.0", True, None, True),
+        ("0.31.0", True, True, False),
+        ("0.32.0", True, True, False),
+        ("0.33.0", True, True, False),
+        ("0.34.0", True, True, False),
+        ("0.31.0", True, False, True),
+        ("0.32.0", True, False, True),
+        ("0.33.0", True, False, True),
+        ("0.34.0", True, False, False),
+        ("0.35.0", True, None, False),
+        ("0.35.1", True, None, True),
         ("0.29.0", False, None, False),
         ("0.30.0", False, None, False),
     ],
@@ -334,7 +505,8 @@ def test_engine_core_rejects_partial_integration_before_initialization(
 
     patch = patches.EngineCorePatch()
     patch.detected_version = version
-    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    engine_mod = types.SimpleNamespace(EngineCore=EngineCore)
+    assert patch.patch_engine_init(engine_mod)
     config = types.SimpleNamespace(parallel_config=types.SimpleNamespace(
         tensor_parallel_size=1, pipeline_parallel_size=1,
     ))
@@ -350,6 +522,32 @@ def test_engine_core_rejects_partial_integration_before_initialization(
         EngineCore(config)
         assert initialize.call_count == int(enabled)
         original_init.assert_called_once()
+
+
+@pytest.mark.parametrize("version", ["0.35.0rc0", "0.35.0", "0.35.0+cu130"])
+def test_manager_groups_validate_stage_mappings_before_scheduler_config(monkeypatch, vllm_modules, version):
+    _, patches = vllm_modules
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.CONTIGUOUS_LAYOUT", True)
+    validate = mock.Mock(side_effect=patches.KVCachedConfigError("incompatible stage mappings"))
+    monkeypatch.setattr("kvcached.integration.vllm.model_runner_v2.validate_stage_mappings", validate)
+    planning = types.ModuleType("vllm.v1.core.kv_cache_planning")
+    core = types.ModuleType("vllm.v1.core")
+    setattr(core, "kv_cache_planning", planning)
+    monkeypatch.setitem(sys.modules, core.__name__, core)
+    native = mock.Mock()
+    engine_mod = types.SimpleNamespace(EngineCore=type("EngineCore", (), {}), generate_scheduler_kv_cache_config=native)
+    assert patch.patch_engine_init(engine_mod)
+    stages = [
+        types.SimpleNamespace(kv_cache_groups=[types.SimpleNamespace(manager_config=object())])
+        for _ in range(2)
+    ]
+    with pytest.raises(patches.KVCachedConfigError, match="incompatible stage mappings"):
+        engine_mod.generate_scheduler_kv_cache_config(stages)
+    validate.assert_called_once_with(stages)
+    native.assert_not_called()
 
 
 def test_coordinator_scales_cache_cap_by_kv_cache_groups(monkeypatch, vllm_modules):
@@ -413,6 +611,76 @@ def test_engine_checks_qsa_worker_plans(monkeypatch, vllm_modules, version, pp, 
     assert module.get_kv_cache_configs(engine, [], []) is configs
     planner.assert_called_once_with(engine, [], [])
     assert validate.call_args_list == ([mock.call(engine, configs)] if checked else [])
+
+
+@pytest.mark.parametrize("tp,pcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_stage_ranks_are_unique_across_pcp(monkeypatch, vllm_modules, tp, pcp):
+    _, patches = vllm_modules
+    config = types.SimpleNamespace(prefill_context_parallel_size=pcp)
+    parallel_state = types.SimpleNamespace(get_tensor_model_parallel_world_size=lambda: tp)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", parallel_state)
+
+    ranks = []
+    for pcp_rank in range(pcp):
+        parallel_state.get_pcp_group = lambda rank=pcp_rank: types.SimpleNamespace(rank_in_group=rank)
+        for tp_rank in range(tp):
+            parallel_state.get_tensor_model_parallel_rank = lambda rank=tp_rank: rank
+            rank, size = patches.stage_rank_and_size(config)
+            assert size == tp * pcp
+            ranks.append(rank)
+    assert ranks == list(range(tp * pcp))
+
+
+@pytest.mark.parametrize("version,tp,pp,pcp,dcp,enabled,supported", [
+    ("0.20.0", 1, 1, 2, 1, True, False),
+    ("0.27.0", 1, 1, 2, 1, True, False),
+    ("0.28.0", 2, 1, 2, 1, True, True),
+    ("0.35.0", 1, 1, 2, 1, True, True),
+    ("0.35.0", 2, 1, 2, 1, True, True),
+    ("0.28.0", 2, 2, 2, 1, True, False),
+    ("0.35.0", 2, 2, 2, 1, True, False),
+    ("0.35.0", 2, 2, 1, 1, True, True),
+    ("0.35.0", 2, 1, 1, 2, True, True),
+    ("0.35.0", 2, 2, 2, 1, False, True),
+])
+def test_engine_core_prefill_context_parallelism(
+    monkeypatch, vllm_modules, version, tp, pp, pcp, dcp, enabled, supported
+):
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: enabled)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "7")
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    original_init = mock.Mock(return_value=None)
+
+    class EngineCore:
+        __init__ = original_init
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = version
+    assert patch.patch_engine_init(types.SimpleNamespace(EngineCore=EngineCore))
+    config = types.SimpleNamespace(
+        use_v2_model_runner=version != "0.20.0",
+        parallel_config=types.SimpleNamespace(
+            tensor_parallel_size=tp, pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp,
+        ),
+    )
+    if not supported:
+        with pytest.raises(patches.KVCachedConfigError, match="--prefill-context-parallel-size 1"):
+            EngineCore(config)
+        initialize.assert_not_called()
+        original_init.assert_not_called()
+        assert os.environ["KVCACHED_PP_SIZE"] == "7"
+    else:
+        EngineCore(config)
+        original_init.assert_called_once()
+        if enabled:
+            initialize.assert_called_once()
+            assert initialize.call_args.kwargs["world_size"] == tp * pcp
+            assert initialize.call_args.kwargs["pp_rank"] == (-1 if pp > 1 else 0)
+        else:
+            initialize.assert_not_called()
 
 
 def test_engine_core_rejects_hisparse(monkeypatch, vllm_modules):
@@ -519,15 +787,16 @@ def test_engine_core_starts_with_kv_offloading_on_model_runner_v2(
     original_init.assert_called_once()
 
 
-@pytest.mark.parametrize("coordinator_flag,pool_flag,expected", [
-    (True, False, True),   # <= 0.29: the coordinator owns the flag
-    (False, True, False),
-    (None, True, True),    # 0.30: only the native pool has it
-    (None, False, False),
+@pytest.mark.parametrize("coordinator_flag,pool_flag,expected,lookahead", [
+    (True, False, True, None),   # <= 0.29: the coordinator owns the flag
+    (False, True, False, None),
+    (None, True, True, None),    # 0.30: only the native pool has it
+    (None, False, False, None),
+    (None, True, True, 2),       # 0.33: the pool also owns hash lookahead
 ])
 @pytest.mark.parametrize("events", [False, True])
-def test_coordinator_reads_caching_flag(
-    monkeypatch, vllm_modules, coordinator_flag, pool_flag, expected, events
+def test_coordinator_preserves_native_pool_settings(
+    monkeypatch, vllm_modules, coordinator_flag, pool_flag, expected, lookahead, events
 ):
     interfaces, patches = vllm_modules
     monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
@@ -555,6 +824,8 @@ def test_coordinator_reads_caching_flag(
             self.single_type_managers = [types.SimpleNamespace()]
             self.block_pool = types.SimpleNamespace(
                 hash_block_size=16, enable_caching=pool_flag, enable_kv_cache_events=events)
+            if lookahead is not None:
+                self.block_pool.num_hash_lookahead_tokens = lookahead
 
     kvcoord_mod = types.ModuleType("mock_kvcoord_mod")
     setattr(kvcoord_mod, "KVCacheCoordinator", FakeKVCacheCoordinator)
@@ -562,3 +833,4 @@ def test_coordinator_reads_caching_flag(
     coordinator = kvcoord_mod.KVCacheCoordinator()
     assert coordinator.block_pool.kwargs["enable_caching"] is expected
     assert coordinator.block_pool.kwargs.get("enable_kv_cache_events", False) is events
+    assert coordinator.block_pool.kwargs["num_hash_lookahead_tokens"] == (lookahead or 0)

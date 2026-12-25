@@ -20,6 +20,9 @@ def get_prefix_cache_retention_limit() -> int:
 
 def set_prefix_cache_retention_limit(
     limit_tokens: int, *, instance_name: str | None = None,
+    revision: int | None = None,
+    generations: Mapping[str, int] | None = None,
+    expected_revisions: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Publish an instance's prefix retention limit from any process.
 
@@ -39,23 +42,63 @@ def set_prefix_cache_retention_limit(
     if (not isinstance(limit_tokens, int) or isinstance(limit_tokens, bool)
             or not -1 <= limit_tokens <= (1 << 63) - 1):
         raise ValueError("limit_tokens must be -1 or a non-negative int64 integer")
+    if revision is not None:
+        if generations is None:
+            raise ValueError(
+                "explicit revision requires per-GPU generations from get_instance_memory_limit()")
+        if (not isinstance(revision, int) or isinstance(revision, bool)
+                or not 1 <= revision <= (1 << 64) - 1):
+            raise ValueError("revision must be a positive uint64")
     name = prefix_cache_retention._policy.instance_name if instance_name is None else instance_name
     snapshot = _get_instance_memory_limit(name, observe=False)
     if not snapshot["complete_membership"]:
         return dict(snapshot, accepted=False)
-    # Use one revision across GPUs. A partial or interleaved publication must
-    # not be consumed until every GPU reports the same revision and value.
-    revision = max(state["revision"] for state in snapshot["gpus"]) + 1
-    if revision > (1 << 64) - 1:
-        raise OverflowError("prefix retention revision exhausted")
+    if revision is None:
+        # Use one revision across GPUs. A partial or interleaved publication must
+        # not be consumed until every GPU reports the same revision and value.
+        target_revision = max(state["revision"] for state in snapshot["gpus"]) + 1
+        if target_revision > (1 << 64) - 1:
+            raise OverflowError("prefix retention revision exhausted")
+    else:
+        target_revision = revision
+    if expected_revisions is not None:
+        pre_statuses: dict[str, str] = {}
+        for state in snapshot["gpus"]:
+            gpu = state["gpu"]
+            if generations is not None and state["generation"] != generations.get(gpu):
+                pre_statuses[gpu] = "instance_changed"
+            elif state["revision"] != expected_revisions.get(gpu):
+                pre_statuses[gpu] = "conflict"
+        if pre_statuses:
+            return {
+                "instance": snapshot["instance"],
+                "limit_tokens": limit_tokens,
+                "revision": target_revision,
+                "status": "rejected",
+                "accepted": False,
+                "converged": False,
+                "gpus": [
+                    {
+                        "gpu": state["gpu"],
+                        "status": pre_statuses.get(state["gpu"], "skipped"),
+                        "generation": state["generation"],
+                        "revision": state["revision"],
+                    }
+                    for state in snapshot["gpus"]
+                ],
+            }
+    target_generations = (
+        {state["gpu"]: state["generation"] for state in snapshot["gpus"]}
+        if generations is None else generations
+    )
     return _publish(
-        lambda native, gpu, instance, generation, revision: {
+        lambda native, gpu, instance, generation, rev: {
             key: value for key, value in native.publish_instance_controls(
-                gpu, instance, generation, revision, retention_tokens=limit_tokens).items()
+                gpu, instance, generation, rev, retention_tokens=limit_tokens).items()
             if key in ("status", "generation", "retention_tokens", "retention_revision")
         },
-        {"limit_tokens": limit_tokens, "revision": revision}, revision, name,
-        {state["gpu"]: state["generation"] for state in snapshot["gpus"]}, None,
+        {"limit_tokens": limit_tokens, "revision": target_revision},
+        target_revision, name, target_generations, None,
         snapshot=snapshot)
 
 
@@ -69,7 +112,7 @@ def _get_instance_memory_limit(instance_name: str | None, *, observe: bool) -> d
     from kvcached.utils import DEFAULT_IPC_NAME
 
     name = DEFAULT_IPC_NAME if instance_name is None else instance_name
-    directory = os.getenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "/dev/shm")
+    directory = os.getenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR") or "/dev/shm"
     query = _C.observe_instance_control if observe else _C.query_instance_control
     states = []
     errors = []

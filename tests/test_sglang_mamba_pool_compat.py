@@ -215,6 +215,49 @@ def test_mamba_pool_cls_untouched_before_0516(monkeypatch):
     assert module.HybridReqToTokenPool.mamba_pool_cls is native_pool_cls
 
 
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.20"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "null"])
+def test_mamba_pool_uses_native_storage_for_pd(monkeypatch, version, mode):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_distributed(monkeypatch)
+    record: dict[str, Any] = {}
+    _install_fake_interfaces(monkeypatch, record)
+    module = _make_memory_pool_module()
+
+    class NativeMambaPool:
+        State = module.MambaPool.State
+
+        def __init__(self, **kwargs):
+            record["native_init"] = kwargs
+
+    module.MambaPool = NativeMambaPool
+    module.HybridReqToTokenPool.mamba_pool_cls = NativeMambaPool
+    if version == "0.5.20":
+        context: Any = types.ModuleType("sglang.srt.runtime_context")
+        context.get_disagg = lambda: types.SimpleNamespace(disaggregation_mode=mode)
+        monkeypatch.setitem(sys.modules, context.__name__, context)
+    else:
+        config: Any = types.ModuleType("sglang.srt.server_args")
+        config.get_global_server_args = lambda: types.SimpleNamespace(
+            disaggregation_mode=mode)
+        monkeypatch.delitem(sys.modules, "sglang.srt.runtime_context", raising=False)
+        monkeypatch.setitem(sys.modules, config.__name__, config)
+
+    _apply_patch(monkeypatch, module, version)
+    factory = (module.HybridReqToTokenPool.mamba_pool_cls
+               if version == "0.5.20" else module.MambaPool)
+    kwargs = _mamba_pool_kwargs()
+    pool = factory(**kwargs)
+
+    if mode == "null":
+        assert type(pool) is module.ElasticMambaPool
+        assert "alloc_mamba_states" in record
+        assert "native_init" not in record
+    else:
+        assert type(pool) is NativeMambaPool
+        assert record == {"native_init": kwargs}
+
+
 @pytest.fixture
 def elastic_mamba_pool_cls(monkeypatch):
     _install_fake_torch(monkeypatch)
@@ -800,3 +843,31 @@ def test_per_layer_single_request_cpu_checkpoint(elastic_state_pool_factory):
     for i, layer in enumerate(cache.temporal_per_layer):
         assert (layer[dst] == i + 10).all()
     assert torch.equal(sibling.rows[src], sibling.rows[dst])
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_hicache_descriptor_keeps_all_checkpoint_layers(
+        elastic_state_pool_factory, contiguous, version):
+    class DescriptorPool(_Native0520MambaPool):
+        def get_device_pool_infos(self):
+            # MambaStateBufferInfo captures the two leading axes and unbinds
+            # the layer axis when the host pool builds its transfer tables.
+            cache = self.mamba_cache
+            return self.mamba_layer_ids, cache.temporal, tuple(cache.conv)
+
+    pool = elastic_state_pool_factory(contiguous=contiguous, version=version,
+                                      native_pool=DescriptorPool)
+    layer_ids, temporal, conv = pool.get_device_pool_infos()
+    assert layer_ids == [3, 7]
+    for state, field in ((temporal, "temporal"), (conv[0], "conv")):
+        assert state.ndim >= 2 and state.shape[0] == len(layer_ids)
+        layers = state.unbind(0)
+        for i in range(len(layer_ids)):
+            current = pool.mamba_cache
+            if contiguous:
+                expected = current.temporal[i] if field == "temporal" else current.conv[0][i]
+            else:
+                expected = current.temporal_per_layer[i] if field == "temporal" else current.conv_per_layer[0][i]
+            assert layers[i].device == state.device
+            assert layers[i].data_ptr() == expected.data_ptr()

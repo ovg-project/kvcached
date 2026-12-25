@@ -383,6 +383,9 @@ def _fp4_qsa_pool(base, options):
             width = self.head_dim
             if width < 16 or width & (width - 1) or getattr(self, "v_head_dim", width) != width:
                 raise KVCachedConfigError("FP4 QSA requires equal power-of-two K/V head widths of at least 16")
+            block_size = self.quant_method.SCALE_BLOCK_SIZE
+            if block_size != 16:
+                raise KVCachedConfigError("FP4 QSA requires one E4M3 scale per 16 values")
             self.store_dtype = torch.uint8
             self._packed_kv_width = self.head_dim // 2
             self._requires_dense_kv = True
@@ -391,7 +394,7 @@ def _fp4_qsa_pool(base, options):
             width = rows // options["qsa_compress_ratio"] * options["qsa_index_kv_heads"] * options["qsa_index_head_dim"]
             storage = _QSAStorage((self.layer_num, width), options.get("qsa_indexer_dtype", torch.bfloat16),
                                   self.device, rows // self.page_size,
-                                  scale_shape=(rows, self.head_num, self.head_dim // 16))
+                                  scale_shape=(rows, self.head_num, self.head_dim // block_size))
             self._qsa_storage = storage
             self.k_scale_buffer, self.v_scale_buffer = storage.k_scales, storage.v_scales
             self.native_k_scale_buffer = self.native_v_scale_buffer = None
@@ -433,7 +436,7 @@ def qsa_initializer(cls):
             )
             from kvcached.integration.sglang.scheduler.rank_coordination import installed
 
-            if not installed(qsa=True):
+            if not installed():
                 raise KVCachedConfigError("Elastic QSA requires pipeline parallel size 1 without coordinated admission")
             try:
                 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -459,8 +462,12 @@ def qsa_initializer(cls):
             raise KVCachedConfigError("Elastic QSA does not support speculative decoding with shared draft page IDs")
         fp4 = getattr(options.get("quant_method"), "name", None) == "fp4_e4m3_block16"
         if not options["full_attention_layer_ids"]:
-            original(pool, **options)
             if fp4:
+                if options.get("full_kv_pool_class") not in (None, ElasticMHATokenToKVPool):
+                    raise KVCachedConfigError("QSA index backing requires the elastic MHA full-KV pool")
+                options["full_kv_pool_class"] = QSAFullKVPool
+            original(pool, **options)
+            if fp4 and not hasattr(pool, "qsa_ring_size"):
                 pool.get_v_head_dim = pool.full_kv_pool.get_v_head_dim
             kvi.register_runtime_owned_reservation(str(pool.qsa_rope_position_buffer.device),
                                                    "qsa.pending_ring", pool.qsa_rope_position_buffer.nbytes,
@@ -478,9 +485,9 @@ def qsa_initializer(cls):
             raise KVCachedConfigError("SGLang did not bind the expected QSA compressed index")
         pool.full_kv_pool.kvcached_allocator.bind_block_backing(backing)
         pool._kvcached_qsa_index = backing
-        if fp4:
-            # HybridLinearKVPool otherwise reads and dequantizes the entire V
-            # plane to size Triton scratch, including rows without physical KV.
+        if fp4 and not hasattr(pool, "qsa_ring_size"):
+            # The preview reads the whole V plane to size Triton scratch.
+            # 1.0.1 delegates the width query directly to the full pool.
             pool.get_v_head_dim = pool.full_kv_pool.get_v_head_dim
         # HybridLinearKVPool copies only full KV and Mamba. RDMA buffer
         # registration also assumes the entire advertised VA is mapped.

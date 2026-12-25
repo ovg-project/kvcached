@@ -13,6 +13,10 @@ from kvcached.utils import get_kvcached_logger
 logger = get_kvcached_logger()
 
 
+# Upstream error bodies are client-influenced; history keeps a bounded copy.
+MAX_ERROR_MESSAGE_CHARS = 2000
+
+
 @dataclass
 class RequestStats:
     """Statistics for a single request"""
@@ -163,6 +167,8 @@ class TrafficMonitor:
 
         request_stats.response_time = response_time
         request_stats.success = success
+        if error_message is not None:
+            error_message = error_message[:MAX_ERROR_MESSAGE_CHARS]
         request_stats.error_message = error_message
         request_stats.finished = True
 

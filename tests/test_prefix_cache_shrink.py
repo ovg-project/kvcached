@@ -1665,6 +1665,19 @@ def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, 
     patches._shrink_in_lockstep(scheduler, [reclaimer], ["group"])
     assert tp_lockstep.reduces == [[0, 0, 2]]
     assert requests == [FakeEvictParams(num_tokens=full_vote, mamba_num=2)]
+
+    # A PP cap is a negative page count at the tail of the reduction. It
+    # must never mask the separate nonnegative Mamba state demand.
+    capacity = SimpleNamespace(allocator=SimpleNamespace(kvcached_allocator=object()),
+                               shrink_cap=lambda: 30, lower_to=mock.Mock(), trim=mock.Mock())
+    scheduler.token_to_kv_pool_allocator._kvcached_capacity = capacity
+    scheduler._kvcached_lockstep_idle_passes = patches._LOCKSTEP_SHRINK_INTERVAL - 1
+    tp_lockstep.peer[:] = [full_vote, 0, 1, -24]
+    patches._shrink_in_lockstep(scheduler, [reclaimer], ["group"])
+    assert tp_lockstep.reduces[-1] == [0, 0, 2, -30]
+    assert requests == [FakeEvictParams(num_tokens=full_vote, mamba_num=2)] * 2
+    capacity.lower_to.assert_called_once_with(24)
+    capacity.trim.assert_called_once_with()
     monkeypatch.setattr(reclaimer, "_scheduler", lambda: None)
     assert reclaimer.shrink_tokens() == 0
 

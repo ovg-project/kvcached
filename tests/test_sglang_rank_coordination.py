@@ -104,7 +104,9 @@ class ContextTestCase(unittest.TestCase):
         self.addCleanup(self.context.close)
 
 
-class CoordinationTests(ContextTestCase):
+class CoordinationFixture(ContextTestCase):
+    separate_budget = split_planner = False
+
     def setUp(self):
         super().setUp()
         self.world = ThreadWorld(4)
@@ -162,6 +164,8 @@ class CoordinationTests(ContextTestCase):
                     raise RuntimeError("simulated decode allocation failure")
 
         class Adder:
+            chunked_req_limit: int | None
+
             def __init__(self, available):
                 self.available = available
                 self.accepted: list[Any] = []
@@ -178,6 +182,11 @@ class CoordinationTests(ContextTestCase):
             @property
             def rem_swa_tokens(self):
                 return self.available
+
+            def budget_state(self):
+                if self.available < 0:
+                    return Result.OTHER
+                return Result.NO_TOKEN if self.available == 0 else Result.CONTINUE
 
             def add_one_req(self, req, **kwargs):
                 if self.rem_total_tokens < len(req.origin_input_ids):
@@ -202,7 +211,10 @@ class CoordinationTests(ContextTestCase):
                 )
                 self.accepted.append(req)
 
-            def add_chunked_req(self, req):
+            def add_chunked_req(self, req, truncation_align_size=None):
+                self.alignment = truncation_align_size
+                if hasattr(self, "chunked_req_limit"):
+                    req.set_extend_range(0, min(self.available, self.chunked_req_limit or self.available))
                 self.accepted.append(req)
                 return None
 
@@ -213,8 +225,9 @@ class CoordinationTests(ContextTestCase):
             def poll_storage_prefetches(self, queue):
                 self.polls = getattr(self, "polls", 0) + 1
 
-            def calc_priority(self, waiting, running_batch=None, processed_tokens=0, bootstrap_queue=()):
+            def calc_priority(self, waiting, running_batch=None, **kwargs):
                 self.calls += 1
+                self.ranking = (running_batch, kwargs)
                 if hasattr(waiting, "reorder"):
                     return sorted(waiting, key=lambda req: req.rid)
                 return None
@@ -307,6 +320,13 @@ class CoordinationTests(ContextTestCase):
                 pool = getattr(self, "req_to_token_pool", None)
                 return min(limit, pool.available_size()) if pool is not None else limit
 
+        if self.separate_budget:
+            delattr(Adder, "rem_swa_tokens")
+            budget = NS(remaining_total=property(), remaining_current=property(),
+                        remaining_window_tokens=property(), reserve=mock.Mock(), check_prefill=mock.Mock())
+            self.context.enter_context(mock.patch.dict(
+                sys.modules, {"sglang.srt.mem_cache.prefill_budget": NS(PrefillBudget=budget)}
+            ))
         self.Batch, self.Scheduler, self.Adder, self.Result = (Batch, Scheduler, Adder, Result)
         self.context.enter_context(
             mock.patch.dict(
@@ -316,7 +336,7 @@ class CoordinationTests(ContextTestCase):
                     "sglang.srt.managers.scheduler": NS(Scheduler=Scheduler, NextBatchPlan=NS),
                     "sglang.srt.managers.schedule_batch": NS(ScheduleBatch=Batch),
                     "sglang.srt.managers.schedule_policy": NS(
-                        PrefillAdder=Adder, SchedulePolicy=Policy, AddReqResult=Result
+                        PrefillAdder=Adder, SchedulePolicy=Policy, AddReqResult=Result, CLIP_MAX_NEW_TOKENS=4096
                     ),
                     "sglang.srt.constrained.grammar_manager": NS(GrammarManager=Grammar),
                 },
@@ -334,6 +354,14 @@ class CoordinationTests(ContextTestCase):
         self.context.enter_context(mock.patch.object(coord, "preview", side_effect=preview))
         pipeline = importlib.import_module(package.__name__ + ".pipeline")
         self.context.enter_context(mock.patch.object(pipeline, "select_rank_coordination", return_value=True))
+        if self.split_planner:
+            self.context.enter_context(mock.patch.dict(sys.modules, {
+                "sglang.srt.managers.scheduler_components.prefill_admission": NS(
+                    PrefillAdder=Adder, AddReqResult=Result, CLIP_MAX_NEW_TOKENS=4096
+                ),
+                "sglang.srt.managers.schedule_policies.planner": NS(SchedulePlanner=Policy),
+            }))
+            del sys.modules["sglang.srt.managers.schedule_policy"]
         self.assertTrue(coord.patch_rank_coordination(sys.modules["sglang.srt.managers.scheduler"]))
 
     def execute(
@@ -364,6 +392,8 @@ class CoordinationTests(ContextTestCase):
 
         return (schedulers, self.world.run(worker))
 
+
+class CoordinationTests(CoordinationFixture):
     def test_asymmetric_capacity_all_choose_decode(self):
         schedulers, results = self.execute([8192, 8192, 8192, 65536])
         self.assertEqual([b.forward_mode.name for b in results], ["DECODE"] * 4)
@@ -598,29 +628,36 @@ class CoordinationTests(ContextTestCase):
         self.assertEqual(plans.common_funded_rows(2, [(1, 2), (1, 2)]), 1)
         self.assertEqual(plans.common_funded_rows(3, [(2, None), (0, 2)]), 2)
 
-    def test_separate_memory_budget_keeps_native_scheduler(self):
+    def test_missing_memory_budget_keeps_native_scheduler(self):
+        self.context.enter_context(mock.patch.dict(sys.modules, {"sglang.srt.mem_cache.prefill_budget": None}))
         scheduler = sys.modules["sglang.srt.managers.scheduler"]
         original = scheduler.Scheduler.get_new_batch_prefill
+        allocation = sys.modules["sglang.srt.mem_cache.allocation"]
+        take_slots = allocation.alloc_req_slots
+        validate = scheduler.Scheduler._set_or_validate_priority
         total = self.Adder.rem_total_tokens
         delattr(self.Adder, "rem_swa_tokens")
-        with mock.patch.object(coord, "_PATCHED", False):
+        with mock.patch.object(coord, "_PATCHED", False), self.assertLogs(coord.LOG, "INFO") as logs:
             self.assertFalse(coord.patch_rank_coordination(scheduler))
+            self.assertFalse(coord.installed())
             self.assertIs(scheduler.Scheduler.get_new_batch_prefill, original)
             self.assertIs(self.Adder.rem_total_tokens, total)
+            self.assertIs(allocation.alloc_req_slots, take_slots)
+            self.assertIs(scheduler.Scheduler._set_or_validate_priority, validate)
         self.assertFalse(hasattr(self.Adder, "rem_swa_tokens"))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("PrefillAdder.rem_swa_tokens", logs.output[0])
+        self.assertIn("native KV storage", logs.output[0])
 
-    def test_qsa_budget_does_not_enable_other_model_backings(self):
+    def test_missing_scheduler_method_identifies_skipped_hook(self):
         scheduler = sys.modules["sglang.srt.managers.scheduler"]
-        delattr(self.Adder, "rem_swa_tokens")
         with (
             mock.patch.object(coord, "_PATCHED", False),
-            mock.patch.object(coord, "_QSA_ONLY", False),
-            mock.patch.object(self.Adder, "_request_slot_reserve_for_req", create=True),
-            mock.patch(package.__name__ + ".config.supports_qsa", return_value=True),
+            mock.patch.object(scheduler.Scheduler, "run_batch", None),
+            self.assertLogs(coord.LOG, "INFO") as logs,
         ):
-            self.assertTrue(coord.patch_rank_coordination(scheduler))
-            self.assertTrue(coord.installed(qsa=True))
-            self.assertFalse(coord.installed())
+            self.assertFalse(coord.patch_rank_coordination(scheduler))
+        self.assertIn("Scheduler.run_batch", logs.output[0])
 
     def test_registration_is_idempotent(self):
         next_batch = self.Scheduler.get_next_batch_to_run
@@ -933,6 +970,178 @@ class CoordinationTests(ContextTestCase):
         self.assertTrue(all(("attention-DP" in str(r) for r in results)))
 
 
+class SplitPlannerTests(CoordinationFixture):
+    separate_budget = split_planner = True
+
+    def test_planner_receives_running_requests_and_bootstrap_queue_once(self):
+        class Queue(list):
+            def reorder(self, items):
+                self[:] = items
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue(scheduler.waiting_queue)
+            scheduler.schedule_planner = scheduler.policy
+            scheduler.disagg_prefill_bootstrap_queue = NS(queue=[rank])
+            scheduler.processed_tokens_counter = 17
+            scheduler.running_reqs = batch.reqs
+
+        schedulers, _ = self.execute([65536] * 4, configure=configure)
+        for rank, scheduler in enumerate(schedulers):
+            self.assertEqual(scheduler.schedule_planner.calls, 1)
+            self.assertEqual(scheduler.schedule_planner.polls, 1)
+            self.assertEqual(scheduler.health_checks, 1)
+            running, kwargs = scheduler.schedule_planner.ranking
+            self.assertIs(running, scheduler.running_reqs)
+            self.assertEqual(kwargs, {"processed_tokens": 17, "bootstrap_queue": [rank]})
+
+    def test_chunk_defers_decode_and_credits_native_window(self):
+        req: Any = Req("0", tokens=4096, host=0)
+        req.prefix_len, req.extend_end, req.window_host_hit_lengths = 0, 4096, {}
+        admission = NS(prefix_len=0, extend_len=512, max_new_tokens=200, branch_cut=True,
+                       is_chunked=True, replay_len=0, chunk_limit=512)
+        update = mock.Mock()
+        adder = NS(memory_budget=NS(state_slots_fit=lambda n: True, total_offset=0, current_offset=0),
+                   is_hybrid_swa=False, can_run_list=[], _lock_node=nullcontext, ceil_paged_tokens=int,
+                   _prefill_charge=lambda r: (4096, 0), _request_rows_for_req=lambda r: 1,
+                   _select_prefill_admission=lambda r, **kw: admission,
+                   _credited_window_tokens=lambda r, start: 128, _admitted_decode_tokens=lambda r: 32,
+                   _update_prefill_budget=update)
+        with ExitStack() as pins:
+            self.assertTrue(plans._preview_budget(adder, req, pins, None, False, 200))
+        self.assertEqual(update.call_args.args[2], 0)
+        self.assertEqual(update.call_args.kwargs["deferred_max_new_tokens"], 32)
+        self.assertEqual(update.call_args.kwargs["credited_window_tokens"], 128)
+        self.assertTrue(update.call_args.kwargs["commit_unfinished"])
+
+    def test_chunk_forwards_native_alignment(self):
+        adder = self.Adder(4096)
+        adder.add_chunked_req(Req("chunk"), 128)
+        self.assertEqual(adder.alignment, 128)
+
+
+class SeparateBudgetTests(CoordinationFixture):
+    separate_budget = True
+
+    def test_post_commit_verdict_is_common_even_when_local_checks_short_circuit(self):
+        def worker(rank):
+            adder = self.Adder(0 if rank == 2 else 8192)
+            runtime = coord.RankCoordinator(self.Scheduler(rank, 8192))
+            token = coord._ACTIVE.set(runtime)
+            try:
+                first = adder.budget_state()
+                adder.available = -1 if rank == 1 else 8192
+                return first, adder.budget_state()
+            finally:
+                coord._ACTIVE.reset(token)
+
+        self.assertEqual(self.world.run(worker), [(self.Result.NO_TOKEN, self.Result.OTHER)] * 4)
+        self.assertIs(self.Adder(8192).budget_state(), self.Result.CONTINUE)
+
+    def test_continuation_uses_common_positive_length_and_defers_stale_suffix(self):
+        def worker(rank):
+            scheduler = self.Scheduler(rank, 8192)
+            req = Req("chunk", tokens=8192, host=0)
+            available = 2048 if rank == 2 else 4096
+            adder = self.Adder(available)
+            adder.chunked_req_limit = None
+            row = dict(plans.request_row(req, "P", start=0, tokens=available), continuation=True)
+            suffix = {"rid": "next", "context": 0, "tokens": 512}
+            runtime = coord.RankCoordinator(scheduler)
+            runtime.prepare({"p": plans.plan("P", [row, suffix])})
+            token = coord._ACTIVE.set(runtime)
+            try:
+                adder.add_chunked_req(req)
+                return req.extend_range.length, len(runtime.prefill_plan["rows"])
+            finally:
+                coord._ACTIVE.reset(token)
+
+        self.assertEqual(self.world.run(worker), [(2048, 1)] * 4)
+
+    def test_continuation_requires_same_prefix_and_every_rank(self):
+        row = {"rid": "chunk", "context": 0, "tokens": 4096, "continuation": True}
+        plan = plans.plan("P", [row])
+        for other in (dict(row, context=512), dict(row, rid="different"),
+                      dict(row, continuation=False), dict(row, tokens=0)):
+            peer = plans.plan("P", [other])
+            self.assertIsNone(plans.common_plan([plan, peer], "P"))
+        self.assertIsNone(plans.common_plan([plan, None], "P"))
+
+    def test_queue_order_reused_by_native_pass(self):
+        class Queue(list):
+            def reorder(self, items):
+                self[:] = items
+
+        def configure(rank, scheduler, batch):
+            scheduler.waiting_queue = Queue(scheduler.waiting_queue)
+
+        schedulers, results = self.execute([65536] * 4, configure=configure)
+        self.assertEqual([b.forward_mode.name for b in results], ["EXTEND"] * 4)
+        self.assertEqual([s.policy.calls for s in schedulers], [1] * 4)
+
+    def test_restore_indexed_waiters_and_chunk_after_prepare_miss(self):
+        class Queue(list):
+            def reorder(self, items):
+                self[:] = items
+
+        def move(requests, destination):
+            for req in requests:
+                self.assertIsNot(req.owner_list, destination)
+                if req.owner_list is not None:
+                    req.owner_list.remove(req)
+                req.owner_list = destination
+                destination.append(req)
+
+        waiting, chunks, launched = Queue(), Queue(), Queue()
+        first, second, chunk = [NS(rid=rid, last_node=rid, lock=None, extend_end=64)
+                                for rid in ("first", "second", "chunk")]
+        aborted = NS(rid="aborted", lock="old", extend_end=64)
+        waiting.extend([aborted, first, second])
+        chunks.append(chunk)
+        aborted.owner_list = first.owner_list = second.owner_list = waiting
+        chunk.owner_list = chunks
+        cache = NS(unlock=mock.Mock())
+        scheduler = NS(waiting_queue=waiting, chunked_reqs=chunks, chunked_req=chunk, tree_cache=cache)
+        snapshot = coord.PrefillScheduleSnapshot(scheduler)
+        # The 1.0 retirer detaches an unschedulable request before prepare.
+        waiting.remove(aborted)
+        aborted.owner_list = None
+        aborted.lock, aborted.extend_end = None, 0
+        move([first, chunk], launched)
+        first.lock, first.extend_end = "admission", 32
+        snapshot.record_admission(first)
+        module = "sglang.srt.managers.scheduler_components.request_list"
+        with mock.patch.dict(sys.modules, {module: NS(move=move)}):
+            snapshot.rollback(NS(batch_is_full=True))
+        self.assertIs(scheduler.waiting_queue, waiting)
+        self.assertEqual(waiting, [first, second])
+        self.assertIsNone(aborted.owner_list)
+        self.assertEqual((aborted.lock, aborted.extend_end), (None, 0))
+        self.assertEqual(chunks, [chunk])
+        self.assertFalse(launched)
+        self.assertEqual((first.lock, first.extend_end), (None, 64))
+        cache.unlock.assert_called_once_with("admission")
+
+    def test_preview_charges_pending_chunk_and_host_pages_on_private_budget(self):
+        budget = NS(total_offset=0, current_offset=0, swa_offset=0, state_slots_fit=lambda n: True)
+        req: Any = Req("0", tokens=4096, host=512)
+        req.prefix_len, req.extend_end = 0, 4096
+        req.window_host_hit_lengths = {"swa": 256}
+        admission = NS(prefix_len=512, extend_len=1024, max_new_tokens=0,
+                       is_chunked=True, replay_len=0, chunk_limit=1024)
+        update = mock.Mock()
+        adder = NS(memory_budget=budget, is_hybrid_swa=True, can_run_list=[],
+                   _prefill_charge=lambda r: (4608, 0), _lock_node=nullcontext,
+                   _request_rows_for_req=lambda r: 1, ceil_paged_tokens=int,
+                   _select_prefill_admission=lambda r, **kwargs: admission,
+                   _update_prefill_budget=update)
+        with ExitStack() as pins:
+            self.assertTrue(plans._preview_budget(adder, req, pins, None, False, 200))
+        self.assertEqual(plans.request_row(req, "P"), {"rid": "0", "context": 512, "tokens": 1024})
+        self.assertEqual((budget.total_offset, budget.current_offset, budget.swa_offset), (512, 512, 256))
+        self.assertEqual(update.call_args.kwargs["unfinished_input_len"], 2560)
+        self.assertEqual(update.call_args.kwargs["deferred_max_new_tokens"], 200)
+
+
 class PurePlanTests(unittest.TestCase):
     def test_preview_passes_remaining_chunk_to_native_selector(self):
         waiting = Req("waiting", tokens=32, host=4)
@@ -948,8 +1157,11 @@ class PurePlanTests(unittest.TestCase):
             with self.subTest(pending=pending):
                 budget = NS(total_offset=0, current_offset=0, swa_offset=0)
                 adder = mock.Mock(memory_budget=budget, page_size=4, per_req_token_overhead=4,
+                                  chunked_req_waits=False, _prefill_charge=None,
                                   rem_total_tokens=1024, prefill_max_requests=None, can_run_list=[],
                                   is_hybrid_swa=False, exact_chunk_fill=True)
+                del adder._request_slot_reserve_for_req
+                del adder._credited_window_tokens
                 adder.add_chunked_req.side_effect = lambda req: (
                     adder.can_run_list.append(req) or (req if pending else None)
                 )
@@ -1000,14 +1212,6 @@ class PurePlanTests(unittest.TestCase):
         self.assertIsNone(plans.common_plan([p, q], "D"))
         self.assertIsNone(plans.common_plan([p, None], "P"))
 
-    def test_continuation_uses_the_shortest_native_chunk(self):
-        short = plans.plan("P", [{"rid": "a", "context": 128, "tokens": 64}])
-        long = plans.plan("P", [{"rid": "a", "context": 128, "tokens": 128},
-                                {"rid": "b", "context": 0, "tokens": 8}])
-        self.assertEqual(plans.common_plan([long, short], "P", continuing="a")["rows"],
-                         [dict(short["rows"][0], limit_chunk=True)])
-        self.assertIsNone(plans.common_plan([long, short], "P", continuing="b"))
-
     def test_common_prefill_merges_host_materialization_state(self):
         host = plans.plan("P", [{"rid": "a", "context": 1024, "tokens": 256, "host_load": True}])
         device = plans.plan("P", [{"rid": "a", "context": 1024, "tokens": 256, "host_load": False}])
@@ -1032,6 +1236,7 @@ class PurePlanTests(unittest.TestCase):
     def test_disabled_registration_is_noop(self):
         with (
             mock.patch.dict(os.environ, {"ENABLE_KVCACHED": "0"}),
+            self.assertNoLogs(coord.LOG, "INFO"),
             mock.patch.object(coord, "_PATCHED", False),
         ):
             self.assertFalse(coord.patch_rank_coordination(None))

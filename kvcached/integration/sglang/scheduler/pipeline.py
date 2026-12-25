@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep the native PP output ring progressing across admission collectives."""
 
+import sys
 from collections import deque
 from datetime import timedelta
 from functools import wraps
@@ -31,10 +32,18 @@ def _sum_startup_group(group, value, phase, timeout):
 
 def scheduler_parallel(scheduler):
     parallel = getattr(scheduler, "ps", None)
-    if parallel is None and getattr(scheduler, "pp_group", None) is not None:
+    if parallel is not None:
+        return parallel
+    # Older schedulers own both sizes directly, even when they have a PP group.
+    if getattr(scheduler, "pp_group", None) is None or (
+            hasattr(scheduler, "tp_size") and hasattr(scheduler, "pp_size")):
+        return scheduler
+    try:
         from sglang.srt.runtime_context import get_parallel
+    except ImportError:
+        return scheduler
 
-        parallel = get_parallel()
+    parallel = get_parallel()
     return parallel if parallel is not None else scheduler
 
 
@@ -63,14 +72,15 @@ def select_rank_coordination(scheduler):
         return False
     from sglang.srt.configs.model_config import is_deepseek_v4
 
-    from kvcached.integration.sglang.dsa_pool import is_glm_dsa
+    from kvcached.integration.sglang.dsa_pool import resident_dsa_model_name
 
-    if is_glm_dsa(scheduler.model_config):
+    model = resident_dsa_model_name(scheduler.model_config)
+    if model:
         if ps.pp_size != 1:
-            return False  # Resident GLM DSA uses native storage with PP.
+            return False  # Resident DSA uses native storage with PP.
         allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
         local = getattr(allocator, "_kvcached_dsa_mla_backing", None) is not None
-        model, cache = "GLM DSA", "MLA"
+        cache = "MLA"
     elif is_deepseek_v4(scheduler.model_config.hf_config):
         local = managed_dsv4_allocator(scheduler) is not None
         model, cache = "DeepSeek-V4", "SWA"
@@ -102,6 +112,101 @@ def select_rank_coordination(scheduler):
             mode = f"native {cache}, native scheduling: {reason}"
         get_kvcached_logger().info("%s startup (TP=%d, PP=%d): %s", model, ps.tp_size, ps.pp_size, mode)
     return managed > 0
+
+
+def pipeline_capacity_blocker() -> str | None:
+    """First launch setting that keeps a pipeline off the capacity rank 0 decides.
+
+    The same on every rank and known before any pool is built, so the
+    allocator factory checks it too: a blocked pipeline keeps the elastic
+    allocator.
+    """
+    try:
+        from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel, get_spec
+
+        parallel = get_parallel()
+        dp_attention = (parallel.attn_dp_enabled if hasattr(parallel, "attn_dp_enabled")
+                        else parallel.enable_dp_attention)
+        if dp_attention:
+            return "DP attention is enabled"
+        if get_disagg().disaggregation_mode != "null":
+            return "disaggregated serving is enabled"
+        if get_spec().speculative_algorithm is not None:
+            return "speculative decoding is enabled"
+        if get_memory().enable_hierarchical_cache:
+            return "hierarchical caching is enabled"
+        from .pipeline_capacity import request_stream_blocker
+
+        return request_stream_blocker()
+    except Exception as exc:  # an unknown layout keeps the elastic allocator
+        return f"{type(exc).__name__}: {exc}"
+
+
+def _pipeline_capacity_blocker(scheduler) -> str | None:
+    """First reason this rank cannot take the capacity global rank 0 decides."""
+    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+
+    # The native allocator falls back to the elastic one for any pool it does
+    # not cover, so its presence covers the pool layout too.
+    if not isinstance(getattr(scheduler, "token_to_kv_pool_allocator", None),
+                      PipelineNativeAllocatorMixin):
+        return pipeline_capacity_blocker() or "the native paged allocator is not in use"
+    return None
+
+
+def _serves_native_allocator() -> bool:
+    # SGLang loads the platform module when it resolves kvcached's platform.
+    # Without it, import nothing: native startup stays untouched.
+    native_platform = sys.modules.get("kvcached.integration.sglang.native_platform")
+    return native_platform is not None and native_platform.serves_native_allocator()
+
+
+def select_pipeline_capacity(scheduler) -> bool:
+    """Whether every rank takes the capacity global rank 0 decides.
+
+    Only where every TP and PP rank runs the native allocator in the plain
+    PP loop. Every rank of a launch on
+    kvcached's platform votes, so the ranks agree on the mode itself. A
+    rank that runs the native allocator without that agreement refuses to
+    start: its stages would each report their own GPU's headroom.
+    """
+    parallel = scheduler_parallel(scheduler)
+    try:
+        reason = _pipeline_capacity_blocker(scheduler)
+    except Exception as exc:  # an unknown layout keeps SGLang's behaviour
+        reason = f"{type(exc).__name__}: {exc}"
+    votes = sum_pipeline_counts(scheduler, int(reason is None), phase="pipeline_capacity")
+    enabled = votes == parallel.tp_size * parallel.pp_size
+    if parallel.tp_rank == 0 and parallel.pp_rank == 0:
+        from kvcached.utils import get_kvcached_logger
+
+        if enabled:
+            mode = "global rank 0 decides the capacity"
+        else:
+            mode = f"the elastic allocator stays ({reason or 'a peer rank is not eligible'})"
+        get_kvcached_logger().info("Pipeline (TP=%d, PP=%d): %s", parallel.tp_size, parallel.pp_size, mode)
+    if not enabled and reason is None:
+        raise RuntimeError(
+            f"Pipeline rank pp{parallel.pp_rank}/tp{parallel.tp_rank} runs kvcached's native "
+            "allocator, but a peer rank cannot take the capacity global rank 0 decides")
+    return enabled
+
+
+def _start_native_pipeline(scheduler) -> None:
+    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+
+    from .pipeline_capacity import activate, prepare
+
+    allocator = scheduler.token_to_kv_pool_allocator
+    capacity = None
+    if isinstance(allocator, PipelineNativeAllocatorMixin):
+        # Before the vote, which is the barrier after which rank 0 can reach
+        # every rank's listener.
+        capacity = prepare(scheduler, allocator, scheduler_parallel(scheduler))
+    if select_pipeline_capacity(scheduler):
+        # The vote passed only where every rank runs the native allocator.
+        assert capacity is not None
+        activate(capacity)
 
 
 class PipelineProgress:
@@ -194,6 +299,8 @@ def patch_pipeline_progress(scheduler_class):
             set_pipeline_release_barrier(progress.fence_storage)
             progress.initialize_output_link()
             self._kvcached_pipeline_progress = progress
+        elif scheduler_parallel(self).pp_size > 1 and _serves_native_allocator():
+            _start_native_pipeline(self)
 
     @wraps(original_output)
     def output(self, *args, **kwargs):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-device startup smoke for the SGLang release with native QSA pools."""
 
+import importlib.metadata
 import importlib.util
 import inspect
 import os
@@ -17,6 +18,9 @@ import pytest
 
 @pytest.mark.parametrize(("version", "storage"), [
     ("1.0.0", "bf16"),
+    ("1.0.1", "bf16"),
+    ("1.0.1", "fp4"),
+    ("1.0.1", "fp4-empty"),
     ("0.5.24.dev1+gcd1dc28", "fp4"),
     ("0.5.24.dev1+gcd1dc28", "fp4-empty"),
 ])
@@ -43,6 +47,7 @@ def _start(storage):
     )
     from kvcached.integration.sglang.scheduler import pipeline
     # isort: split
+    import sglang
     from sglang.srt import runtime_context
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache import allocator
@@ -72,6 +77,10 @@ def _start(storage):
         for name, value in config.items():
             ctx.enter_context(patch.object(runtime_context, name, return_value=value))
         try:
+            widened_ring = sglang.__version__ == "1.0.1"
+            if widened_ring:
+                # This getter is bound when Scheduler imports disaggregation.mode.
+                ctx.enter_context(patch("sglang.srt.disaggregation.mode.get_disagg", return_value=config["get_disagg"]))
             quantization = {}
             dtype = torch.bfloat16
             if storage in ("fp4", "fp4-empty"):
@@ -87,8 +96,13 @@ def _start(storage):
                 full_attention_layer_ids=[] if storage == "fp4-empty" else [3, 7],
                 device="cuda:0", mamba_pool=NS(mem_usage=0.0),
                 qsa_index_kv_heads=1, qsa_index_head_dim=128, qsa_compress_ratio=4,
-                qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16, **quantization,
+                qsa_token_topk=2048, num_request_slots=8, qsa_indexer_dtype=torch.bfloat16,
+                **({"qsa_max_rows_per_request": 3} if widened_ring else {}), **quantization,
             )
+            ring_rows = 8 * (8 if widened_ring else 4)
+            assert pool.qsa_rope_position_buffer.shape == (ring_rows, 3)
+            assert all(t.shape[0] == ring_rows for t in pool.qsa_key_state_buffer_pool)
+            assert pool.qsa_compressed_capacity == (capacity + 64) // 4
             pages = allocator.PagedTokenToKVPoolAllocator(capacity, 64, dtype, "cuda:0", pool, False)
             if storage == "fp4-empty":
                 full = pool.full_kv_pool
@@ -172,18 +186,24 @@ def _check_mapped_fp4_page(pages, full, page):
         v = -k
         kb, vb = full.k_buffer[0], full.v_buffer[0]
         ks, vs = full.k_scale_buffer[0], full.v_scale_buffer[0]
-        if torch.cuda.get_device_capability() >= (8, 9):
+        native_fp8 = torch.cuda.get_device_capability() >= (8, 9)
+        if native_fp8:
             full.quant_method.quantize_and_store(kb, vb, ks, vs, loc, k, v)
         else:
-            # Turing cannot compile the writer's fp8e4nv conversion. Exercise
-            # the same mapped rows with packed +/-6 and the E4M3 encoding of 1.
+            # Packed +/-6 with distinct E4M3 scales also detects aliased planes.
             kb[row].fill_(0x77)
             vb[row].fill_(0xFF)
             ks[row].fill_(0x38)
-            vs[row].fill_(0x38)
+            vs[row].fill_(0x30)
+            v = v / 2
         for codes, scales, original in ((kb, ks, k), (vb, vs, v)):
-            restored = full.quant_method.dequantize_kv_tensor(codes[row:row + 1], scales[row:row + 1], 0, k.dtype)
-            torch.testing.assert_close(restored, original)
+            if not native_fp8 and importlib.metadata.version("sglang") == "1.0.1":
+                # Both 1.0.1 kernels use fp8e4nv. Check the mapped bytes on Turing.
+                assert torch.all(codes[row] == (0x77 if codes is kb else 0xFF))
+                assert torch.all(scales[row] == (0x38 if scales is ks else 0x30))
+            else:
+                restored = full.quant_method.dequantize_kv_tensor(codes[row:row + 1], scales[row:row + 1], 0, k.dtype)
+                torch.testing.assert_close(restored, original)
     finally:
         torch.cuda.synchronize()
         pages.kvcached_allocator.free([page])

@@ -55,6 +55,62 @@ def test_fp4_pool_rejects_unsupported_geometry_before_allocation(key_width, valu
         pool._create_quantized_buffers()
 
 
+def test_fp4_pool_rejects_changed_scale_geometry_before_allocation():
+    pool = qsa._fp4_qsa_pool(object, {})()
+    pool.head_dim = 256
+    pool.quant_method = SimpleNamespace(SCALE_BLOCK_SIZE=32)
+    with pytest.raises(qsa.KVCachedConfigError, match="one E4M3 scale per 16"):
+        pool._create_quantized_buffers()
+
+
+def test_fp4_qsa_layout_matches_native_recipe_on_cpu(monkeypatch):
+    recipes = pytest.importorskip("sglang.srt.layers.quantization.fp4_kv_cache_quant_method")
+    if not hasattr(recipes, "FP4E4M3Block16KVCacheMethod"):
+        pytest.skip("SGLang does not provide the Qwen4 FP4 KV recipe")
+    method = recipes.FP4E4M3Block16KVCacheMethod()
+    api = SimpleNamespace(create_kv_tensors=lambda size, *a, **kw: [torch.empty(size, dtype=torch.uint8)])
+    monkeypatch.setattr(sglang, "interfaces", api, raising=False)
+    monkeypatch.setattr(qsa, "PAGE_SIZE", 4096)
+
+    class CPUFullPool:
+        _packed_kv_width: int
+        store_dtype: torch.dtype
+        dq_k_buffer: torch.Tensor | None
+        dq_v_buffer: torch.Tensor | None
+        native_k_scale_buffer: torch.Tensor | None
+        native_v_scale_buffer: torch.Tensor | None
+        device = "cpu"
+        quant_method = method
+        head_dim = v_head_dim = 256
+        head_num = layer_num = 2
+        page_size, size = 64, 128
+
+        def _create_buffers_elastic(self):
+            def allocate():
+                return [torch.empty((self.size + self.page_size, self.head_num, self._packed_kv_width),
+                                    dtype=self.store_dtype) for _ in range(self.layer_num)]
+
+            self.k_buffer, self.v_buffer = allocate(), allocate()
+
+        def _check_quantized_buffer_access_requirements(self):
+            assert self.dq_k_buffer is self.dq_v_buffer is None
+            assert self.native_k_scale_buffer is self.native_v_scale_buffer is None
+
+    options = dict(qsa_compress_ratio=4, qsa_index_kv_heads=1, qsa_index_head_dim=128,
+                   qsa_indexer_dtype=torch.float8_e4m3fn)
+    pool = qsa._fp4_qsa_pool(CPUFullPool, options)()
+    pool._create_quantized_buffers()
+    rows = pool.size + pool.page_size
+    reference = method.create_buffers(rows, pool.head_num, pool.head_dim, pool.layer_num, pool.device)
+    for name in ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer"):
+        actual = getattr(pool, name)
+        assert [(x.shape, x.dtype, x.stride()) for x in actual] == [
+            (x.shape, x.dtype, x.stride()) for x in reference[name]
+        ]
+    assert pool._qsa_storage.flat.shape == (pool.layer_num, rows // 4 * 128)
+    assert pool._qsa_storage.flat.dtype == torch.float8_e4m3fn
+
+
 @pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
     manager = Mock()
@@ -199,7 +255,7 @@ def test_qsa_initializer_checks_pipeline_size_before_allocating(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.distributed.parallel_state", parallel)
     monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
     monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
-    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda *, qsa: False)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda: False)
 
     initialize = qsa.qsa_initializer(object)
     with pytest.raises(qsa.KVCachedConfigError, match="pipeline parallel size 1"):
@@ -217,7 +273,7 @@ def test_pipeline_rejects_lazy_mamba_tracking_before_allocation(monkeypatch):
     monkeypatch.setattr(sglang, "interfaces", SimpleNamespace(), raising=False)
     monkeypatch.setattr(qsa, "enable_kvcached", lambda: True)
     monkeypatch.setattr("kvcached.integration.sglang.rank_groups.pipeline_stages", lambda: 2)
-    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda *, qsa: True)
+    monkeypatch.setattr("kvcached.integration.sglang.scheduler.rank_coordination.installed", lambda: True)
     monkeypatch.setattr("kvcached.integration.sglang.scheduler.config.rank_coordination_fallback_reason", lambda: None)
     with pytest.raises(qsa.KVCachedConfigError, match="use --mamba-radix-cache-strategy extra_buffer"):
         qsa.qsa_initializer(object)(object(), device="cuda")

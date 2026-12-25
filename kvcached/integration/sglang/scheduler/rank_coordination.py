@@ -10,7 +10,6 @@ before model forward, rather than pretending a preview reserved physical KV.
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
 import os
 import sys
@@ -19,6 +18,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
 
+from .admission import admission_module, order_waiting
 from .prefill_transaction import (
     PrefillAllocationMiss,
     PrefillAllocationTransaction,
@@ -29,16 +29,17 @@ from .rank_plan import (
     batch_signature,
     common_funded_rows,
     common_plan,
-    matched_prefix_len,
+    prefix_length,
     preview,
     request_row,
     request_slot,
+    set_extend,
+    window_hit,
 )
 
 LOG = logging.getLogger(__name__)
 _ACTIVE: ContextVar[Any] = ContextVar("kvcached_rank_coordination", default=None)
 _PATCHED = False
-_QSA_ONLY = False
 
 
 def active():
@@ -108,7 +109,6 @@ class RankCoordinator:
         self.row_retry_cap = None
         self.prefill_retry_cap = None
         self.leading_row_reused = False
-        self.priority_result: Any = None
         self.prefill_attempt = None
         self.qsa_slots_pending = False
         self.row_reservation: Any = None
@@ -480,9 +480,7 @@ class RankCoordinator:
         decision, decision_error = (None, None)
         if self.rank == 0:
             try:
-                chunk = getattr(self.scheduler, "chunked_req", None)
-                selected = common_plan([s["p"] for s in states], "P",
-                                       continuing=str(chunk.rid) if chunk is not None else None)
+                selected = common_plan([s["p"] for s in states], "P")
                 if selected is not None and "funding" in states[0]:
                     rows = selected["rows"]
                     count = common_funded_rows(len(rows), [s["funding"] for s in states])
@@ -672,12 +670,21 @@ def _runtime(scheduler):
     return runtime
 
 
-def installed(*, qsa: bool = False) -> bool:
-    return _PATCHED and (qsa or not _QSA_ONLY)
+def installed() -> bool:
+    return _PATCHED
+
+
+def _skip_rank_coordination(reason: str) -> bool:
+    LOG.info(
+        "Skipping SGLang rank coordination (%s). "
+        "Multi-rank DeepSeek V4 and resident DSA keep native KV storage.",
+        reason,
+    )
+    return False
 
 
 def patch_rank_coordination(scheduler_module) -> bool:
-    global _PATCHED, _QSA_ONLY
+    global _PATCHED
     if _PATCHED:
         return True
     if not _enabled("ENABLE_KVCACHED"):
@@ -685,46 +692,119 @@ def patch_rank_coordination(scheduler_module) -> bool:
     try:
         from sglang.srt.constrained.grammar_manager import GrammarManager
         from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
-    except ImportError:
-        return False
+
+        policy = admission_module()
+        PrefillAdder, AddReqResult = policy.PrefillAdder, policy.AddReqResult
+        if hasattr(policy, "SchedulePolicy"):
+            planner = policy.SchedulePolicy
+        else:
+            from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+
+            planner = SchedulePlanner
+    except ImportError as exc:
+        return _skip_rank_coordination(f"scheduler import failed: {exc}")
 
     from .pipeline import patch_pipeline_progress, select_rank_coordination
 
     Scheduler = getattr(scheduler_module, "Scheduler", None)
     if Scheduler is None:
-        return False
+        return _skip_rank_coordination("missing Scheduler")
     hooks = (
         (Scheduler, ("get_next_batch_to_run", "get_new_batch_prefill",
                      "get_num_allocatable_reqs", "run_batch")),
         (PrefillAdder, ("add_one_req", "_select_prefill_admission",
                        "_commit_prefill_admission", "add_chunked_req")),
-        (SchedulePolicy, ("calc_priority",)),
+        (planner, ("calc_priority",)),
         (GrammarManager, ("get_ready_grammar_requests",)),
         (ScheduleBatch, ("check_decode_mem", "prepare_for_extend", "prepare_for_decode")),
     )
-    if not all(callable(getattr(owner, name, None))
-               for owner, names in hooks for name in names):
-        return False
-    budget_properties = {}
-    for name in ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens"):
-        prop = getattr(PrefillAdder, name, None)
-        if name == "rem_swa_tokens" and prop is None:
-            # New QSA adders charge windows through memory_budget. Preserve
-            # the native fallback for DSV4 and GLM on these schedulers.
-            from .config import supports_qsa
-
-            if supports_qsa() and callable(getattr(PrefillAdder, "_request_slot_reserve_for_req", None)):
-                continue
-        if not isinstance(prop, property) or prop.fget is None:
-            return False
-        budget_properties[name] = prop
+    for owner, names in hooks:
+        for name in names:
+            if not callable(getattr(owner, name, None)):
+                owner_name = getattr(owner, "__name__", type(owner).__name__)
+                return _skip_rank_coordination(f"missing method {owner_name}.{name}")
     original_init = Scheduler.__init__
 
     @functools.wraps(original_init)
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         self._kvcached_coordinate_ranks = select_rank_coordination(self)
+
+    original_next = Scheduler.get_next_batch_to_run
+    original_new = Scheduler.get_new_batch_prefill
+    native_add = PrefillAdder.add_one_req
+    original_add = native_add
+    original_select = PrefillAdder._select_prefill_admission
+    original_commit = PrefillAdder._commit_prefill_admission
+    original_chunk = PrefillAdder.add_chunked_req
+    original_sort = planner.calc_priority
+    original_grammar = GrammarManager.get_ready_grammar_requests
+    original_check = ScheduleBatch.check_decode_mem
+    original_slots = Scheduler.get_num_allocatable_reqs
+    original_run = Scheduler.run_batch
+
+    def empty_prefill(running_batch):
+        from sglang.srt.managers.scheduler import NextBatchPlan
+
+        return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+
+    def admission_shape(admission):
+        return {
+            name: getattr(admission, name)
+            for name in ("prefix_len", "extend_len", "max_new_tokens", "is_chunked", "replay_len", "chunk_limit", "branch_cut")
+            if hasattr(admission, name)
+        }
+
+    # Since 0.5.21 the adder delegates capacity checks to PrefillBudget.
+    # Coordinate the native verdict, not the individual (short-circuited)
+    # reads of its total, current and window pools.
+    separate_budget = not hasattr(PrefillAdder, "rem_swa_tokens")
+    if separate_budget:
+        try:
+            from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+        except ImportError:
+            return _skip_rank_coordination("missing PrefillAdder.rem_swa_tokens and PrefillBudget")
+        if not (
+            callable(getattr(PrefillAdder, "budget_state", None))
+            and all(callable(getattr(PrefillBudget, name, None)) for name in ("reserve", "check_prefill"))
+            and all(
+                isinstance(getattr(PrefillBudget, name, None), property)
+                for name in ("remaining_total", "remaining_current")
+            )
+            and any(
+                isinstance(getattr(PrefillBudget, name, None), property)
+                for name in ("remaining_swa", "remaining_window_tokens")
+            )
+        ):
+            return _skip_rank_coordination("unsupported PrefillBudget")
+        original_state = PrefillAdder.budget_state
+
+        @functools.wraps(original_state)
+        def budget_state(self):
+            runtime = _ACTIVE.get()
+            if runtime is None:
+                return original_state(self)
+            state, error = None, None
+            try:
+                state = original_state(self).name
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            decisions = runtime.exchange("budget.state", state, error=error)
+            if "NO_TOKEN" in decisions:
+                return AddReqResult.NO_TOKEN
+            if "OTHER" in decisions:
+                return AddReqResult.OTHER
+            return AddReqResult.CONTINUE
+
+        PrefillAdder.budget_state = budget_state
+
+    budget_properties = {}
+    budget_names = () if separate_budget else ("rem_total_tokens", "cur_rem_tokens", "rem_swa_tokens")
+    for name in budget_names:
+        prop = getattr(PrefillAdder, name, None)
+        if not isinstance(prop, property) or prop.fget is None:
+            return _skip_rank_coordination(f"missing readable property PrefillAdder.{name}")
+        budget_properties[name] = prop
 
     # On static storage the scheduler uses this imported predicate to choose
     # when a prefix hit acquires its Mamba copy-on-write slot. The QSA pools
@@ -772,32 +852,6 @@ def patch_rank_coordination(scheduler_module) -> bool:
             return validate_request(self, req)
 
         Scheduler._set_or_validate_priority = validate
-
-    original_next = Scheduler.get_next_batch_to_run
-    original_new = Scheduler.get_new_batch_prefill
-    native_add = PrefillAdder.add_one_req
-    original_add = native_add
-    original_select = PrefillAdder._select_prefill_admission
-    original_commit = PrefillAdder._commit_prefill_admission
-    original_chunk = PrefillAdder.add_chunked_req
-    original_sort = SchedulePolicy.calc_priority
-    sort_accepts_chunk = "chunked_req" in inspect.signature(original_sort).parameters
-    original_grammar = GrammarManager.get_ready_grammar_requests
-    original_check = ScheduleBatch.check_decode_mem
-    original_slots = Scheduler.get_num_allocatable_reqs
-    original_run = Scheduler.run_batch
-
-    def empty_prefill(running_batch):
-        from sglang.srt.managers.scheduler import NextBatchPlan
-
-        return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
-
-    def admission_shape(admission):
-        return {
-            name: getattr(admission, name)
-            for name in ("prefix_len", "extend_len", "max_new_tokens", "is_chunked", "replay_len", "chunk_limit")
-            if hasattr(admission, name)
-        }
 
     for name, prop in budget_properties.items():
 
@@ -884,11 +938,9 @@ def patch_rank_coordination(scheduler_module) -> bool:
     def sort(self, *args, **kwargs):
         runtime = _ACTIVE.get()
         if runtime is not None and runtime.priority_sorted:
-            # The ordered queue already contains the preview order. Keep any
-            # membership changes made by native health-check handling.
-            if hasattr(runtime.scheduler.waiting_queue, "reorder"):
-                return list(runtime.scheduler.waiting_queue)
-            return runtime.priority_result
+            # New schedulers reorder the queue using the returned iterable.
+            queue = runtime.scheduler.waiting_queue
+            return list(queue) if hasattr(queue, "reorder") else None
         return original_sort(self, *args, **kwargs)
 
     @functools.wraps(original_new)
@@ -937,18 +989,14 @@ def patch_rank_coordination(scheduler_module) -> bool:
                     },
                 )
                 if hasattr(queue, "reorder"):
-                    self._ack_waiting_health_checks()
-                    self.policy.poll_storage_prefetches(queue)
-                    bootstrap = self.disagg_prefill_bootstrap_queue
-                    queue.reorder(self.policy.calc_priority(
-                        queue, running_batch, processed_tokens=self.processed_tokens_counter,
-                        bootstrap_queue=bootstrap.queue if bootstrap is not None else [],
-                        **({"chunked_req": self.chunked_req} if sort_accepts_chunk else {}),
-                    ))
-                else:
-                    runtime.priority_result = self.policy.calc_priority(
-                        queue, running_batch, processed_tokens=self.processed_tokens_counter
-                    )
+                    if hasattr(self, "_ack_waiting_health_checks"):
+                        self._ack_waiting_health_checks()
+                    owner = getattr(self, "schedule_planner", None) or self.policy
+                    if hasattr(owner, "poll_storage_prefetches"):
+                        owner.poll_storage_prefetches(queue)
+                ordered = order_waiting(self, running_batch)
+                if hasattr(queue, "reorder"):
+                    queue.reorder(ordered)
                 runtime.priority_sorted = True
                 leading = self.chunked_req if self.chunked_req is not None else next(iter(queue), None)
                 limit = getattr(leading, "_kvcached_qsa_retry", None)
@@ -1108,10 +1156,10 @@ def patch_rank_coordination(scheduler_module) -> bool:
         local_input = {
             "rid": str(req.rid),
             "input": len(req.full_untruncated_fill_ids),
-            "context": matched_prefix_len(req) + int(req.host_hit_length),
-            "prefix": matched_prefix_len(req),
+            "context": prefix_length(req) + int(req.host_hit_length),
+            "prefix": prefix_length(req),
             "host": int(req.host_hit_length),
-            "swa_host": int(getattr(req, "swa_host_hit_length", 0)),
+            "swa_host": window_hit(req),
             "needs_load": bool(req.needs_host_load_back()),
             "max_new": req.sampling_params.max_new_tokens,
             "output": len(req.output_ids),
@@ -1171,11 +1219,12 @@ def patch_rank_coordination(scheduler_module) -> bool:
             loaded_count = 0
             if loaded is not None:
                 try:
-                    loaded_count = int(loaded[0]) if hasattr(req, "extend_end") else len(loaded[0])
+                    # Since 0.5.22 load-back returns a length instead of indices.
+                    loaded_count = loaded[0] if isinstance(loaded[0], int) else len(loaded[0])
                 except Exception as exc:
                     load_error = f"{type(exc).__name__}: {exc}"
                     ready = False
-            context = matched_prefix_len(req) + loaded_count
+            context = prefix_length(req) + loaded_count
             if not runtime.materialized(req, ready=ready, context=context, error=load_error):
                 return None
             return loaded
@@ -1186,10 +1235,19 @@ def patch_rank_coordination(scheduler_module) -> bool:
             budget.state_slots_fit = coordinated_slots_fit
         try:
             try:
-                if hasattr(self, "_mamba_gap_budget_for_req"):
-                    from kvcached.integration.sglang.patches import _sglang_prefill_token_charge
+                if not separate_budget and hasattr(self, "_mamba_gap_budget_for_req"):
+                    CLIP_MAX_NEW_TOKENS = policy.CLIP_MAX_NEW_TOKENS
 
-                    runtime.outer_required = _sglang_prefill_token_charge(self, req, self.page_size)
+                    runtime.outer_required = (
+                        len(req.full_untruncated_fill_ids)
+                        - prefix_length(req)
+                        + min(
+                            max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
+                            CLIP_MAX_NEW_TOKENS,
+                        )
+                        + self.page_size
+                        + self._mamba_gap_budget_for_req(req)
+                    )
                 result = original_add(self, req, *args, **kwargs)
             except _PrefillDeferred:
                 result = AddReqResult.OTHER
@@ -1283,13 +1341,13 @@ def patch_rank_coordination(scheduler_module) -> bool:
         if runtime is not None:
             materialization = runtime.admission_materialization
             if materialization is not None and materialization["required"]:
-                if not runtime.materialized(req, ready=True, context=matched_prefix_len(req)):
+                if not runtime.materialized(req, ready=True, context=prefix_length(req)):
                     raise _PrefillDeferred()
             runtime.agree(
                 "admission_commit",
                 {
                     "rid": str(req.rid),
-                    "prefix": matched_prefix_len(req),
+                    "prefix": prefix_length(req),
                     "shape": admission_shape(admission),
                 },
             )
@@ -1300,37 +1358,31 @@ def patch_rank_coordination(scheduler_module) -> bool:
         return result
 
     @functools.wraps(original_chunk)
-    def chunk(self, req):
+    def chunk(self, req, *args, **kwargs):
         runtime = _ACTIVE.get()
         if runtime is None:
-            return original_chunk(self, req)
+            return original_chunk(self, req, *args, **kwargs)
         runtime.agree(
             "chunk_input",
             {
                 "rid": str(req.rid),
-                "prefix": matched_prefix_len(req),
+                "prefix": prefix_length(req),
                 "input": len(req.full_untruncated_fill_ids),
                 "max_new": req.sampling_params.max_new_tokens,
             },
         )
-        if runtime.planned and runtime.row(req) is None:
-            if hasattr(req, "extend_end"):
-                req.extend_end = req.prefix_len
-            else:
-                req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices))
+        row = runtime.row(req) if runtime.planned else None
+        if runtime.planned and row is None:
+            set_extend(req, prefix_length(req), prefix_length(req))
+            if hasattr(self, "chunked_req_waits"):
+                self.chunked_req_waits = True
             return req
+        if row is not None and row.get("continuation"):
+            limit = self.chunked_req_limit
+            self.chunked_req_limit = row["tokens"] if limit is None else min(limit, row["tokens"])
         result, error = (None, None)
         try:
-            row = runtime.row(req) if runtime.planned else None
-            if row is not None and row.get("limit_chunk") and hasattr(req, "extend_end"):
-                old_limit = self.chunked_req_limit
-                try:
-                    self.chunked_req_limit = min(old_limit or row["tokens"], row["tokens"])
-                    result = original_chunk(self, req)
-                finally:
-                    self.chunked_req_limit = old_limit
-            else:
-                result = original_chunk(self, req)
+            result = original_chunk(self, req, *args, **kwargs)
         except RankConsensusError:
             raise
         except Exception as exc:
@@ -1339,8 +1391,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
             "chunk_result",
             {
                 "pending": result is not None,
-                "start": request_row(req, "P")["context"],
-                "tokens": request_row(req, "P")["tokens"],
+                "shape": request_row(req, "P") if req in self.can_run_list else None,
                 "admitted": [str(r.rid) for r in self.can_run_list],
             },
             error=error,
@@ -1503,11 +1554,11 @@ def patch_rank_coordination(scheduler_module) -> bool:
 
         return call
 
-    if hasattr(SchedulePolicy, "poll_storage_prefetches"):
-        SchedulePolicy.poll_storage_prefetches = once_before_priority(SchedulePolicy.poll_storage_prefetches)
+    if hasattr(planner, "poll_storage_prefetches"):
+        planner.poll_storage_prefetches = once_before_priority(planner.poll_storage_prefetches)
     if hasattr(Scheduler, "_ack_waiting_health_checks"):
         Scheduler._ack_waiting_health_checks = once_before_priority(Scheduler._ack_waiting_health_checks)
-    SchedulePolicy.calc_priority = sort
+    planner.calc_priority = sort
     GrammarManager.get_ready_grammar_requests = grammar
     ScheduleBatch.check_decode_mem = check
     ScheduleBatch.prepare_for_extend = wrap_prepare(
@@ -1519,6 +1570,5 @@ def patch_rank_coordination(scheduler_module) -> bool:
     Scheduler.run_batch = run
     patch_pipeline_progress(Scheduler)
     Scheduler.__init__ = initialize
-    _QSA_ONLY = "rem_swa_tokens" not in budget_properties
     _PATCHED = True
     return True
