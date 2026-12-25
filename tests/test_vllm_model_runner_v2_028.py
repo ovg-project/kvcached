@@ -240,11 +240,13 @@ def test_autopatch_routes_v2_versions_without_overlap(monkeypatch, version, expe
                for patch, range_spec in registered) == (version != "0.35.1")
 
 
-def test_worker_registration_uses_actual_tp_pp_and_device(monkeypatch):
+@pytest.mark.parametrize("pcp,rank,size", [(1, 1, 2), (2, 3, 4)])
+def test_worker_registration_uses_actual_ranks_and_device(monkeypatch, pcp, rank, size):
     parallel = ModuleType("vllm.distributed.parallel_state")
     setattr(parallel, "get_tensor_model_parallel_rank", lambda: 1)
     setattr(parallel, "get_tensor_model_parallel_world_size", lambda: 2)
     setattr(parallel, "get_pp_group", lambda: SimpleNamespace(rank_in_group=3))
+    setattr(parallel, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=1))
     monkeypatch.setitem(sys.modules, parallel.__name__, parallel)
     interfaces = ModuleType("kvcached.integration.vllm.interfaces")
     initialize = Mock()
@@ -255,11 +257,12 @@ def test_worker_registration_uses_actual_tp_pp_and_device(monkeypatch):
     monkeypatch.setattr(package, "interfaces", interfaces, raising=False)
     runner = SimpleNamespace(
         device="cuda:1", vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp),
             scheduler_config=SimpleNamespace(async_scheduling=True)),
     )
     v2._initialize_kvcached_worker(runner)
     initialize.assert_called_once_with(
-        tp_rank=1, world_size=2, pp_rank=3, is_worker=True,
+        tp_rank=rank, world_size=size, pp_rank=3, is_worker=True,
         device="cuda:1", async_sched=True,
     )
     initialize.reset_mock()

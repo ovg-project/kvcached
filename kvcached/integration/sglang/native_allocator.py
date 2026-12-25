@@ -10,7 +10,7 @@ and only frees read IDs back.
 
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from kvcached.integration.sglang.patches import (
     _SGLANG_BATCH_ALLOCATION,
@@ -24,26 +24,41 @@ from kvcached.integration.sglang.patches import (
 )
 from kvcached.utils import get_kvcached_logger
 
+if TYPE_CHECKING:
+    from kvcached.integration.sglang.scheduler.pipeline_capacity import PipelineCapacity
+
 logger = get_kvcached_logger()
 
 
-def native_backing_eligible(size: int, kvcache: Any, standalone_pool_cls: Optional[type],
-                            pipeline_stages: int) -> bool:
+def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tuple[type, ...],
+                            hybrid_linear_cls: Optional[type], pipeline: bool = False,
+                            pipeline_blocker: Optional[str] = None) -> bool:
     """Whether a paged allocator for ``kvcache`` can use native allocation.
 
-    Covers a standalone elastic MHA pool, on one GPU or under TP. SWA
-    sub-pools carry an allocation label, hybrid-linear and DSV4 allocators
-    receive composite pools, and HiSparse widens the logical size past the
-    pool's rows; all of them keep the elastic allocator. So does a pipeline:
-    its decode gate stays native, without the group verdict this allocator
-    relies on.
+    Covers an elastic MHA or MLA pool, standalone or as the attention side
+    of a hybrid linear-attention pool, on one GPU or under TP. A pipeline
+    takes MHA and MLA pools when it can take the capacity global rank 0
+    decides (``pipeline_blocker`` names why one cannot); that capacity
+    counts KV pages only, not Mamba state slots, so a hybrid pool in a
+    pipeline keeps the elastic allocator. A pool with zero attention layers
+    has no kvcached allocator. SWA sub-pools carry an allocation label, DSA,
+    DSV4 and QSA build their own pool classes, and HiSparse and DCP widen
+    the logical size past the pool's rows; all of them keep the elastic
+    allocator.
     """
-    return (standalone_pool_cls is not None
-            and type(kvcache) is standalone_pool_cls
-            and getattr(kvcache, "allocation_label", None) is None
+    if pipeline_blocker is not None:
+        return False
+    attention_pool = kvcache
+    if hybrid_linear_cls is not None and type(kvcache) is hybrid_linear_cls:
+        if pipeline:
+            return False
+        attention_pool = getattr(kvcache, "full_kv_pool", None)
+    return (type(attention_pool) in attention_pool_classes
+            and getattr(attention_pool, "allocation_label", None) is None
+            and getattr(attention_pool, "use_dsa", False) is False
             and getattr(kvcache, "kvcached_allocator", None) is not None
             and getattr(kvcache, "size", None) == size
-            and pipeline_stages == 1)
+            and getattr(attention_pool, "size", None) == size)
 
 
 def _page_ids_tensor(ids: List[int], device: Any) -> Any:
@@ -65,6 +80,8 @@ class NativeBackedPagedAllocatorMixin:
     Under TP the ranks must keep the same count on their lists, since
     ``available_size`` includes it. Whenever the ranks agree that a step
     misses, every rank empties its list back into kvcached.
+
+    A pipeline uses ``PipelineNativeAllocatorMixin`` below.
     """
 
     # Members supplied by SGLang's PagedTokenToKVPoolAllocator.
@@ -117,8 +134,18 @@ class NativeBackedPagedAllocatorMixin:
         _sglang_budget_move(manager, -len(ids))
         if supplied is not None:
             supplied.extend(ids)
-        super()._release_page_ids(_page_ids_tensor(ids, self.device))  # type: ignore[misc]
+        self._put_native_pages(ids)
         return True
+
+    def _put_native_pages(self, ids: List[int]) -> None:
+        """Put pages taken from kvcached on the native free list."""
+        super()._release_page_ids(_page_ids_tensor(ids, self.device))  # type: ignore[misc]
+
+    def _give_back(self, ids: List[int]) -> None:
+        """Return pages SGLang no longer holds to kvcached and its budget."""
+        if ids:
+            self.kvcached_allocator.free(ids)
+            _sglang_budget_move(self.kvcached_allocator, len(ids))
 
     def _return_native_pages(self) -> None:
         """Move every page on the native free list back to kvcached.
@@ -127,9 +154,7 @@ class NativeBackedPagedAllocatorMixin:
         """
         ids = self.free_pages.tolist()
         self.free_pages = self.free_pages.new_empty(0)
-        if ids:
-            self.kvcached_allocator.free(ids)
-            _sglang_budget_move(self.kvcached_allocator, len(ids))
+        self._give_back(ids)
 
     def _open_window_rollback(self) -> Optional[List[int]]:
         """Snapshot the native free list once per allocator and prefill batch."""
@@ -148,9 +173,7 @@ class NativeBackedPagedAllocatorMixin:
             # and newly supplied pages. Return both sets exactly once.
             self.free_pages = start
             self._return_native_pages()
-            if supplied:
-                self.kvcached_allocator.free(supplied)
-                _sglang_budget_move(self.kvcached_allocator, len(supplied))
+            self._give_back(supplied)
 
         _sglang_journal_undo(rollback)
         return supplied
@@ -225,10 +248,7 @@ class NativeBackedPagedAllocatorMixin:
     def _release_page_ids(self, *page_ids: Any) -> None:
         # Every native free path (free, free_page_ids, free_segment and
         # free_group_end) ends here. The tolist() is the one host sync.
-        released = [page for ids in page_ids for page in ids.tolist()]
-        if released:
-            self.kvcached_allocator.free(released)
-            _sglang_budget_move(self.kvcached_allocator, len(released))
+        self._give_back([page for ids in page_ids for page in ids.tolist()])
 
     def clear(self) -> None:
         super().clear()  # type: ignore[misc]
@@ -238,12 +258,93 @@ class NativeBackedPagedAllocatorMixin:
             self.kvcached_allocator.clear()
 
 
+class PipelineNativeAllocatorMixin(NativeBackedPagedAllocatorMixin):
+    """The native allocator of a pipeline stage.
+
+    Global rank 0 decides the capacity ``K`` every rank reports
+    (``scheduler/pipeline_capacity.py``). Until ``activate`` installs it,
+    this allocator behaves like the TP one.
+    After that it reports ``K - used`` and keeps freed pages on the native
+    list, so ``K`` stays backed and SGLang's own decode gate decides alike
+    on every rank, with no group verdict.
+    """
+
+    _kvcached_capacity: Optional["PipelineCapacity"] = None
+    # Pages taken from kvcached: in use by SGLang or on the native list.
+    held_pages: int = 0
+
+    def used_pages(self) -> int:
+        """Pages SGLang holds: the same on every rank at the same round."""
+        return self.held_pages - self._native_free_pages()
+
+    def available_size(self) -> int:
+        capacity = self._kvcached_capacity
+        if capacity is None:
+            return super().available_size()
+        return max(0, capacity.k - self.used_pages()) * self.page_size
+
+    def add_native_pages(self, ids: List[int]) -> None:
+        """Put pages a grow took from kvcached on the native free list."""
+        if ids:
+            self._put_native_pages(ids)
+
+    def _put_native_pages(self, ids: List[int]) -> None:
+        self.held_pages += len(ids)
+        super()._put_native_pages(ids)
+
+    def _give_back(self, ids: List[int]) -> None:
+        self.held_pages -= len(ids)
+        super()._give_back(ids)
+
+    def trim_native_pages(self, keep: int) -> int:
+        """Return free-list pages to kvcached until at most ``keep`` are held."""
+        excess = min(self.held_pages - keep, self._native_free_pages())
+        if excess <= 0:
+            return 0
+        ids = self.free_pages[-excess:].tolist()
+        self.free_pages = self.free_pages[:-excess]
+        self.held_pages -= excess
+        self.kvcached_allocator.free(ids)
+        return excess
+
+    def check_decode_capacity(self, *, num_tokens: int, tree_cache: Any,
+                              requests: Any = None, spec_algorithm: Any = None) -> bool:
+        if self._kvcached_capacity is None:
+            return super().check_decode_capacity(
+                num_tokens=num_tokens, tree_cache=tree_cache,
+                requests=requests, spec_algorithm=spec_algorithm)
+        # SGLang's own gate: K - used is the same on every rank, and backed.
+        return super(NativeBackedPagedAllocatorMixin, self).check_decode_capacity(  # type: ignore[misc,no-any-return]
+            num_tokens=num_tokens, tree_cache=tree_cache,
+            requests=requests, spec_algorithm=spec_algorithm)
+
+    def _release_page_ids(self, *page_ids: Any) -> None:
+        if self._kvcached_capacity is None:
+            super()._release_page_ids(*page_ids)
+            return
+        # Freed pages stay on the native list, so K stays backed.
+        super(NativeBackedPagedAllocatorMixin, self)._release_page_ids(*page_ids)  # type: ignore[misc]
+
+    def clear(self) -> None:
+        capacity = self._kvcached_capacity
+        if capacity is None:
+            super().clear()
+            self.held_pages = 0
+            return
+        # A grow on the listener thread must not see the pool half cleared.
+        with capacity.lock:
+            super().clear()
+            self.held_pages = 0
+            capacity.after_clear()
+
+
 def build_native_paged_allocator_cls(native_cls: type, fallback_cls: Callable[[], type],
-                                     eligible: Callable[[int, Any], bool]) -> type:
-    """Compose the mixin over SGLang's own paged allocator class."""
+                                     eligible: Callable[[int, Any], bool],
+                                     mixin: type = NativeBackedPagedAllocatorMixin) -> type:
+    """Compose ``mixin`` over SGLang's own paged allocator class."""
     return type(
         "KVCachedNativePagedTokenToKVPoolAllocator",
-        (NativeBackedPagedAllocatorMixin, native_cls),
+        (mixin, native_cls),
         {
             "__module__": __name__,
             "_fallback_cls": staticmethod(fallback_cls),

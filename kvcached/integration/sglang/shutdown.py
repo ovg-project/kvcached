@@ -90,12 +90,23 @@ def _run_data_parallel_controller_process(*args, **kwargs):
         bound.arguments["pipe_writer"], sockets, lock)
     # Each DP group receives readiness in its own thread. Observe only pipes
     # created by this controller module, never global multiprocessing.Pipe.
+    # All scheduler children need the same base, even when a later worker
+    # imports KVCached after the first one has created the SHM segment.
+    from kvcached import utils
+
+    previous = os.environ.get("KVCACHED_IPC_NAME")
     controller.mp = types.SimpleNamespace(**vars(original_mp))
     controller.mp.Pipe = pipe
     try:
+        if not previous:
+            os.environ["KVCACHED_IPC_NAME"] = utils.DEFAULT_IPC_NAME
         return original(*bound.args, **bound.kwargs)
     finally:
         controller.mp = original_mp
+        if previous is None:
+            os.environ.pop("KVCACHED_IPC_NAME", None)
+        elif not previous:
+            os.environ["KVCACHED_IPC_NAME"] = previous
 
 
 class _ShutdownOwner:

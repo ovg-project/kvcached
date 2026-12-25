@@ -36,7 +36,7 @@ def test_segment_name(monkeypatch, own_segment, group_id, suffix):
             pass
 
     monkeypatch.setattr(kv_cache_manager, "PageAllocator", FakePageAllocator)
-    monkeypatch.setattr(kv_cache_manager, "DEFAULT_IPC_NAME", "SGLANG")
+    monkeypatch.setattr(kv_cache_manager.utils, "DEFAULT_IPC_NAME", "SGLANG")
     monkeypatch.setattr(
         kv_cache_manager.threading, "Thread",
         lambda *args, **kwargs: types.SimpleNamespace(start=lambda: None))

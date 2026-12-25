@@ -19,6 +19,8 @@ def test_pipeline_startup_preserves_native_or_warms_return_edge(monkeypatch, man
     interfaces, _, torch_mock = _load_modules(monkeypatch)
     install = mock.Mock()
     monkeypatch.setattr(interfaces, "set_pipeline_release_barrier", install)
+    # Off kvcached's platform; a platform an earlier test resolved must not leak in.
+    monkeypatch.setattr(pipeline, "_serves_native_allocator", lambda: False)
 
     class Scheduler:
         _kvcached_coordinate_ranks = managed
@@ -43,6 +45,43 @@ def test_pipeline_startup_preserves_native_or_warms_return_edge(monkeypatch, man
         scheduler.pp_group.send_tensor_dict.assert_called_once_with({"warmup": torch_mock.empty.return_value}, dst=0)
     if managed and rank == 0:
         scheduler.pp_group.recv_tensor_dict.assert_called_once_with(src=2)
+
+
+@pytest.mark.parametrize("serves,votes", [(True, True), (True, False), (False, True)])
+def test_pipeline_startup_activates_the_decided_capacity(monkeypatch, serves, votes):
+    interfaces, _, _ = _load_modules(monkeypatch)
+    install = mock.Mock()
+    monkeypatch.setattr(interfaces, "set_pipeline_release_barrier", install)
+    monkeypatch.setattr(pipeline, "_serves_native_allocator", lambda: serves)
+    select = mock.Mock(return_value=votes)
+    monkeypatch.setattr(pipeline, "select_pipeline_capacity", select)
+    capacity = importlib.import_module(consensus.package.__name__ + ".pipeline_capacity")
+    activate = mock.Mock()
+    monkeypatch.setattr(capacity, "activate", activate)
+    monkeypatch.setattr(capacity, "prepare", mock.Mock())
+    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+
+    class Scheduler:
+        _kvcached_coordinate_ranks = False
+        ps = NS(tp_size=1, pp_size=2)
+        pp_group = mock.Mock(is_last_rank=False, is_first_rank=True, device="cuda")
+        token_to_kv_pool_allocator = mock.Mock(spec=PipelineNativeAllocatorMixin)
+
+        def init_pp_loop_state(self):
+            pass
+
+        def _pp_commit_send_output_work_and_preprocess_output_tensors(self):
+            pass
+
+    pipeline.patch_pipeline_progress(Scheduler)
+    scheduler = Scheduler()
+    scheduler.init_pp_loop_state()
+    assert select.call_count == int(serves)  # off kvcached's platform no rank votes
+    assert activate.call_count == int(serves and votes)
+    # No collective joins the stages each round, so no output ring is managed.
+    assert getattr(scheduler, "_kvcached_pipeline_progress", None) is None
+    scheduler.pp_group.recv_tensor_dict.assert_not_called()
+    install.assert_not_called()  # MHA pools keep their own release path
 
 
 def test_scheduler_fence_precedes_release_without_device_barrier(monkeypatch):

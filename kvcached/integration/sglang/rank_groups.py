@@ -7,7 +7,33 @@ the groups; only the values are rank-local.
 """
 
 import importlib
+import sys
+from contextvars import ContextVar
 from typing import Any, List, Optional, Sequence
+
+pool_runner: ContextVar[Optional[Any]] = ContextVar("sglang_pool_runner", default=None)
+
+
+def independent_replica() -> int:
+    """The scheduler replica owning this pool. Attention DP shares one namespace."""
+    runner = pool_runner.get()
+    if runner is None:  # Standalone allocator, even if SGLang is imported.
+        return 0
+    parallel = getattr(runner, "ps", None)  # 0.5.16 through 0.5.20
+    if parallel is None:
+        context = sys.modules.get("sglang.srt.runtime_context")
+        get_parallel = getattr(context, "get_parallel", None)
+        if get_parallel is not None:
+            parallel = get_parallel()
+    if parallel is not None and hasattr(parallel, "dp_rank"):
+        if parallel.dp_size > 1 and parallel.attn_dp_size == 1:
+            return int(parallel.dp_rank or 0)
+        return 0
+    # Earlier runners store the attention width in runner.dp_size.
+    args = getattr(runner, "server_args", None)
+    if args is not None and args.dp_size > 1 and not args.enable_dp_attention:
+        return int(runner.dp_rank or 0)
+    return 0
 
 
 def _parallel_state() -> Optional[Any]:

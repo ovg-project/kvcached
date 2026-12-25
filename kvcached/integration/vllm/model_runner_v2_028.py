@@ -17,18 +17,18 @@ VLLM_028_MRV2_RANGE = ">=0.28.0,<0.29.0.dev0"
 
 
 def _initialize_kvcached_worker(runner: Any) -> None:
-    from vllm.distributed.parallel_state import (
-        get_pp_group,
-        get_tensor_model_parallel_rank,
-        get_tensor_model_parallel_world_size,
-    )
+    from vllm.distributed.parallel_state import get_pp_group
 
     from kvcached.integration.vllm import interfaces as kvi
-    from kvcached.integration.vllm.patches import _should_enable_async_sched
+    from kvcached.integration.vllm.patches import (
+        _should_enable_async_sched,
+        stage_rank_and_size,
+    )
 
+    rank, size = stage_rank_and_size(runner.vllm_config.parallel_config)
     kvi.init_kvcached(
-        tp_rank=get_tensor_model_parallel_rank(),
-        world_size=get_tensor_model_parallel_world_size(),
+        tp_rank=rank,
+        world_size=size,
         pp_rank=get_pp_group().rank_in_group,
         is_worker=True,
         device=str(runner.device),
