@@ -215,3 +215,41 @@ def test_large_mamba_pool_does_not_enlarge_attention_pool(iface, falcon_mamba):
     assert keys[0].stride(0) == 8 * 128 * (4 if worker_layout else 1)
     _assert_manager_page(iface, 16, 2048, 2, 2, 2)
     assert iface.KVCacheManager.call_args.kwargs["contiguous_layout"] is worker_layout
+
+
+def test_per_layer_mamba_kda_shape_query(iface, falcon_mamba, monkeypatch):
+    from test_sglang_mamba_pool_compat import (
+        _apply_patch,
+        _install_fake_sglang_distributed,
+        _install_interfaces_module,
+        _make_memory_pool_module,
+    )
+
+    _install_fake_sglang_distributed(monkeypatch)
+    iface.init_kvcached = lambda **kwargs: None
+    _install_interfaces_module(monkeypatch, iface)
+    monkeypatch.setattr("kvcached.integration.sglang.patches._is_supported_gpu_device",
+                        lambda device: True)
+    module = _make_memory_pool_module()
+    _apply_patch(monkeypatch, module, "0.5.20")
+    size = 160 if iface._contiguous_layout else 8
+    with torch.device("meta"):
+        pool = module.ElasticMambaPool(
+            size=size, spec_state_size=0, cache_params=falcon_mamba["cache_params"],
+            mamba_layer_ids=list(range(24)), device="meta")
+    assert iface.create_kv_tensors.call_args.kwargs["per_layer"]
+    stack = pool.mamba_cache.conv[0]
+    transposed = stack.transpose(-1, -2)
+    assert transposed.shape == (24, size + 1, 3, 3584)
+    assert transposed[0].stride() == stack[0].transpose(-1, -2).stride()
+    assert not isinstance(transposed, torch.Tensor) and not hasattr(transposed, "dim")
+
+
+def test_kda_keeps_requested_layout_above_uint32(iface, falcon_mamba):
+    params = falcon_mamba["cache_params"]
+    params.is_kda = True
+    params.shape.conv = [(3, 18432)]
+    params.shape.temporal = (48, 128, 128)
+    with torch.device("meta"):
+        _, _, layout = iface.alloc_mamba_states(num_slots=161, **falcon_mamba)
+    assert layout["is_contiguous"] is iface._contiguous_layout

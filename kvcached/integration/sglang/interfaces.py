@@ -508,7 +508,7 @@ def alloc_mamba_states(
       ``MambaPool`` buffers.
 
     * Non-contiguous (``KVCACHED_CONTIGUOUS_LAYOUT=false``, or automatic when
-      contiguous conv-state slot offsets exceed ``uint32``): each layer
+      conv-state slot offsets exceed a kernel's ``uint32`` limit): each layer
       has its own VM reservation, so a single tensor that spans all
       layers is impossible.  ``conv_state`` is a ``List[List[Tensor]]``
       (outer = conv shape, inner = layer; each inner tensor has shape
@@ -595,8 +595,10 @@ def alloc_mamba_states(
 
     cell_size = _smallest_divisor_ge(page_size, raw_cell_size)
     per_layer = not _contiguous_layout
-    if any(math.prod(shape) for shape in conv_shapes) and not torch.version.hip:
-        # CUDA causal_conv1d indexes conv_state slots with uint32 offsets.
+    if (any(math.prod(shape) for shape in conv_shapes)
+            and not torch.version.hip
+            and not getattr(cache_params, "is_kda", False)):
+        # CUDA causal_conv1d uses uint32 offsets; KDA's Triton update uses int64.
         uint32_max = (1 << 32) - 1
         last_slot = num_slots - 1
         layer_conv_stride = cell_size // conv_dtype.itemsize

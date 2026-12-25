@@ -184,6 +184,15 @@ class MambaLayerStack:
     def __getitem__(self, layer: int) -> Any:
         return self._layers[layer]
 
+    def transpose(self, dim0: int, dim1: int) -> "MambaLayerStack":
+        axes = range(self.ndim)
+        dim0, dim1 = axes[dim0], axes[dim1]
+        if dim0 == 0 or dim1 == 0:
+            raise ValueError("Mamba layer axis cannot be transposed")
+        return MambaLayerStack([
+            layer.transpose(dim0 - 1, dim1 - 1) for layer in self._layers
+        ])
+
     def is_contiguous(self) -> bool:
         return False
 
