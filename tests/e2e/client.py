@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Generator, Optional
 
 BASE_PROMPTS = [
     "The capital of France is",
@@ -114,6 +114,18 @@ def _post(url: str, body: dict[str, Any], timeout: float) -> tuple[int, Any, flo
         return status, {"error": raw[:2000]}, time.time() - t0
 
 
+def _stream(url: str, body: dict[str, Any], timeout: float) -> Generator[str, None, None]:
+    """POST and yield the payload of each server-sent event. Closing the
+    generator drops the connection, which the engines take as the client
+    cancelling the request."""
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        for line in r:
+            if line.startswith(b"data:"):
+                yield line[5:].strip().decode()
+
+
 class EngineClient:
     """Common interface; subclasses speak each server's API."""
 
@@ -140,6 +152,36 @@ class EngineClient:
 
     def generate(self, prompt: str, max_tokens: int, ignore_eos: bool = False) -> Result:
         raise NotImplementedError
+
+    def stream_request(self, prompt: str, max_tokens: int) -> tuple[str, dict[str, Any]]:
+        """Path and body of a streamed greedy request that ignores EOS."""
+        raise NotImplementedError
+
+    def cancel_while_decoding(self, prompt: str, max_tokens: int, decoding: Callable[[], None],
+                              cancel: threading.Event) -> str:
+        """Stream a request and drop its connection at the first output after
+        cancel is set. decoding() is called once: at the first output, or when
+        the request ends without one. Return "cancelled", or how the request
+        ended before that."""
+        path, body = self.stream_request(prompt, max_tokens)
+        events = _stream(self.base + path, body, self.timeout)
+        outputs = 0
+        try:
+            for event in events:
+                if event == "[DONE]":
+                    return "finished"
+                outputs += 1
+                if outputs == 1:
+                    decoding()
+                elif cancel.is_set():
+                    return "cancelled"
+            return "closed by the server"
+        except Exception as e:  # connection refused, HTTP error, timeout, reset
+            return f"{type(e).__name__}: {e}"
+        finally:
+            events.close()
+            if not outputs:
+                decoding()
 
     def reset_prefix_cache(self) -> bool:
         raise NotImplementedError
@@ -174,6 +216,11 @@ class VLLMClient(EngineClient):
         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
         return Result(status, ch.get("token_ids"), ch.get("text"), usage.get("prompt_tokens"),
                       cached, dt)
+
+    def stream_request(self, prompt: str, max_tokens: int) -> tuple[str, dict[str, Any]]:
+        return "/v1/completions", {"model": "e2e", "prompt": prompt, "temperature": 0,
+                                   "max_tokens": max_tokens, "seed": 0, "ignore_eos": True,
+                                   "stream": True}
 
     def reset_prefix_cache(self) -> bool:
         # Needs VLLM_SERVER_DEV_MODE=1 on the server.
@@ -215,6 +262,10 @@ class SGLangClient(EngineClient):
                     self._spec_decode[name] = self._spec_decode.get(name, 0) + int(mi[key])
         return Result(status, j.get("output_ids"), j.get("text"), mi.get("prompt_tokens"),
                       mi.get("cached_tokens"), dt)
+
+    def stream_request(self, prompt: str, max_tokens: int) -> tuple[str, dict[str, Any]]:
+        return "/generate", {"text": prompt, "stream": True, "sampling_params": {
+            "temperature": 0, "max_new_tokens": max_tokens, "ignore_eos": True}}
 
     def spec_decode_counters(self) -> dict[str, int]:
         with self._spec_decode_lock:

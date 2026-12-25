@@ -656,6 +656,8 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
     for engine, info in engines.items():
         info.update(env=dict(ENGINES[engine].env),
                     server=shlex.join(server_argv(engine, "MODEL", (), port)))
+    limits = [s for s in setups if s.get("kind") == "limit"]
+    spec_limit = any("spec_decode" in s for s in limits)
     setup = {
         "profile": profile, "kvcached_sha": sha, "gpus": gpu_info(gpus), "engines": engines,
         "stop_signal": os.environ.get("E2E_STOP_SIGNAL", "INT"),
@@ -666,8 +668,9 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
         "cases": [s for s in setups if s.get("kind") not in ("elastic", "limit", "priority")],
         "elastic": [s for s in setups if s.get("kind") == "elastic"],
         "elastic_workload": elastic.WORKLOAD, "elastic_checks": elastic.CHECKS,
-        "limit": [s for s in setups if s.get("kind") == "limit"],
-        "limit_workload": limit.WORKLOAD, "limit_checks": limit.CHECKS,
+        "limit": limits,
+        "limit_workload": limit.WORKLOAD + (limit.SPEC_DECODE_WORKLOAD if spec_limit else ()),
+        "limit_checks": {**limit.CHECKS, **(limit.SPEC_DECODE_CHECKS if spec_limit else {})},
         "priority": [s for s in setups if s.get("kind") == "priority"],
         "priority_workload": priority.WORKLOAD, "priority_checks": priority.CHECKS,
     }

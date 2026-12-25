@@ -339,14 +339,19 @@ class PriorityPair:
 class LimitTest:
     """One kvcached server whose memory limit is lowered while its prefix
     cache holds most of its KV memory (e2e/limit.py). The limit is set on the
-    server's first segment, so the model needs a single KV cache group.
+    server's first segment, so the model needs a single KV cache group. With
+    spec_decode, a key of SPEC_DECODE, the server drafts tokens that way, and
+    the limit is also lowered while it decodes and the client cancels requests
+    (#773); a model that drafts with a KV pool of its own is a second group.
     """
     engine: str
     model: str
+    spec_decode: Optional[str] = None
 
     @property
     def name(self) -> str:
-        return f"limit-{self.engine}-{self.model}"
+        return (f"limit-{self.engine}-{self.model}"
+                + (f"-{self.spec_decode}" if self.spec_decode else ""))
 
 
 @dataclass(frozen=True)
@@ -379,7 +384,8 @@ PROFILES = {
     # pages are half the size of the target's, and kvcached's non-contiguous
     # pools need one page size there, so that group runs contiguous only. So
     # does the hybrid model with its MTP head on SGLang: kvcached's Mamba pool
-    # refuses speculative decoding in the non-contiguous layout.
+    # refuses speculative decoding in the non-contiguous layout. The limit
+    # tests draft from n-grams, which needs no KV pool besides the target's.
     "spec_decode": Profile(groups=(
         Group("vllm", "qwen15b", spec_decode="ngram"),
         Group("vllm", "qwen15b", layouts=("c1",), spec_decode="draft"),
@@ -388,7 +394,9 @@ PROFILES = {
         Group("sglang", "qwen3_17b", spec_decode="eagle3"),
         Group("vllm", "qwen35_4b", spec_decode="mtp"),
         Group("sglang", "qwen35_4b", layouts=("c1",), spec_decode="mtp"),
-        Group("sglang", "qwen3_17b", spec_decode="eagle3_tree"))),
+        Group("sglang", "qwen3_17b", spec_decode="eagle3_tree")),
+        limit=(LimitTest("vllm", "qwen15b", spec_decode="ngram"),
+               LimitTest("sglang", "qwen15b", spec_decode="ngram"))),
     # On pull requests, by /ci run.
     "basic": Profile(
         groups=groups(("vllm", "sglang"), ("qwen05b", "qwen35_4b", "gemma4e2b")),

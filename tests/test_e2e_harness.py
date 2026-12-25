@@ -135,6 +135,53 @@ def test_sglang_spec_decode_counters(monkeypatch):
     assert client.spec_decode_counters() == {"drafts": 6, "draft_tokens": 18, "accepted_tokens": 7}
 
 
+def test_limit_tests_with_speculative_decoding():
+    assert [t.name for t in PROFILES["spec_decode"].limit] == [
+        "limit-vllm-qwen15b-ngram", "limit-sglang-qwen15b-ngram"]
+    # A limit test without it is named as before.
+    assert [t.name for t in PROFILES["basic"].limit] == [
+        "limit-vllm-qwen05b", "limit-sglang-qwen05b"]
+
+
+def test_a_streamed_request_is_cancelled_by_dropping_its_connection():
+    import http.server
+    import threading
+
+    dropped = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for _ in range(body["max_tokens"]):
+                    self.wfile.write(b'data: {"text": "x"}\n\n')
+                    time.sleep(0.005)
+                self.wfile.write(b"data: [DONE]\n\n")
+            except OSError:
+                dropped.set()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = cl.VLLMClient("127.0.0.1", server.server_address[1])
+    cancel = threading.Event()
+    try:
+        # Never told to cancel, the request runs to its end.
+        assert client.cancel_while_decoding("p", 3, lambda: None, cancel) == "finished"
+        assert not dropped.is_set()
+        # Cancelled at the output after its first: the server finds the connection gone.
+        assert client.cancel_while_decoding("p", 10_000, cancel.set, cancel) == "cancelled"
+        assert dropped.wait(10)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_elastic_pair_with_a_tp_server():
     from e2e.matrix import ElasticPair
 
