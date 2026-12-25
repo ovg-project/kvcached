@@ -102,6 +102,9 @@ SUMMARY_FILE="${SUMMARY_FILE:-${LOG_DIR}/summary.jsonl}"
 # reached from die() outside that function.
 CURRENT_RUN_LABEL=""
 CURRENT_ENABLE_KVCACHED=""
+# Set by note_kv_capacity_wait() before a server's startup failure is reported.
+FAIL_CONTEXT=""
+FAIL_ERROR=""
 
 if command -v nvidia-smi >/dev/null 2>&1; then
   GPU_COUNT="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')"
@@ -169,6 +172,7 @@ write_summary() {
   SUMMARY_FILE="${SUMMARY_FILE}" \
   SUMMARY_STATUS="${status}" \
   SUMMARY_REASON="${reason}" \
+  SUMMARY_CONTEXT="${FAIL_CONTEXT}" \
   RUN_LABEL="${CURRENT_RUN_LABEL:-unknown}" \
   MODEL="${MODEL}" \
   CLIENT_ENDPOINT="${CLIENT_ENDPOINT}" \
@@ -190,6 +194,7 @@ with open(os.environ["SUMMARY_FILE"], "a", encoding="utf-8") as f:
     f.write(json.dumps({
         "status": os.environ["SUMMARY_STATUS"],
         "reason": os.environ["SUMMARY_REASON"],
+        "context": os.environ["SUMMARY_CONTEXT"],
         "mode": os.environ["RUN_LABEL"],
         "model": os.environ["MODEL"],
         "client_endpoint": os.environ["CLIENT_ENDPOINT"],
@@ -209,6 +214,7 @@ PY
 
 die() {
   printf '[nixl-smoke][FAIL] %s\n' "$*" >&2
+  [[ -z "${FAIL_CONTEXT}" ]] || printf '[nixl-smoke][FAIL] context: %s\n' "${FAIL_CONTEXT}" >&2
   write_summary FAIL "$*"
   dump_runtime_state
   if [[ -f "${PREFILL_LOG}" ]]; then
@@ -248,6 +254,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# kvcached backs KV pages only with free memory above its margin
+# (KVCACHED_GPU_UTILIZATION). When that is not enough, a kvcached server either
+# fails at startup, while it creates its KV tensors, with a capacity_exhausted
+# error, or creates them and then waits for capacity to back its first KV page
+# without becoming ready. wait_for_server() names the first as the cause.
+#
+# The wait is context for a failure, not its cause: capacity can come back and
+# a later error still end the server. When the last capacity line in a server's
+# log is the wait, which kvcached repeats every 10 seconds, and not the
+# reservation that ends it, this sets FAIL_CONTEXT, which die() reports apart
+# from the reason, and FAIL_ERROR, the first error logged after that wait.
+note_kv_capacity_wait() {
+  local last
+  last="$(grep -a -n -E "Waiting for physical KV capacity|Reserved null block after waiting for physical KV capacity" "$1" 2>/dev/null | tail -n 1)" || true
+  [[ "${last}" == *"Waiting for physical KV capacity"* ]] || return 0
+  FAIL_CONTEXT="kvcached was waiting for GPU memory it may use for its KV cache; if the log shows no later error, free memory on the GPU and rerun"
+  FAIL_ERROR="$(tail -n "+$((${last%%:*} + 1))" "$1" | grep -a -m 1 -o -E "[A-Za-z_.]+(Error|Exception): .*")" || true
+}
+
 wait_for_server() {
   local port="$1"
   local name="$2"
@@ -260,10 +285,15 @@ wait_for_server() {
       if grep -F "registers or exports GPU memory" "${log_file}" >/dev/null 2>&1; then
         die "${name}: kvcached refused a connector that registers GPU KV memory; run with KV_BUFFER_DEVICE=cpu"
       fi
-      die "${name} process exited before becoming ready"
+      if grep -F "capacity_exhausted: no headroom for KV zero page" "${log_file}" >/dev/null 2>&1; then
+        die "${name}: kvcached found no GPU memory it may use for its KV cache (capacity_exhausted); free memory on the GPU and rerun"
+      fi
+      note_kv_capacity_wait "${log_file}"
+      die "${name} process exited before becoming ready${FAIL_ERROR:+: ${FAIL_ERROR}}"
     fi
     if [[ "${SECONDS}" -gt "${deadline}" ]]; then
-      die "Timed out waiting for ${name}; log: ${log_file}"
+      note_kv_capacity_wait "${log_file}"
+      die "Timed out waiting for ${name}${FAIL_ERROR:+: ${FAIL_ERROR}}; log: ${log_file}"
     fi
     sleep 2
   done
@@ -939,4 +969,7 @@ main() {
   log "PASS"
 }
 
-main "$@"
+# Not when sourced, so that a test can call one function.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
