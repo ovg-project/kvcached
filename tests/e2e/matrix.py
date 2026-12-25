@@ -165,13 +165,15 @@ FP8_KV = {"vllm": ("--kv-cache-dtype", "fp8"), "sglang": ("--kv-cache-dtype", "f
 # Speculative decoding (#773), each way of drafting as each engine takes it.
 # "ngram" copies its drafts from earlier text; "draft" runs a second,
 # smaller model; "eagle3" runs a one-layer head that reads the target's hidden
-# states. DRAFT_MODEL names the second model. vLLM takes one
+# states; "mtp" runs the multi-token prediction head the model's own
+# checkpoint ships. DRAFT_MODEL names the second model. vLLM takes one
 # --speculative-config; SGLang takes flags, here with its own defaults spelled
 # out, so that setup.json records what ran.
 SPEC_DECODE: dict[str, dict[str, Any]] = {
     "ngram": {"method": "ngram", "num_speculative_tokens": 5,
               "prompt_lookup_max": 5, "prompt_lookup_min": 2},
     "draft": {"method": "draft_model", "num_speculative_tokens": 5},
+    "mtp": {"method": "mtp", "num_speculative_tokens": 3},
 }
 SGLANG_SPEC_DECODE = {
     "ngram": ("--speculative-algorithm", "NGRAM", "--speculative-num-steps", "1",
@@ -186,6 +188,10 @@ SGLANG_SPEC_DECODE = {
     "eagle3": ("--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "3",
                "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
                "--json-model-override-args", '{"tie_word_embeddings": false}'),
+    # SGLang's name for a model's own MTP head, which it loads from a draft
+    # path: the target's.
+    "mtp": ("--speculative-algorithm", "NEXTN", "--speculative-num-steps", "3",
+            "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4"),
 }
 DRAFT_MODEL = {"draft": "qwen05b", "eagle3": "qwen3_17b_eagle3"}
 
@@ -238,6 +244,8 @@ class Case:
         draft = MODELS[self.draft].hf_id if self.draft else None
         if self.engine == "sglang":
             args = SGLANG_SPEC_DECODE[self.spec_decode]
+            if self.spec_decode == "mtp":
+                draft = MODELS[self.model].hf_id
             return args + (("--speculative-draft-model-path", draft) if draft else ())
         config = dict(SPEC_DECODE[self.spec_decode])
         if draft:
@@ -361,13 +369,17 @@ PROFILES = {
     "hopper": Profile(groups=(Group("vllm", "qwen38_27b", layouts=("c1",)),)),
     # Speculative decoding (#773), run by hand. On vLLM the draft model's KV
     # pages are half the size of the target's, and kvcached's non-contiguous
-    # pools need one page size there, so that group runs contiguous only.
+    # pools need one page size there, so that group runs contiguous only. So
+    # does the hybrid model with its MTP head on SGLang: kvcached's Mamba pool
+    # refuses speculative decoding in the non-contiguous layout.
     "spec_decode": Profile(groups=(
         Group("vllm", "qwen15b", spec_decode="ngram"),
         Group("vllm", "qwen15b", layouts=("c1",), spec_decode="draft"),
         Group("sglang", "qwen15b", spec_decode="ngram"),
         Group("sglang", "qwen15b", spec_decode="draft"),
-        Group("sglang", "qwen3_17b", spec_decode="eagle3"))),
+        Group("sglang", "qwen3_17b", spec_decode="eagle3"),
+        Group("vllm", "qwen35_4b", spec_decode="mtp"),
+        Group("sglang", "qwen35_4b", layouts=("c1",), spec_decode="mtp"))),
     # On pull requests, by /ci run.
     "basic": Profile(
         groups=groups(("vllm", "sglang"), ("qwen05b", "qwen35_4b", "gemma4e2b")),

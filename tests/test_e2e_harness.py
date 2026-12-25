@@ -76,10 +76,14 @@ def test_speculative_decoding_cases():
         "sglang-qwen15b-kv_c1-ngram", "sglang-qwen15b-kv_c0-ngram", "sglang-qwen15b-native-ngram",
         "sglang-qwen15b-kv_c1-draft", "sglang-qwen15b-kv_c0-draft", "sglang-qwen15b-native-draft",
         "sglang-qwen3_17b-kv_c1-eagle3", "sglang-qwen3_17b-kv_c0-eagle3",
-        "sglang-qwen3_17b-native-eagle3"]
-    # The model that drafts is fetched with the group's own.
+        "sglang-qwen3_17b-native-eagle3",
+        "vllm-qwen35_4b-kv_c1-mtp", "vllm-qwen35_4b-kv_c0-mtp", "vllm-qwen35_4b-native-mtp",
+        "sglang-qwen35_4b-kv_c1-mtp", "sglang-qwen35_4b-native-mtp"]
+    # The model that drafts is fetched with the group's own. An MTP head is
+    # part of its model.
     assert [g.models for g in profile.groups] == [
-        *[("qwen15b",), ("qwen15b", "qwen05b")] * 2, ("qwen3_17b", "qwen3_17b_eagle3")]
+        *[("qwen15b",), ("qwen15b", "qwen05b")] * 2, ("qwen3_17b", "qwen3_17b_eagle3"),
+        *[("qwen35_4b",)] * 2]
     flag, config = profile.groups[1].cases()[0].args()[-2:]
     assert flag == "--speculative-config" and json.loads(config) == {
         "method": "draft_model", "num_speculative_tokens": 5,
@@ -95,6 +99,14 @@ def test_speculative_decoding_cases():
         "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
         "--json-model-override-args", '{"tie_word_embeddings": false}',
         "--speculative-draft-model-path", "AngelSlim/Qwen3-1.7B_eagle3")
+    # vLLM finds a model's own MTP head in the target, and SGLang is pointed
+    # at the target once more.
+    vllm_mtp, sglang_mtp = (g.cases()[0] for g in profile.groups[5:7])
+    assert json.loads(vllm_mtp.args()[-1]) == {"method": "mtp", "num_speculative_tokens": 3}
+    assert sglang_mtp.args()[-10:] == (
+        "--speculative-algorithm", "NEXTN", "--speculative-num-steps", "3",
+        "--speculative-eagle-topk", "1", "--speculative-num-draft-tokens", "4",
+        "--speculative-draft-model-path", "Qwen/Qwen3.5-4B")
     # A case without speculative decoding is started as before.
     for engine in ("vllm", "sglang"):
         assert Case(engine, "qwen15b", "c1").args() == MODELS["qwen15b"].args[engine]
