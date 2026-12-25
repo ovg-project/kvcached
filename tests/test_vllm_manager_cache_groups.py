@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("vllm")
-if importlib.metadata.version("vllm").split("+")[0] not in ("0.35.0rc0", "0.35.0", "0.36.0rc1", "0.36.0"):
+if importlib.metadata.version("vllm").split("+")[0] not in ("0.35.0rc0", "0.35.0", "0.36.0"):
     pytest.skip("requires vLLM 0.35–0.36 manager-owned groups", allow_module_level=True)
 
 import torch

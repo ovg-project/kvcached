@@ -418,7 +418,7 @@ def _reshape_mamba_contiguous(
 # All supported versions. Autopatch leaves any other vLLM unpatched, so raise
 # the upper bound when a new release is supported. "<X.dev0" also keeps out
 # pre-release builds of X.
-_MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0", "0.36.0rc1", "0.36.0")
+_MANAGER_GROUP_RELEASES = ("0.35.0rc0", "0.35.0", "0.36.0")
 _SUPPORTED_CEILING = " || ".join(("<0.35.0.dev0", *_MANAGER_GROUP_RELEASES))
 VLLM_ALL_RANGE = f">=0.20.0,{_SUPPORTED_CEILING}"
 VLLM_DENSE_DSA_RANGE = ">=0.20.0,<0.29.0.dev0"

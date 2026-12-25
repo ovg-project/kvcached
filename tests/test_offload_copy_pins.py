@@ -419,7 +419,7 @@ def _config(connector="OffloadingConnector", tp=1, pp=1, v2=True, nested=None,
 
 @pytest.mark.parametrize("version", [
     "0.29.0", "0.30.0", "0.31.0", "0.32.0", "0.33.0", "0.34.0", "0.35.0", "0.35.0+cu130",
-    "0.36.0rc1", "0.36.0",
+    "0.36.0", "0.36.0+cu132",
 ])
 @pytest.mark.parametrize("tp,pp", [(1, 1), (2, 1), (3, 1), (5, 1), (8, 1),
                                   (1, 2), (1, 3), (3, 2), (2, 3)])
@@ -436,6 +436,8 @@ def test_offloading_is_allowed_where_copies_are_pinned(version, tp, pp):
     ("0.28.0", _config()),
     ("0.36.1", _config()),
     ("0.36.0rc0", _config()),
+    ("0.36.0rc1", _config()),
+    ("0.36.0rc1+cu132", _config()),
     ("0.35.1", _config()),
     ("0.35.0rc0", _config()),
     ("0.30.0.post1.dev1", _config()),

@@ -33,7 +33,7 @@ from kvcached.utils import KVCachedConfigError, get_kvcached_logger
 logger = get_kvcached_logger()
 
 OFFLOADING_CONNECTOR = "OffloadingConnector"
-SUPPORTED_RANGE = "stable,>=0.29.0,<0.35.0 || 0.35.0 || 0.36.0rc1 || 0.36.0"
+SUPPORTED_RANGE = "stable,>=0.29.0,<0.35.0 || 0.35.0 || 0.36.0"
 
 
 def _connector_names(kv_transfer_config: Any) -> list[str]:
@@ -64,7 +64,7 @@ def check_offloading_config(vllm_config: Any, version: str | None) -> None:
     if "SimpleCPUOffloadConnector" in names:
         raise KVCachedConfigError(
             "kvcached cannot pin transfers made by SimpleCPUOffloadConnector; "
-            "disable KV offloading, or use OffloadingConnector on vLLM 0.29-0.36 (stable or 0.36.0rc1) "
+            "disable KV offloading, or use OffloadingConnector on vLLM 0.29-0.36 (stable) "
             "with VLLM_USE_SIMPLE_KV_OFFLOAD=0"
         )
     if OFFLOADING_CONNECTOR not in names:
@@ -90,7 +90,7 @@ def check_offloading_config(vllm_config: Any, version: str | None) -> None:
     ):
         raise KVCachedConfigError(
             "kvcached supports vLLM CPU KV offloading (OffloadingConnector, "
-            "--kv-offloading-size) only as the sole connector on vLLM 0.29-0.36 (stable or 0.36.0rc1) "
+            "--kv-offloading-size) only as the sole connector on vLLM 0.29-0.36 (stable) "
             "with Model Runner V2, positive TP/PP, DP=1 and no context "
             "parallelism, on one node (mp executor for TP*PP>1); "
             "remove --kv-offloading-size or disable kvcached"

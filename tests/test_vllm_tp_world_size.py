@@ -264,7 +264,7 @@ class FakeElasticBlockPool:
     ("0.35.0", 2, 2, "full", True),
     ("0.35.0", 2, 2, "missing", False),
     ("0.35.0", 2, 2, "special", False),
-    ("0.36.0rc1", 2, 2, "full", True),
+    ("0.36.0", 2, 2, "full", True),
     ("0.36.0", 2, 2, "special", False),
     ("0.36.0", 2, 2, "state", True),
     ("0.36.0", 2, 2, "different_order", False),
