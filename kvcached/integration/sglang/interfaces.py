@@ -595,9 +595,10 @@ def alloc_mamba_states(
 
     cell_size = _smallest_divisor_ge(page_size, raw_cell_size)
     per_layer = not _contiguous_layout
+    is_kda = getattr(cache_params, "is_kda", type(cache_params).__name__ == "KimiLinearCacheParams")
     if (any(math.prod(shape) for shape in conv_shapes)
             and not torch.version.hip
-            and not getattr(cache_params, "is_kda", False)):
+            and not is_kda):
         # CUDA causal_conv1d uses uint32 offsets; KDA's Triton update uses int64.
         uint32_max = (1 << 32) - 1
         last_slot = num_slots - 1

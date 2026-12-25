@@ -217,7 +217,7 @@ def test_large_mamba_pool_does_not_enlarge_attention_pool(iface, falcon_mamba):
     assert iface.KVCacheManager.call_args.kwargs["contiguous_layout"] is worker_layout
 
 
-def test_per_layer_mamba_kda_shape_query(iface, falcon_mamba, monkeypatch):
+def _mamba_module(iface, monkeypatch, version):
     from test_sglang_mamba_pool_compat import (
         _apply_patch,
         _install_fake_sglang_distributed,
@@ -231,7 +231,12 @@ def test_per_layer_mamba_kda_shape_query(iface, falcon_mamba, monkeypatch):
     monkeypatch.setattr("kvcached.integration.sglang.patches._is_supported_gpu_device",
                         lambda device: True)
     module = _make_memory_pool_module()
-    _apply_patch(monkeypatch, module, "0.5.20")
+    _apply_patch(monkeypatch, module, version)
+    return module
+
+
+def test_per_layer_mamba_kda_shape_query(iface, falcon_mamba, monkeypatch):
+    module = _mamba_module(iface, monkeypatch, "0.5.20")
     size = 160 if iface._contiguous_layout else 8
     with torch.device("meta"):
         pool = module.ElasticMambaPool(
@@ -245,11 +250,33 @@ def test_per_layer_mamba_kda_shape_query(iface, falcon_mamba, monkeypatch):
     assert not isinstance(transposed, torch.Tensor) and not hasattr(transposed, "dim")
 
 
-def test_kda_keeps_requested_layout_above_uint32(iface, falcon_mamba):
+@pytest.mark.parametrize("iface", [True], indirect=True)
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.14"])
+@pytest.mark.parametrize("size", [102, 103, 160])
+def test_legacy_kda_speculative_pool(iface, falcon_mamba, monkeypatch, version, size):
+    class KimiLinearCacheParams(types.SimpleNamespace):
+        pass
+
+    params = KimiLinearCacheParams(
+        shape=types.SimpleNamespace(conv=[(3, 18432)], temporal=(48, 128, 128)),
+        dtype=falcon_mamba["cache_params"].dtype)
+    module = _mamba_module(iface, monkeypatch, version)
+    module.ElasticMambaPool.SpeculativeState = mock.Mock()
+    module.ElasticMambaPool.SpeculativeState.return_value.mem_usage_bytes.return_value = 0
+    with torch.device("meta"):
+        pool = module.ElasticMambaPool(
+            size=size, spec_state_size=1, cache_params=params, speculative_num_draft_tokens=12,
+            mamba_layer_ids=list(range(20)), device="meta")
+    assert pool._kvcached_layout["cell_size"] == 4 * MIB
+    assert not iface.create_kv_tensors.call_args.kwargs["per_layer"]
+
+
+@pytest.mark.parametrize("is_kda", [True, False])
+def test_mamba_layout_with_explicit_kda_flag(iface, falcon_mamba, is_kda):
     params = falcon_mamba["cache_params"]
-    params.is_kda = True
+    params.is_kda = is_kda
     params.shape.conv = [(3, 18432)]
     params.shape.temporal = (48, 128, 128)
     with torch.device("meta"):
         _, _, layout = iface.alloc_mamba_states(num_slots=161, **falcon_mamba)
-    assert layout["is_contiguous"] is iface._contiguous_layout
+    assert layout["is_contiguous"] is (iface._contiguous_layout and is_kda)
