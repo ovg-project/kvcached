@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Native hash semantics in vLLM 0.26 through 0.35, and 0.30–0.35 event support.
+"""Native hash semantics in vLLM 0.26 through 0.36, and 0.30–0.36 event support.
 
 Run this file separately in that image: older tests install process-wide vLLM
 stubs, which cannot validate inherited metadata methods.
@@ -52,10 +52,10 @@ def native_pool_factory(monkeypatch):
     try:
         installed_version = distribution_version("vllm")
     except PackageNotFoundError:
-        pytest.skip("Native metadata checks require vLLM 0.26 through 0.35")
-    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.")
+        pytest.skip("Native metadata checks require vLLM 0.26 through 0.36")
+    supported_versions = ("0.26.", "0.27.", "0.28.", "0.29.", "0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.", "0.36.")
     if not installed_version.startswith(supported_versions):
-        pytest.skip("Native metadata checks target vLLM 0.26 through 0.35")
+        pytest.skip("Native metadata checks target vLLM 0.26 through 0.36")
     vllm = importlib.import_module("vllm")
     version = getattr(vllm, "__version__", "")
     if not isinstance(version, str) or not version.startswith(supported_versions):
@@ -74,8 +74,8 @@ def native_pool_factory(monkeypatch):
 
     def make(size=8, cache_cap=-1, enable_caching=True, events=False, num_hash_lookahead_tokens=0,
              geometry=None, native_lifetimes=False):
-        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.")):
-            pytest.skip("Elastic KV event checks target vLLM 0.30–0.35")
+        if events and not installed_version.startswith(("0.30.", "0.31.", "0.32.", "0.33.", "0.34.", "0.35.", "0.36.")):
+            pytest.skip("Elastic KV event checks target vLLM 0.30–0.36")
         physical = PhysicalPool(size)
         setattr(interface, "get_kv_cache_manager", lambda *args, **kwargs: physical)
         setattr(interface, "_create_cache_manager", lambda *args: physical)
@@ -753,3 +753,16 @@ def test_native_mamba_copy_rolls_back_when_attention_runs_out(native_pool_factor
     pool.free_blocks([src, dst])
     assert pool.get_cached_block(b"b", [0]) == [dst]
     assert pool.reset_prefix_cache() and not memory.allocated
+
+
+def test_same_step_cache_visibility(native_pool_factory):
+    pool, _ = native_pool_factory()
+    if not hasattr(pool, "is_block_unmaterialized"):
+        pytest.skip("per-block materialization tracking requires 0.36")
+    fresh, committed = pool.get_new_blocks(2)
+    cache_full(pool, fresh)
+    pool.cache_full_blocks(request(), [committed], 0, 1, 16, 1, materialized=True)
+    assert pool.is_block_unmaterialized(fresh)
+    assert not pool.is_block_unmaterialized(committed)
+    pool.new_step_starts()
+    assert not pool.is_block_unmaterialized(fresh)

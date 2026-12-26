@@ -264,6 +264,11 @@ class FakeElasticBlockPool:
     ("0.35.0", 2, 2, "full", True),
     ("0.35.0", 2, 2, "missing", False),
     ("0.35.0", 2, 2, "special", False),
+    ("0.36.0", 2, 2, "full", True),
+    ("0.36.0", 2, 2, "special", False),
+    ("0.36.0", 2, 2, "state", True),
+    ("0.36.0", 2, 2, "different_order", False),
+    ("0.36.0", 2, 2, "different_tokens", False),
     ("0.34.0", 1, 2, "different_tokens", False),
     ("0.34.0", 1, 1, "state", True),
     ("0.34.0", 2, 2, "window", True),
@@ -293,14 +298,15 @@ def test_native_pool_requires_all_worker_plans(monkeypatch, vllm_modules, versio
     monkeypatch.setattr(adapter, "native_block_plan", lambda groups: (
         tuple((classes[g.kind], g.size) for g in groups) if all(g.kind in classes for g in groups) else ()
     ))
-    monkeypatch.setattr(adapter, "cache_geometry", lambda cfg: cfg.geometry)
+    monkeypatch.setattr(adapter, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(adapter, "cache_geometry", lambda cfg: getattr(cfg, "_kvcached_geometry", None) or cfg.geometry)
 
     def worker(pools):
         groups = [ns(kind="full", size=16, prefix_cacheable=True)]
         if peer in ("window", "state", "different_order", "different_size", "custom"):
             groups.append(ns(kind="window" if peer == "window" else "state", size=16, prefix_cacheable=True))
         for group in groups:
-            if version == "0.35.0":
+            if version.startswith(("0.35.", "0.36.")):
                 group.manager_config = object()
             else:
                 group.kv_cache_spec = object()
@@ -328,14 +334,23 @@ def test_native_pool_requires_all_worker_plans(monkeypatch, vllm_modules, versio
     if peer == "collapsed":
         plans[0].kv_cache_groups[0].kind = "other"
     engine = ns(EngineCore=type("EngineCore", (), {}), generate_scheduler_kv_cache_config=scheduler_config)
+    if version.startswith("0.36."):
+        engine = ns(EngineCore=engine.EngineCore, plan_kv_cache=lambda *_: (
+            ns(kv_cache_groups=plans[0].kv_cache_groups, num_blocks=16, kv_cache_tensors=[]), plans))
     engine_patch = patches.EngineCorePatch()
     engine_patch.detected_version = version
     assert engine_patch.patch_engine_init(engine)
+
+    def schedule():
+        if version.startswith("0.36."):
+            return engine.plan_kv_cache(ns(), [], [], [])[0]
+        return engine.generate_scheduler_kv_cache_config(plans)
+
     if peer == "different_tokens":
         with pytest.raises(patches.KVCachedConfigError, match="different physical pages"):
-            engine.generate_scheduler_kv_cache_config(plans)
+            schedule()
         return
-    config = engine.generate_scheduler_kv_cache_config(plans)
+    config = schedule()
 
     class Coordinator:
         def __init__(self):
