@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Real single-GPU controls; these do not validate TP/PP engine execution."""
+"""Real single-device controls; these do not validate TP/PP engine execution."""
 import gc
+import os
 import threading
 import time
 from typing import Any
@@ -9,14 +10,20 @@ from typing import Any
 import pytest
 
 torch = pytest.importorskip("torch")
-if not torch.cuda.is_available():
-    pytest.skip("CUDA required", allow_module_level=True)
+if os.getenv("KVCACHED_RUN_ASCEND_TESTS") == "1":
+    pytest.importorskip("torch_npu")
+    if not os.getenv("ASCEND_RT_VISIBLE_DEVICES") or not torch.npu.is_available():
+        pytest.skip("Select an idle Ascend device", allow_module_level=True)
+    DEVICE = "npu:0"
+else:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required", allow_module_level=True)
+    DEVICE = "cuda:0"
 
 from kvcached import _C, control, vmm_ops as vmm  # noqa: E402
 from kvcached.kv_cache_manager import KVCacheManager  # noqa: E402
 from kvcached.runtime_control import RuntimeControl  # noqa: E402
 
-DEVICE = "cuda:0"
 PAGE = 2 * 1024 * 1024
 
 @pytest.fixture(params=[False, True], ids=["split", "contiguous"])
