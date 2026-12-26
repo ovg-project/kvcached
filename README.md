@@ -131,6 +131,10 @@ Details can be found in [benchmarks/bench_latency_benefit](https://github.com/ov
 
 ## Installation
 
+The optional [Ascend VMM backend](docs/ascend-vmm.md) supports source builds for
+local NPU memory management. See the separate build and validation instructions
+before using an Ascend device.
+
 ### Prerequisites
 
 - Python (tested with 3.10 - 3.14)

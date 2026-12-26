@@ -175,6 +175,10 @@ private:
   reject_if_map_overlaps_locked_(const std::vector<offset_t> &offsets) const;
 
   // GPU VMM util functions.
+  [[nodiscard]] gpu_vmm::PoolDeviceGuard bind_pool_device_() const {
+    return gpu_vmm::PoolDeviceGuard(is_accelerator_device(dev_) ? dev_.index()
+                                                                : -1);
+  }
   void init_gpu_();
 
   // Multiton: one allocator per group_id.
@@ -210,6 +214,7 @@ private:
   // For contiguous layout: single tensor containing all layers
   std::unique_ptr<FTensor> contiguous_kv_tensor_;
   std::shared_ptr<Page> zero_page_;
+  torch::headeronly::ScalarType kv_dtype_{};
   std::optional<PendingUnmapTransaction> pending_unmap_;
   std::vector<RetainedMapping> failed_unmap_retained_;
   std::unordered_map<std::string, UnmapTransactionOutcome>

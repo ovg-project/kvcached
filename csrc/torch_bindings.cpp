@@ -48,6 +48,10 @@ namespace kvcached {
 
 void init_kvcached(std::string dev_str, int64_t page_size,
                    bool contiguous_layout, std::string instance_name) {
+  // Reject invalid input before replacing the live pool or casting to size_t.
+  if (page_size < 0 || page_size % (2 * 1024 * 1024))
+    throw std::invalid_argument(
+        "KV page size must be zero or a positive multiple of 2 MiB");
   FTensorAllocator::init(dev_str, static_cast<size_t>(page_size),
                          contiguous_layout, instance_name);
 }
@@ -58,6 +62,8 @@ std::vector<torch::stable::Tensor>
 create_kv_tensors(int64_t size, int64_t dtype_size, std::string dev_str,
                   int64_t num_layers, int64_t num_kv_buffers, int64_t group_id,
                   bool unified_pool, int64_t page_size, bool per_layer) {
+  if (size <= 0)
+    throw std::invalid_argument("KV tensor size must be positive");
   if (page_size < 0) {
     throw std::invalid_argument("KV page size must not be negative");
   }

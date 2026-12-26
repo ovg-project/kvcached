@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from kvcached import runtime_reservations
+from kvcached.device import current_device_string, get_device_module
 from kvcached.kv_cache_manager import KVCacheManager
 from kvcached.kv_geometry import PAGE_GRANULARITY
 from kvcached.observability import (
@@ -50,6 +51,7 @@ _world_size: int = 1
 _pp_rank: int = 0
 _contiguous_layout: bool = CONTIGUOUS_LAYOUT
 _is_worker: bool = False
+_startup_cleanup_pending = False
 # Geometry of the KV cache tensors created by alloc_kv_cache() in this
 # process, keyed by group_id: the per-layer capacity actually reserved
 # (num_blocks, ftensor_bytes_per_layer) and the num_layers / num_kv_buffers
@@ -88,19 +90,22 @@ def init_kvcached(
     async_sched: bool = False,
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _world_size, _async_sched, _pp_rank, _is_worker
+    global _startup_cleanup_pending
+    if _startup_cleanup_pending:
+        raise RuntimeError("Retry shutdown_kvcached() to complete listener cleanup before initialization")
     if _kvcached_initialized:
         # EngineCore call init_kvcached(is_worker=False) first. When TP=1 GPUModelRunner
         # then calls init_kvcached(is_worker=True) in the same process; without this branch
         # the early return would leave _is_worker False, so KVCacheManager would try Unix IPC
         # (broadcast_kv_tensors_created) and fail with ENOENT on the socket path.
         if is_worker and not _is_worker:
-            _is_worker = True
             listener_device = _kvcached_device or device
             start_worker_listener_thread(
                 tp_rank,
                 pp_rank,
                 device_index=resolve_gpu_device_index(listener_device),
             )
+            _is_worker = True
         if async_sched and not _async_sched:
             _async_sched = True
             logger.info("kvcached async scheduler enabled")
@@ -109,7 +114,7 @@ def init_kvcached(
         return
 
     if device is None:
-        device = f"cuda:{torch.cuda.current_device()}"
+        device = current_device_string()
     device = normalize_gpu_device(device)
 
     _init_kvcached_impl(device, PAGE_SIZE, _contiguous_layout)
@@ -118,7 +123,6 @@ def init_kvcached(
     _world_size = world_size
     _pp_rank = pp_rank
     _async_sched = async_sched
-    _is_worker = is_worker
 
     if _async_sched:
         logger.info("kvcached async scheduler enabled")
@@ -126,17 +130,26 @@ def init_kvcached(
     if is_worker:
         # start the listener thread for kv cache management regardless of TP size
         # because the vLLM EngineCore might need to reach this worker if PP > 1
-        start_worker_listener_thread(
-            tp_rank,
-            pp_rank,
-            device_index=resolve_gpu_device_index(device),
-        )
+        try:
+            start_worker_listener_thread(
+                tp_rank,
+                pp_rank,
+                device_index=resolve_gpu_device_index(device),
+            )
+        except BaseException:
+            # This call owns the new pool. A failed promotion above must
+            # instead keep the pre-existing scheduler and its pool intact.
+            _startup_cleanup_pending = True
+            shutdown_kvcached()
+            raise
+        _is_worker = True
 
 
 def shutdown_kvcached() -> bool:
     """Release KV resources, or return False if an active listener or an
     unstopped pool needs a retry."""
     global _kvcached_initialized, _kvcached_device, _async_sched, _is_worker
+    global _startup_cleanup_pending
     _created_kv_tensor_capacity.clear()
     if not _kvcached_initialized:
         clear_registered_kv_cache_pools(integration="vllm")
@@ -168,6 +181,7 @@ def shutdown_kvcached() -> bool:
     _kvcached_device = None
     _async_sched = False
     _is_worker = False
+    _startup_cleanup_pending = False
     return True
 
 
@@ -774,11 +788,13 @@ def alloc_kv_cache(
     physical_block_bytes = block_mem_bytes * (num_k_or_v if unified_pool else 1)
     page_size = get_page_size_for_block(physical_block_bytes, PAGE_SIZE)
 
-    assert torch.cuda.is_available(), "GPU backend is not available via torch.cuda."
     device = normalize_gpu_device(device)
+    accelerator = get_device_module(device)
+    if not accelerator.is_available():
+        raise RuntimeError(f"Accelerator backend unavailable for {device}")
 
     # --- Compute per-layer memory budget and number of blocks ---
-    gpu_mem_bytes = torch.cuda.get_device_properties(device).total_memory
+    gpu_mem_bytes = accelerator.get_device_properties(device).total_memory
     gpu_mem_bytes_per_layer_k_or_v = gpu_mem_bytes // num_layers // num_k_or_v
     # Round down to 2 * page_size for MLA backend.
     # The get_v_base_offset() requires the ftensor size (which equals

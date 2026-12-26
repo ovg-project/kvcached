@@ -10,10 +10,12 @@ import stat
 import threading
 import uuid
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 from kvcached import vmm_ops
+from kvcached.device import get_device_module
 from kvcached.errors import MapQuarantinedError, StateConsistencyError
 from kvcached.utils import (
     get_tp_socket_dir,
@@ -40,10 +42,9 @@ def _map_to_kv_tensors_with_result(offsets: list[int], group_id: int) -> tuple[b
 
 
 def _sync_before_unmap() -> None:
-    import torch
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    accelerator = get_device_module()
+    if accelerator.is_available():
+        accelerator.synchronize()
 
 
 # Socket directory for tensor parallel (TP) worker communication:
@@ -201,14 +202,14 @@ def recv_msg(sock: socket.socket) -> Message:
 
 
 def resolve_gpu_device_index(device: Optional[str]) -> int:
-    """Resolve an integration device string to the CUDA runtime device index."""
+    """Resolve an integration device string to the runtime device index."""
     import torch
 
     if device is not None:
         device_index = torch.device(normalize_gpu_device(device)).index
         if device_index is not None:
             return int(device_index)
-    return int(torch.cuda.current_device())
+    return int(get_device_module().current_device())
 
 
 # How long stop() waits for the listener thread to finish in-flight work.
@@ -428,9 +429,8 @@ def start_worker_listener_thread(
 
     ``pp_rank`` selects a PP-stage-specific socket directory so concurrent
     stages do not bind the same path. When ``device_index`` is provided, the
-    listener restores that CUDA device inside the new thread before executing
-    CUDA-backed map or unmap operations because CUDA's current device is
-    thread-local.
+    listener selects that device in its own thread. A binding error is
+    reported to the caller before startup returns.
 
     The listener is registered so that stop_worker_listener_threads() (called
     from the integrations' shutdown paths and at interpreter exit) can unlink
@@ -482,13 +482,19 @@ def _start_worker_listener_thread(
     server_sock.listen()
     listener = _WorkerListener(rank, pp_rank, root_dir, socket_dir, socket_path,
                                server_sock)
+    device_ready: Optional[Future[None]] = Future() if device_index is not None else None
 
     def listen_loop():
-        if device_index is not None:
-            import torch
-
-            # CUDA's current device is thread-local, so restore the worker device.
-            torch.cuda.set_device(device_index)
+        if device_ready is not None:
+            # Accelerator contexts are thread-local; restore the worker device.
+            try:
+                get_device_module().set_device(device_index)
+            except BaseException as exc:
+                device_ready.set_exception(exc)
+                return
+            device_ready.set_result(None)
+            if listener.stop_event.is_set():
+                return
         print(f"Worker {rank} IPC listener started at {socket_path}")
         while True:
             try:
@@ -606,13 +612,24 @@ def _start_worker_listener_thread(
             finally:
                 listener.untrack_conn(conn)
 
-    t = threading.Thread(target=listen_loop, daemon=True)
-    listener.thread = t
-    t.start()
+    # Publish under the lifecycle lock. A timed-out startup must remain
+    # reachable for shutdown until its thread has actually drained.
     _listeners[key] = listener
     if not _atexit_registered:
         atexit.register(stop_worker_listener_threads)
         _atexit_registered = True
+    try:
+        t = threading.Thread(target=listen_loop, daemon=True)
+        t.start()
+        # stop() must not join a thread whose start failed. The socket is
+        # already bound, so that failure needs the same cleanup as a bad device.
+        listener.thread = t
+        if device_ready is not None:
+            device_ready.result(timeout=IPC_TIMEOUT_S if IPC_TIMEOUT_S > 0 else None)
+    except BaseException:
+        if listener.stop():
+            del _listeners[key]
+        raise
 
 
 # How long one worker-IPC exchange may take before it is treated as a failure.
