@@ -130,6 +130,16 @@ For fast SGLang swapping, launch each model with `--enable-memory-saver` and
 still reload weights from disk. CPU backup uses host RAM roughly proportional
 to model weights. Keep CUDA IPC weight caching disabled for sleeping models.
 
+With the SGLang integration enabled, the controller records the instance ID
+returned by a successful release. A request, explicit wake, or model health
+check uses `/model_info` to identify the instance at the same address. Only
+a different instance is probed on the configured health path (default
+`/health`), which may generate a token. If that check returns HTTP 200 with
+the same replacement ID, the controller clears the old sleep without resuming
+memory or reloading weights. A failed check or missing ID keeps the sleep
+record for a later retry. Engines that omit the ID on release keep the
+original wake path.
+
 When using `SleepManager` directly, match the engine's actual configuration:
 
 ```python
