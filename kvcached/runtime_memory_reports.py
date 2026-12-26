@@ -70,17 +70,22 @@ def _read(path: Path) -> dict[str, Any]:
     return {}
 
 
-def _process_start(pid: int) -> int | None:
-    """Linux start ticks (field 22); the parenthesized name can contain spaces and ')'.
-
-    Liveness requires readable Linux /proc data; unavailable identity means stale.
-    """
+def _read_process_start(pid: int) -> int | None:
+    """Linux start ticks (field 22), or None for a missing or exited process."""
     try:
+        # The parenthesized name can contain spaces and ')'.
         fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
         if fields[0] not in (b"Z", b"X"):
             return int(fields[19])
-    except (OSError, ValueError, IndexError):
+    except (FileNotFoundError, ProcessLookupError):
         pass
+    return None
+
+
+def _process_start(pid: int) -> int | None:
+    # Unreadable identity means stale for discovery, but cannot authorize deletion.
+    with suppress(OSError, ValueError, IndexError):
+        return _read_process_start(pid)
     return None
 
 
@@ -115,28 +120,38 @@ class Manifest:
 
     def publish(self) -> None:
         _write(self._path(), asdict(self))
-        # Retire predecessors now so they cannot resurface after this launch exits.
-        launches = (m for m in _manifests() if m.ipc_name == self.ipc_name)
-        for old in sorted(launches, key=lambda m: m._order)[:-1]:
-            old.cleanup()
+        # Independent launchers in one process group can share a default IPC name.
+        for old in _manifests():
+            if old.ipc_name == self.ipc_name and old._order < self._order:
+                with suppress(OSError, ValueError, IndexError):
+                    start = _read_process_start(old.pid)
+                    if start is None or (old.pid_start is not None and start != old.pid_start):
+                        old.cleanup()
 
     @property
     def _order(self) -> tuple[float, str]:
         return self.created_at, self.generation
 
+    @property
+    def _live(self) -> bool:
+        return self.pid_start is not None and _process_start(self.pid) == self.pid_start
+
     def publish_worker(self, member: dict[str, Any], pci_bdf: str | None,
                        reservations: Iterable[RuntimeReservationSnapshot]) -> None:
+        """A worker BDF identifies one device only. Never attach it to mixed-device rows."""
         if pci_bdf is not None and not isinstance(pci_bdf, str):
             raise ValueError("pci_bdf must be a string or None")
         manifest = self._path()
         if not manifest.exists():
             return
         pid = os.getpid()
+        rows = [snapshot.to_dict() for snapshot in reservations]
+        if len({row["device"] for row in rows}) > 1:
+            pci_bdf = None
         _write(self._path(member), dict(
             **member, schema_version=SCHEMA_VERSION, ipc_name=self.ipc_name,
             generation=self.generation, pci_bdf=pci_bdf, pid=pid,
-            pid_start=_process_start(pid), published_at=time.monotonic(),
-            reservations=[snapshot.to_dict() for snapshot in reservations]))
+            pid_start=_process_start(pid), published_at=time.monotonic(), reservations=rows))
         # Retirement can race the atomic replacement of a worker's file.
         if not manifest.exists():
             self.cleanup(member)
@@ -179,28 +194,30 @@ def _valid_manifest(data: dict[str, Any]) -> bool:
             == len({(item["tp_rank"], item["pp_stage"]) for item in members}))
 
 
-def _valid_reservations(rows: Any) -> bool:
+def _reservation_devices(rows: Any) -> set[str] | None:
+    """Return normalized devices, an empty set for fresh zero, or None for invalid rows."""
     if not isinstance(rows, list):
-        return False
+        return None
     keys = set()
     for row in rows:
         if (not isinstance(row, dict) or row.get("schema_version") != RESERVATION_VERSION
                 or type(row.get("num_bytes")) is not int or row["num_bytes"] <= 0
                 or type(row.get("owner_count")) is not int or row["owner_count"] <= 0):
-            return False
+            return None
         try:
             key = (_label(row["integration"], "integration"), _device_key(row["device"]),
                    _label(row["pool_name"], "pool_name"))
         except (KeyError, TypeError, ValueError):
-            return False
+            return None
         if key in keys:
-            return False
+            return None
         keys.add(key)
-    return True
+    return {key[1] for key in keys}
 
 
 def _read_member(manifest: Manifest, member: dict[str, Any], ttl: float) -> dict[str, Any]:
     data = _read(manifest._path(member))
+    devices = _reservation_devices(data.get("reservations"))
     if (data.get("generation") != manifest.generation or data.get("ipc_name") != manifest.ipc_name
             or type(data.get("tp_rank")) is not int or type(data.get("pp_stage")) is not int
             or any(data.get(key) != value for key, value in member.items())
@@ -208,13 +225,15 @@ def _read_member(manifest: Manifest, member: dict[str, Any], ttl: float) -> dict
             or type(data.get("pid")) is not int or data["pid"] <= 0
             or not _valid_timestamp(data.get("published_at"))
             or data["published_at"] < manifest.created_at
-            or not _valid_reservations(data.get("reservations"))):
+            or devices is None):
         return dict(member, status="missing")
     now = time.monotonic()
     if (not now - ttl <= data["published_at"] <= now
             or type(data.get("pid_start")) is not int
             or _process_start(data["pid"]) != data["pid_start"]):
         return dict(member, status="stale")
+    if len(devices) > 1:
+        return dict(data, status="ambiguous", pci_bdf=None)
     return dict(data, status="fresh")
 
 
@@ -236,25 +255,24 @@ def _manifests() -> Iterator[Manifest]:
 
 
 def discover_runtime_reports(*, freshness_ttl: float = FRESHNESS_TTL) -> list[dict[str, Any]]:
-    """Read only the newest launch per IPC name. Unknown totals are never zero."""
-    latest: dict[str, Manifest] = {}
-    for manifest in _manifests():
-        old = latest.get(manifest.ipc_name)
-        if old is None or manifest._order > old._order:
-            latest[manifest.ipc_name] = manifest
-    results = []
-    for name, manifest in sorted(latest.items()):
+    """Prefer the newest live launch per IPC name, or the newest stale one if all exited."""
+    results = {}
+    for manifest in sorted(_manifests(), key=lambda m: (m._live, m._order), reverse=True):
+        name = manifest.ipc_name
+        if name in results:
+            continue
         members = [_read_member(manifest, member, freshness_ttl) for member in manifest.members]
+        if not manifest._path().exists():  # Retired during this scan. Try its predecessor.
+            continue
         states = {member["status"] for member in members}
         status = "complete"
-        if ("stale" in states or manifest.pid_start is None
-                or _process_start(manifest.pid) != manifest.pid_start):
+        if "stale" in states or not manifest._live:
             status = "stale"
-        elif "missing" in states:
+        elif states != {"fresh"}:
             status = "partial"
         total = None
         if status == "complete":
             total = sum(row["num_bytes"] for member in members for row in member["reservations"])
-        results.append(dict(ipc_name=name, generation=manifest.generation, status=status,
-                            members=members, num_bytes=total))
-    return results
+        results[name] = dict(ipc_name=name, generation=manifest.generation, status=status,
+                             members=members, num_bytes=total)
+    return [results[name] for name in sorted(results)]

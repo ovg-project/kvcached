@@ -6,6 +6,7 @@
 import atexit
 import functools
 import os
+import sys
 import threading
 from contextvars import ContextVar
 from typing import Any
@@ -48,8 +49,14 @@ def install_launch(engine_mod):
                     or getattr(moe, "ep_join_mode", None) == "scale"):
                 manifest = None
             else:
-                manifest = Manifest.create(utils.DEFAULT_IPC_NAME, tp_size=parallel.tp_size,
-                                           pp_size=parallel.pp_size)
+                # In 0.5.18 the size properties read groups that don't exist yet.
+                context = sys.modules.get("sglang.srt.runtime_context")
+                if (parallel is not server_args and context is not None
+                        and hasattr(context, "configured_tp_size")):
+                    tp, pp = context.configured_tp_size(), context.configured_pp_size()
+                else:
+                    tp, pp = parallel.tp_size, parallel.pp_size
+                manifest = Manifest.create(utils.DEFAULT_IPC_NAME, tp_size=tp, pp_size=pp)
         except (AttributeError, RuntimeError, TypeError, ValueError) as error:
             logger.warning("Cannot determine SGLang report topology: %s", error)
             manifest = None

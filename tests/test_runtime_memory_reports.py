@@ -82,12 +82,34 @@ def test_restart_ignores_late_writes_and_cleanup_from_old_generation(monkeypatch
     assert instance()["status"] == "partial"
     current.publish_worker(current.members[0], BDF, [])
     old.publish_worker(old.members[0], BDF, [RESERVATION])
-    assert not old._path(old.members[0]).exists()
+    assert old._path(old.members[0]).exists()
     assert instance()["num_bytes"] == 0
     old.cleanup()
     assert instance()["num_bytes"] == 0
     current.cleanup()
     assert reports.discover_runtime_reports() == []
+
+
+def test_failed_launch_preserves_live_predecessor(monkeypatch):
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+    old = reports.Manifest.create(utils.DEFAULT_IPC_NAME, tp_size=1, pp_size=1)
+    old.publish()
+    old.publish_worker(old.members[0], BDF, [])
+    assert instance()["status"] == "complete"
+
+    class Engine:
+        @classmethod
+        def _launch_scheduler_processes(cls, server_args):
+            assert instance()["generation"] == getattr(server_args, memory_reports._KEY).generation
+            raise RuntimeError("second launch failed")
+
+    memory_reports.install_launch(SimpleNamespace(Engine=Engine))
+    with pytest.raises(RuntimeError, match="second launch failed"):
+        Engine._launch_scheduler_processes(SimpleNamespace(nnodes=1, tp_size=1, pp_size=1))
+    assert instance()["generation"] == old.generation
+    old.publish_worker(old.members[0], BDF, [RESERVATION])
+    result = instance()
+    assert result["status"] == "complete" and result["num_bytes"] == 42
 
 
 def test_retirement_during_worker_replace(monkeypatch, tmp_path):
@@ -128,6 +150,28 @@ def test_restart_retires_crashed_generation(tmp_path):
     current.cleanup()
     assert reports.discover_runtime_reports() == []
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["pid_reused", "retired_during_scan"])
+def test_failed_successor_does_not_hide_live_predecessor(monkeypatch, failure):
+    old = reports.Manifest.create("serve", tp_size=1, pp_size=1)
+    old.publish()
+    old.publish_worker(old.members[0], BDF, [RESERVATION])
+    newer = reports.Manifest.create("serve", tp_size=1, pp_size=1)
+    if failure == "pid_reused":
+        replace(newer, pid_start=-1).publish()
+    else:
+        newer.publish()
+        read = reports._read_member
+
+        def retire_during_read(manifest, member, ttl):
+            if manifest.generation == newer.generation:
+                newer.cleanup()
+            return read(manifest, member, ttl)
+
+        monkeypatch.setattr(reports, "_read_member", retire_during_read)
+    result = instance()
+    assert result["generation"] == old.generation and result["num_bytes"] == 42
 
 
 def test_future_manifest_cannot_hide_current_generation():
@@ -291,6 +335,37 @@ def _patch(engine, scheduler, result):
     assert shutdown.SGLangShutdownPatch().patch_shutdown(
         module, SimpleNamespace(Scheduler=scheduler), SimpleNamespace())
     return module
+
+
+@pytest.mark.parametrize("tp,pp", [(1, 1), (2, 2)])
+def test_launch_uses_configured_widths_before_distributed_init(monkeypatch, tp, pp):
+    monkeypatch.setenv("ENABLE_KVCACHED", "true")
+
+    class Parallel:
+        nnodes = dp_size = 1
+
+        @property
+        def tp_size(self):
+            raise AssertionError("tensor model parallel group is not initialized")
+
+        @property
+        def pp_size(self):
+            raise AssertionError("pipeline model parallel group is not initialized")
+
+    class Engine:
+        @classmethod
+        def _launch_scheduler_processes(cls, server_args):
+            members = instance()["members"]
+            assert [(m["pp_stage"], m["tp_rank"]) for m in members] == [
+                (stage, rank) for stage in range(pp) for rank in range(tp)]
+            return SimpleNamespace(), []
+
+    runtime = SimpleNamespace(get_parallel=Parallel, configured_tp_size=lambda: tp,
+                              configured_pp_size=lambda: pp)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", runtime)
+    memory_reports.install_launch(SimpleNamespace(Engine=Engine, get_parallel=runtime.get_parallel))
+    result, _ = Engine._launch_scheduler_processes(SimpleNamespace())
+    memory_reports.finish_launch(result, owned=False)
 
 
 @pytest.mark.parametrize("getter", [None, lambda: None, Mock(side_effect=RuntimeError)])
@@ -466,6 +541,24 @@ def test_runtime_context_worker_recovers_from_snapshot_error(monkeypatch):
     assert _wait_for_rank(42)["pci_bdf"] is None
 
 
+def test_worker_with_two_devices_has_ambiguous_bdf(monkeypatch):
+    manifest = reports.Manifest.create("serve", tp_size=1, pp_size=1)
+    manifest.publish()
+    scheduler = SimpleNamespace(server_args=SimpleNamespace(**{memory_reports._KEY: manifest}),
+                                tp_rank=0, pp_rank=0)
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", SimpleNamespace(
+        current_device_pci_bus_id=lambda: BDF))
+    rows = [RESERVATION, replace(RESERVATION, device="cuda:1")]
+    monkeypatch.setattr(memory_reports.runtime_reservations, "get_runtime_reservation_snapshots",
+                        lambda **kwargs: rows)
+    memory_reports.start_worker(scheduler, {})
+    result = instance()
+    member, = result["members"]
+    assert member["status"] == "ambiguous" and member["pci_bdf"] is None
+    assert result["status"] == "partial" and result["num_bytes"] is None
+    assert json.loads(manifest._path(manifest.members[0]).read_text())["pci_bdf"] is None
+
+
 def test_shutdown_serializes_with_inflight_write(monkeypatch, tmp_path):
     manifest = reports.Manifest.create("serve", tp_size=1, pp_size=1)
     manifest.publish()
@@ -623,4 +716,6 @@ def test_native_scheduler_handshake_and_shutdown(monkeypatch, tmp_path):
     assert all(worker.exitcode == 0 for worker in workers)
     assert [item["status"] for item in instance()["members"]] == ["missing"] * 4
     engine.kill_process_tree(os.getpid(), include_parent=False)
+    assert instance()["generation"] == previous.generation
+    previous.cleanup()
     assert not list(tmp_path.iterdir())
