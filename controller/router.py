@@ -260,21 +260,33 @@ class LLMRouter:
         request_stats = self.traffic_monitor.record_request_start(
             model_name, endpoint_path)
 
-        # Check if model is sleeping and try to wake it up
-        if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):
-            logger.info(
-                f"Model {model_name} is sleeping, attempting to wake up for request"
-            )
-            wakeup_success = await self.sleep_manager.handle_model_wakeup_on_request(
-                model_name)
-            if not wakeup_success:
-                self.traffic_monitor.record_request_end(
-                    request_stats,
-                    success=False,
-                    error_message=
-                    f"Failed to wake up sleeping model {model_name}")
-                raise BackendUnavailableError(
-                    f"Failed to wake up sleeping model {model_name}")
+        # The sleep list lives in memory: confirm it against the engine so a
+        # sleep the controller missed (timeout, restart) is not routed blind.
+        # These awaits can be cancelled by a client that leaves: the request
+        # must not stay counted in flight.
+        try:
+            await self.sleep_manager.resync_sleep_state_if_needed(model_name)
+            wakeup_success = True
+            # Check if model is sleeping and try to wake it up
+            if self.sleep_manager.is_model_sleeping_or_transitioning(
+                    model_name):
+                logger.info(
+                    f"Model {model_name} is sleeping, attempting to wake up for request"
+                )
+                wakeup_success = await self.sleep_manager.handle_model_wakeup_on_request(
+                    model_name)
+        except asyncio.CancelledError:
+            self.traffic_monitor.record_request_end(
+                request_stats, success=False, error_message="Request cancelled")
+            raise
+        if not wakeup_success:
+            self.traffic_monitor.record_request_end(
+                request_stats,
+                success=False,
+                error_message=
+                f"Failed to wake up sleeping model {model_name}")
+            raise BackendUnavailableError(
+                f"Failed to wake up sleeping model {model_name}")
 
         if self.session is None or self.session.closed:
             self.traffic_monitor.record_request_end(
