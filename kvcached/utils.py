@@ -221,8 +221,8 @@ def _default_contiguous_layout() -> bool:
 
 CONTIGUOUS_LAYOUT = _default_contiguous_layout()
 
-DEFAULT_IPC_NAME = _obtain_default_ipc_name()
 SHM_DIR = "/dev/shm"
+DEFAULT_IPC_NAME = _obtain_default_ipc_name()
 
 # Root of the per-instance TP worker socket directories (kvcached.tp_ipc_util).
 # The naming rule lives here, next to the IPC name, so tools that never load
