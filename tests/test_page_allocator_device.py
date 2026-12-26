@@ -195,6 +195,9 @@ public:
   }
 };
 }}
+bool is_accelerator_device(const torch::stable::Device& device) {
+  return device.is_cuda();
+}
 size_t kPageSize = 2 * 1024 * 1024;
 class FTensorAllocator {
 public:

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 from kvcached import vmm_ops
+from kvcached.device import get_device_module
 from kvcached.errors import MapQuarantinedError, StateConsistencyError
 from kvcached.utils import (
     get_tp_socket_dir,
@@ -41,10 +42,9 @@ def _map_to_kv_tensors_with_result(offsets: list[int], group_id: int) -> tuple[b
 
 
 def _sync_before_unmap() -> None:
-    import torch
-
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    accelerator = get_device_module()
+    if accelerator.is_available():
+        accelerator.synchronize()
 
 
 # Socket directory for tensor parallel (TP) worker communication:
@@ -202,14 +202,14 @@ def recv_msg(sock: socket.socket) -> Message:
 
 
 def resolve_gpu_device_index(device: Optional[str]) -> int:
-    """Resolve an integration device string to the CUDA runtime device index."""
+    """Resolve an integration device string to the runtime device index."""
     import torch
 
     if device is not None:
         device_index = torch.device(normalize_gpu_device(device)).index
         if device_index is not None:
             return int(device_index)
-    return int(torch.cuda.current_device())
+    return int(get_device_module().current_device())
 
 
 # How long stop() waits for the listener thread to finish in-flight work.
@@ -488,8 +488,7 @@ def _start_worker_listener_thread(
         if device_ready is not None:
             # Accelerator contexts are thread-local; restore the worker device.
             try:
-                import torch
-                torch.cuda.set_device(device_index)
+                get_device_module().set_device(device_index)
             except BaseException as exc:
                 device_ready.set_exception(exc)
                 return

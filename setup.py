@@ -3,6 +3,8 @@
 
 import base64
 import hashlib
+import importlib.metadata
+import importlib.util
 import os
 import shutil
 import sys
@@ -44,8 +46,8 @@ def get_csrc_files(path) -> List[str]:
     return cpp_files
 
 
-# kvcached builds against libtorch stable ABI. Wheels are compatible with
-# Torch >= 2.10.
+# CUDA/HIP use the stable libtorch ABI. The optional Ascend tensor factory
+# also links to the installed torch_npu version.
 # https://docs.pytorch.org/docs/2.10/notes/libtorch_stable_abi.html
 STABLE_ABI_TARGET = (2, 10)
 
@@ -58,6 +60,31 @@ def torch_version() -> tuple:
     base = torch.__version__.split("+", 1)[0]
     major, minor = (int(part) for part in base.split(".")[:2])
     return (major, minor)
+
+
+def _ascend_extension(sources, compile_args):
+    # Only the Ascend tensor factory needs the matching native torch_npu ABI.
+    npu = importlib.util.find_spec("torch_npu")
+    if npu is None or not npu.origin:
+        raise RuntimeError("Install torch_npu before building for Ascend.")
+    version = importlib.metadata.version("torch-npu")
+    if tuple(version.split(".")[:2]) != tuple(map(str, torch_version())):
+        raise RuntimeError(
+            f"torch_npu {version} must match torch {torch.__version__} major.minor."
+        )
+    home = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_HOME")
+    if not home or not (Path(home) / "include/acl/acl.h").is_file():
+        raise RuntimeError("Set ASCEND_HOME_PATH to the Ascend toolkit root.")
+    toolkit, package = Path(home), Path(npu.origin).parent
+    return CppExtension(
+        "kvcached._C",
+        sources,
+        include_dirs=[os.path.join(CSRC_PATH, "inc"), str(toolkit / "include"),
+                      str(package / "include")],
+        library_dirs=[str(toolkit / "lib64"), str(package / "lib")],
+        libraries=["ascendcl", "torch_npu"],
+        extra_compile_args={"cxx": compile_args},
+    )
 
 
 def get_extensions():
@@ -74,7 +101,12 @@ def get_extensions():
 
     is_hip_build = bool(getattr(torch.version, "hip", None))
     is_cuda_build = bool(getattr(torch.version, "cuda", None))
-    if is_hip_build:
+    is_ascend_build = os.getenv("KVCACHED_BACKEND", "").lower() == "ascend"
+    if is_ascend_build:
+        if is_hip_build or is_cuda_build:
+            raise RuntimeError("Ascend requires a torch build without CUDA/HIP.")
+        backend_define = "-DKVCACHED_USE_ASCEND"
+    elif is_hip_build:
         backend_define = "-DKVCACHED_USE_HIP"
         backend_name = "HIP/ROCm"
     elif is_cuda_build:
@@ -83,7 +115,8 @@ def get_extensions():
     else:
         raise RuntimeError(
             "Unable to determine GPU backend from PyTorch. "
-            "Expected either torch.version.hip or torch.version.cuda."
+            "Expected torch.version.hip, torch.version.cuda, or "
+            "KVCACHED_BACKEND=ascend with torch_npu."
         )
 
     extra_compile_args = [
@@ -96,6 +129,11 @@ def get_extensions():
     # Makes any at::/c10:: usage a compile error.
     extra_compile_args.append("-DTORCH_STABLE_ONLY")
 
+    if is_ascend_build:
+        print("Building kvcached._C with backend: Ascend (native torch_npu ABI)")
+        return [_ascend_extension(csrc_files, extra_compile_args)], {"build_ext": BuildExtension}
+
+    csrc_files = [f for f in csrc_files if Path(f).name != "ascend_tensor.cpp"]
     ext_include_dirs = include_paths(device_type="cuda") + [
         os.path.join(CSRC_PATH, "inc")
     ]

@@ -175,6 +175,10 @@ private:
   reject_if_map_overlaps_locked_(const std::vector<offset_t> &offsets) const;
 
   // GPU VMM util functions.
+  [[nodiscard]] gpu_vmm::PoolDeviceGuard bind_pool_device_() const {
+    return gpu_vmm::PoolDeviceGuard(is_accelerator_device(dev_) ? dev_.index()
+                                                                : -1);
+  }
   void init_gpu_();
 
   // Multiton: one allocator per group_id.

@@ -703,8 +703,12 @@ PageState PageAllocator::get_page_state_unlocked() const {
 }
 
 int64_t PageAllocator::get_avail_physical_bytes() const {
-  const int previous_device = gpu_vmm::current_device();
   const int pool_device = FTensorAllocator::device_index();
+#if defined(KVCACHED_USE_ASCEND)
+  // A scheduler or preallocation thread can enter without a current context.
+  const gpu_vmm::PoolDeviceGuard device(pool_device);
+#endif
+  const int previous_device = gpu_vmm::current_device();
   const bool change_device = pool_device >= 0 && previous_device != pool_device;
   if (change_device) {
     CHECK_GPU(gpu_vmm::set_device(pool_device));
@@ -1008,6 +1012,9 @@ void PageAllocator::unmap_pages(const std::vector<page_id_t> &page_ids) {
     } else {
       // Need to synchronize first in async scheduling mode
       if (async_sched_) {
+#if defined(KVCACHED_USE_ASCEND)
+        const gpu_vmm::PoolDeviceGuard device(FTensorAllocator::device_index());
+#endif
         CHECK_GPU(gpu_vmm::device_synchronize());
       }
       auto allocator = FTensorAllocator::global_allocator(group_id_);

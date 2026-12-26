@@ -39,9 +39,11 @@ def _fresh_interfaces(monkeypatch, name):
     return importlib.import_module(name)
 
 
-def test_listener_device_binding(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", ["cuda", "npu"])
+def test_listener_device_binding(monkeypatch, tmp_path, backend):
     torch = _mock_torch(monkeypatch)
-    set_device = torch.cuda.set_device
+    torch.version = SimpleNamespace(cuda="12.0" if backend == "cuda" else None, hip=None)
+    set_device = getattr(torch, backend).set_device
     monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())
 
     import kvcached.tp_ipc_util as tp_ipc_util
