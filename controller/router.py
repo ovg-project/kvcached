@@ -176,6 +176,11 @@ class LLMRouter:
         )
 
         self.load_config_from_dict(models_config)
+        self.sleep_manager.health_check_path = self._health_check_path
+
+    def _health_check_path(self, model_name: str) -> str:
+        model = self.models.get(model_name)
+        return model.endpoint.health_check_path if model else "/health"
 
     def load_config_from_dict(self, config_data: Dict[str, Any]):
         """Load router configuration from an in-memory dictionary.
@@ -265,8 +270,13 @@ class LLMRouter:
             logger.info(
                 f"Model {model_name} is sleeping, attempting to wake up for request"
             )
-            wakeup_success = await self.sleep_manager.handle_model_wakeup_on_request(
-                model_name)
+            try:
+                wakeup_success = await self.sleep_manager.handle_model_wakeup_on_request(
+                    model_name)
+            except asyncio.CancelledError:
+                self.traffic_monitor.record_request_end(
+                    request_stats, success=False, error_message="Request cancelled")
+                raise
             if not wakeup_success:
                 self.traffic_monitor.record_request_end(
                     request_stats,
@@ -412,13 +422,15 @@ class LLMRouter:
             raise Exception("Session not initialized")
 
         endpoint = model_config.endpoint
-        try:
+
+        async def check_awake() -> bool:
             url = f"{endpoint.base_url}{endpoint.health_check_path}"
-            timeout = aiohttp.ClientTimeout(total=5)
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as response:
+                return response.status == 200
 
-            async with self.session.get(url, timeout=timeout) as response:
-                health_status[endpoint.base_url] = response.status == 200
-
+        try:
+            health_status[endpoint.base_url] = await self.sleep_manager.check_model_health(
+                model_name, check_awake)
         except Exception as e:
             logger.warning(f"Health check failed for {endpoint.base_url}: {e}")
             health_status[endpoint.base_url] = False

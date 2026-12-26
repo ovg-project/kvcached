@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright contributors to the kvcached project
+# SPDX-License-Identifier: Apache-2.0
+"""Bind SGLang memory operations to one HTTP server lifetime."""
+
+from functools import wraps
+from types import ModuleType
+from uuid import uuid4
+
+INSTANCE_HEADER = "X-KVCached-Instance-ID"
+_HEADER = INSTANCE_HEADER.lower().encode()
+
+
+def patch_http_server(server: ModuleType) -> None:
+    setup = server._setup_and_run_http_server
+
+    @wraps(setup)
+    def setup_with_id(server_args, tokenizer_manager, template_manager, port_args,
+                      scheduler_infos, *args, **kwargs):
+        # SGLang passes this dict to every tokenizer worker, including spawned
+        # workers. Generate a fallback once here, never in a worker or request.
+        instance_id = getattr(port_args, "instance_id", None) or uuid4().hex
+        scheduler_infos[0]["kvcached_instance_id"] = instance_id
+        return setup(server_args, tokenizer_manager, template_manager, port_args,
+                     scheduler_infos, *args, **kwargs)
+
+    setattr(server, "_setup_and_run_http_server", setup_with_id)
+
+    def instance_headers(app):
+        async def middleware(scope, receive, send):
+            path = scope.get("path")
+            restore = path in ("/resume_memory_occupation", "/update_weights_from_disk")
+            # A custom health path is identified by the controller's expected ID.
+            if not restore and path not in ("/release_memory_occupation", "/model_info",
+                                            "/health", "/health_generate", "/ready"):
+                if scope.get("method") != "GET" or _HEADER not in dict(scope["headers"]):
+                    return await app(scope, receive, send)
+
+            expected = dict(scope["headers"]).get(_HEADER)
+            state = server.get_global_state()
+            instance = state.scheduler_info["kvcached_instance_id"].encode()
+            # The process can change again before a health check or restore.
+            if expected is not None and expected != instance:
+                return await server.Response(status_code=409)(scope, receive, send)
+            if restore:
+                return await app(scope, receive, send)
+
+            # A released engine may be UnHealthy precisely because it cannot
+            # generate. Keep its identity available so it can be resumed.
+            manager = state.tokenizer_manager
+            if path == "/model_info" and (
+                manager.server_status == server.ServerStatus.Starting or manager.gracefully_exit
+            ):
+                return await app(scope, receive, send)
+
+            async def send_with_id(message):
+                if message["type"] == "http.response.start" and message["status"] == 200:
+                    message["headers"].append((_HEADER, instance))
+                await send(message)
+
+            return await app(scope, receive, send_with_id)
+
+        return middleware
+
+    server.app.add_middleware(instance_headers)

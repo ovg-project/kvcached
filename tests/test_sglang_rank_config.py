@@ -171,6 +171,7 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     ("0.5.12.post1", False, False),
     ("0.5.13", True, False),
     ("0.5.17", True, False),
+    ("0.5.19", True, False),
     ("0.5.20rc1", False, False),
     ("0.5.20", True, True),
     ("0.5.20.0", True, True),
@@ -184,10 +185,10 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     ("1.0.1.dev0", False, False),
     ("1.0.1", False, False),
 ])
-def test_source_install_defers_metrics_and_rank_hooks(
+def test_source_install_defers_http_metrics_and_rank_hooks(
     monkeypatch, version, metrics_enabled, rank_enabled
 ):
-    from kvcached.integration.sglang import autopatch, metrics
+    from kvcached.integration.sglang import autopatch, instance_id, metrics
     from kvcached.integration.sglang.scheduler import rank_coordination
     from kvcached.integration.version_utils import VersionManager
 
@@ -200,9 +201,11 @@ def test_source_install_defers_metrics_and_rank_hooks(
     monkeypatch.setenv("ENABLE_KVCACHED", "1")
     monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
     monkeypatch.setattr(autopatch.PatchManager, "apply_all_patches", lambda self: {})
-    register, install, metrics_hook = Mock(), Mock(), Mock()
+    register, install, metrics_hook, http_hook = Mock(), Mock(), Mock(), Mock()
 
     def register_hook(module):
+        if module == "sglang.srt.entrypoints.http_server":
+            return http_hook
         if module == "sglang.srt.observability.metrics_collector":
             return metrics_hook
         return register(module)
@@ -213,8 +216,10 @@ def test_source_install_defers_metrics_and_rank_hooks(
     metadata.assert_not_called()
     install.assert_not_called()
     if metrics_enabled:
+        http_hook.assert_called_once_with(instance_id.patch_http_server)
         metrics_hook.assert_called_once_with(metrics.patch_scheduler_metrics)
     else:
+        http_hook.assert_not_called()
         metrics_hook.assert_not_called()
     if rank_enabled:
         register.assert_called_once_with("sglang.srt.managers.scheduler")
