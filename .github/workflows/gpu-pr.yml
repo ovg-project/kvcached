@@ -2,8 +2,9 @@ name: GPU CI on pull request
 
 # A maintainer (the admin or maintain role; write access is not enough)
 # comments `/ci run` on a pull request to run the basic GPU correctness
-# cases on its head commit merged into main, or `/ci run weekly` for the
-# weekly ones. Both commits are fixed when the command is accepted; later
+# cases on its head commit merged into main, `/ci run weekly` for the
+# weekly ones or `/ci run multirank` for the two-GPU rank tests.
+# Both commits are fixed when the command is accepted; later
 # pushes need a new command. The results are commented on the pull request
 # and set as the commit's "GPU CI" status. The tests run on the machine of
 # gpu-correctness.yml, queued behind its runs; issue_comment always runs this
@@ -22,7 +23,8 @@ jobs:
   authorize:
     if: >-
       github.repository == 'ovg-project/kvcached' && github.event.issue.pull_request &&
-      (github.event.comment.body == '/ci run' || github.event.comment.body == '/ci run weekly')
+      (github.event.comment.body == '/ci run' || github.event.comment.body == '/ci run weekly' ||
+       github.event.comment.body == '/ci run multirank')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -51,6 +53,8 @@ jobs:
           profile=basic
           if [ "$COMMAND" = "/ci run weekly" ]; then
             profile=weekly
+          elif [ "$COMMAND" = "/ci run multirank" ]; then
+            profile=multirank
           fi
           read -r state sha < <(gh api "repos/$GH_REPO/pulls/$PR" --jq '"\(.state) \(.head.sha)"')
           if [ "$state" != open ]; then

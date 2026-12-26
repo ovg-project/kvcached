@@ -19,7 +19,7 @@ on:
         description: Test profile in tests/e2e/matrix.py
         default: weekly
         type: choice
-        options: [weekly, smoke]
+        options: [weekly, smoke, multirank]
 
 permissions:
   contents: read
@@ -91,8 +91,8 @@ jobs:
             --prev "$prev" --artifact-url "$RUN_URL#artifacts" \
             --comment comment.md --section section.md
           gh issue comment "$RESULTS_ISSUE" --body-file comment.md
-          # Keep this profile's setup in the description; a smoke run only comments.
-          if [ -f section.md ] && [ "$PROFILE" != smoke ]; then
+          # Only the scheduled profile owns a section in the issue body.
+          if [ -f section.md ] && [ "$PROFILE" = weekly ]; then
             gh issue view "$RESULTS_ISSUE" --json body --jq .body > body.md
             python3 tools/ci/report.py splice --body body.md --name "$PROFILE" \
               --section section.md --out new.md

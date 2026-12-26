@@ -67,6 +67,15 @@ def sglang_part() -> dict[str, Any]:
     return setup
 
 
+def test_multirank_setup_reports_actual_launch_command(tmp_path):
+    cmd = "NCCL_MULTI_RANK_GPU_ENABLE=1 VLLM_PP_LAYER_PARTITION=3,1 python3 shared_gpu.py vllm serve"
+    case = dict(SETUP["cases"][0], cmd=cmd)
+    setup = dict(SETUP, profile="multirank", cases=[case])
+    write(tmp_path, [{"name": case["name"], "ok": True}], setup)
+    text = report.correctness_comment("multirank", [tmp_path], args(pr=None))
+    assert cmd in text and "follows the KV layout" not in text
+
+
 def test_splice_keeps_other_text_and_orders_sections():
     body = report.splice("Notes by hand.\n", "perf", "## Perf\n")
     body = report.splice(body, "weekly", "## Weekly v1\n")
