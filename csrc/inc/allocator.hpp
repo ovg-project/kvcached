@@ -210,6 +210,7 @@ private:
   // For contiguous layout: single tensor containing all layers
   std::unique_ptr<FTensor> contiguous_kv_tensor_;
   std::shared_ptr<Page> zero_page_;
+  torch::headeronly::ScalarType kv_dtype_{};
   std::optional<PendingUnmapTransaction> pending_unmap_;
   std::vector<RetainedMapping> failed_unmap_retained_;
   std::unordered_map<std::string, UnmapTransactionOutcome>

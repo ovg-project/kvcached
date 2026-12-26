@@ -16,6 +16,7 @@ from kvcached import _C, control, vmm_ops as vmm  # noqa: E402
 from kvcached.kv_cache_manager import KVCacheManager  # noqa: E402
 from kvcached.runtime_control import RuntimeControl  # noqa: E402
 
+DEVICE = "cuda:0"
 PAGE = 2 * 1024 * 1024
 
 @pytest.fixture(params=[False, True], ids=["split", "contiguous"])
@@ -23,11 +24,11 @@ def pools(monkeypatch, tmp_path, request):
     monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
     monkeypatch.setattr("kvcached.kv_cache_manager.PAGE_PREALLOC_ENABLED", False)
     monkeypatch.setattr("kvcached.kv_cache_manager.CONTIGUOUS_LAYOUT", request.param)
-    vmm.init_kvcached("cuda:0", PAGE, request.param)
+    vmm.init_kvcached(DEVICE, PAGE, request.param)
     managers, tensors = [], []
     def create(buffers=2, group=0, null=False, blocks_per_page=1, prealloc=False):
         monkeypatch.setattr("kvcached.kv_cache_manager.PAGE_PREALLOC_ENABLED", prealloc)
-        tensors.extend(vmm.create_kv_tensors(8 * PAGE * buffers, 1, "cuda:0", 2,
+        tensors.extend(vmm.create_kv_tensors(8 * PAGE * buffers, 1, DEVICE, 2,
                                             buffers, group_id=group, page_size=PAGE))
         manager = KVCacheManager(num_blocks=8 * blocks_per_page, block_size=1,
                                  cell_size=PAGE // blocks_per_page,
@@ -42,6 +43,30 @@ def pools(monkeypatch, tmp_path, request):
     tensors.clear()
     gc.collect()
     vmm.shutdown_kvcached()
+
+def test_repeated_reservation_preserves_the_live_group(pools):
+    # A mismatched ordinal must be rejected before accessing that device.
+    kind = DEVICE.split(":")[0]
+    with pytest.raises((ValueError, RuntimeError), match="does not match"):
+        vmm.create_kv_tensors(4 * PAGE, 1, f"{kind}:1", 1, 1)
+    assert not vmm.kv_tensors_created()
+    args = (4 * PAGE, 1, DEVICE, 1, 1)
+    tensor = vmm.create_kv_tensors(*args)[0]
+    assert vmm.map_to_kv_tensors([0])
+    tensor[:32].fill_(76)
+    before = vmm.physical_budget_state()["budget_bytes"]
+    with pytest.raises((ValueError, RuntimeError), match="multiple of 2 MiB"):
+        vmm.init_kvcached(DEVICE, 4096, False)
+    with pytest.raises((ValueError, RuntimeError), match="must be positive"):
+        vmm.create_kv_tensors(-1, 1, DEVICE, 1, 1)
+    with pytest.raises((ValueError, RuntimeError), match="geometry"):
+        vmm.create_kv_tensors(4 * PAGE, 2, DEVICE, 1, 1)
+    assert vmm.create_kv_tensors(*args)[0].data_ptr() == tensor.data_ptr()
+    assert vmm.physical_budget_state()["budget_bytes"] == before
+    assert tensor[:32].cpu().tolist() == [76] * 32
+    torch.get_device_module(kind).synchronize()
+    assert vmm.unmap_from_kv_tensors([0])
+
 
 def configure(managers, supported=True):
     for manager in managers:

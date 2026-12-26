@@ -837,7 +837,7 @@ void PageAllocator::start_prealloc_thread() {
 
 void PageAllocator::stop_prealloc_thread() { stop_prealloc_thread_internal(); }
 
-void PageAllocator::prealloc_worker() {
+void PageAllocator::prealloc_worker() try {
   auto start_time = std::chrono::steady_clock::now();
 
   while (prealloc_running_) {
@@ -938,6 +938,9 @@ void PageAllocator::prealloc_worker() {
              duration.count(), pages_to_reserve.size());
     }
   }
+} catch (const std::exception &error) {
+  // The headroom query can fail before the inner mapping try block.
+  fail_pool(error.what());
 }
 
 void PageAllocator::map_pages(const std::vector<page_id_t> &page_ids) {
