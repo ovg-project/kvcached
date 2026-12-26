@@ -87,6 +87,8 @@ class NativeBackedPagedAllocatorMixin:
     # Members supplied by SGLang's PagedTokenToKVPoolAllocator.
     page_size: int
     device: Any
+    use_triton_kernels: bool
+    debug_mode: bool
     free_pages: Any
 
     # Resolved by the platform hook: the elastic allocator for pools this
@@ -109,6 +111,10 @@ class NativeBackedPagedAllocatorMixin:
         self.kvcached_allocator: Any = None
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)  # type: ignore[call-arg]
         self.kvcached_allocator = kvcache.kvcached_allocator
+        # 1.0.1 defaults subclasses to the separate write path. We supply
+        # pages before delegating both the slot and the table write to SGLang.
+        if "supports_fused_decode_write" in vars(self):
+            self.supports_fused_decode_write = self.use_triton_kernels and not self.debug_mode
         logger.info("Native SGLang page allocation over elastic supply: size=%d, page_size=%d",
                     size, page_size)
 
@@ -208,12 +214,16 @@ class NativeBackedPagedAllocatorMixin:
             prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc,
             extend_num_tokens, num_new_pages=num_new_pages)
 
-    def alloc_decode(self, seq_lens: Any, seq_lens_cpu: Any, last_loc: Any) -> Any:
+    def alloc_decode(self, seq_lens: Any, seq_lens_cpu: Any, last_loc: Any,
+                     req_to_token_write: Any = None) -> Any:
         from sglang.srt.mem_cache.utils import get_num_new_pages
 
         count = int(get_num_new_pages(seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True))
         if not self._ensure_or_miss(count):
             return None
+        if req_to_token_write is not None:
+            return super().alloc_decode(  # type: ignore[misc]
+                seq_lens, seq_lens_cpu, last_loc, req_to_token_write=req_to_token_write)
         return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)  # type: ignore[misc]
 
     def check_decode_capacity(self, *, num_tokens: int, tree_cache: Any,

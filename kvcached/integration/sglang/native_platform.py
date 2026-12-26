@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang platform plugin for kvcached on SGLang 1.0.0.
+"""SGLang platform plugin for kvcached on SGLang 1.x.
 
 SGLang builds its paged allocator through ``current_platform``'s
 ``get_paged_allocator_cls()``. This plugin returns the CUDA or ROCm platform
@@ -24,9 +24,10 @@ from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.platforms.rocm import RocmSRTPlatform
 
 from kvcached.integration.patch_base import enable_kvcached
+from kvcached.integration.sglang import SGLANG_1X_RANGE
 from kvcached.integration.version_utils import VersionManager, VersionRange
 
-NATIVE_ALLOCATOR_RANGE = "stable,>=1.0.0,<1.0.1"
+NATIVE_ALLOCATOR_RANGE = SGLANG_1X_RANGE
 
 
 def activate() -> Optional[str]:
@@ -48,7 +49,9 @@ def _default_gpu_platform() -> Optional[str]:
     Follows the order SGLang checks when no plugin activates: its CPU engine
     and SAIL come before CUDA, and ROCm is a CUDA-available torch with HIP.
     """
-    if os.getenv("SGLANG_USE_CPU_ENGINE", "0") == "1":
+    from sglang.srt.platforms import _is_cpu_available
+
+    if _is_cpu_available():
         return None
     import torch
 
