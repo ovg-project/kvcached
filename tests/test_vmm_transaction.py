@@ -70,6 +70,253 @@ def test_native_allocator_preserves_recoverable_callback_error():
     assert allocator.get_num_inuse_pages() == 0
 
 
+def _batch_allocator(vmm_ops, *, contiguous_layout=False, ipc_name=None):
+    import uuid
+
+    page_size = 2 * 1024 * 1024
+    return vmm_ops.PageAllocator(
+        num_layers=2, mem_size_per_layer=4 * page_size,
+        page_size=page_size, world_size=1, pp_rank=0,
+        async_sched=False, contiguous_layout=contiguous_layout,
+        enable_page_prealloc=False, num_kv_buffers=2,
+        group_id=0, ipc_name=ipc_name or "BATCH_" + uuid.uuid4().hex[:8],
+    )
+
+
+@pytest.mark.parametrize("contiguous_layout", [False, True])
+def test_native_batch_maps_all_new_offsets_once_and_reuses_reserved(contiguous_layout):
+    _run_reserved_batch_case("_check_batch_reuse", contiguous_layout)
+
+
+def test_native_batch_preserves_live_prefix_across_contiguous_reuse():
+    _run_reserved_batch_case("_check_contiguous_prefix", 8)
+
+
+def _check_contiguous_prefix(layers):
+    import torch
+
+    v = _compiled_vmm_ops()
+    page = 2 * 1024 * 1024
+    # A single KV buffer per layer, as in the hybrid TP2 worker layout.
+    v.init_kvcached("cuda:0", page, True)
+    allocator = None
+    try:
+        tensor, = v.create_kv_tensors(4 * page, 1, "cuda:0", layers, 1, 0, False)
+        data = tensor.view(torch.uint8).view(4, layers, page)
+        allocator = v.PageAllocator(
+            num_layers=layers, mem_size_per_layer=4 * page, page_size=page,
+            world_size=1, pp_rank=0, async_sched=True, contiguous_layout=True,
+            enable_page_prealloc=False, num_kv_buffers=1, group_id=0,
+            ipc_name="PREFIX_" + uuid.uuid4().hex[:8],
+        )
+        prefix = allocator.alloc_page().page_id
+        tags = torch.arange(layers, device="cuda", dtype=torch.uint8)[:, None]
+        data[prefix].copy_(tags)
+        for generation in range(3):
+            # Keep the prefix live while the next batch reuses one page
+            # and maps the other two. Check every byte, including boundaries.
+            ids = [p.page_id for p in allocator.alloc_pages(3)]
+            assert len(set(ids + [prefix])) == 4
+            expected = [tags + (1 + generation * 3 + i) * layers for i in range(3)]
+            for pid, marker in zip(ids, expected):
+                data[pid].copy_(marker)
+            for pid, marker in zip(ids, expected):
+                assert torch.equal(data[pid], marker.expand_as(data[pid]))
+            allocator.free_pages(ids)
+            assert allocator.get_num_reserved_pages() == 1
+            assert torch.equal(data[prefix], tags.expand_as(data[prefix]))
+        allocator.trim()
+        assert torch.equal(data[prefix], tags.expand_as(data[prefix]))
+        allocator.free_page(prefix)
+        allocator.trim()
+        assert allocator.get_num_free_pages() == 4
+    finally:
+        del allocator
+        v.shutdown_kvcached()
+
+
+def _run_reserved_batch_case(name, argument, limit=1):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    _compiled_vmm_ops()
+    env = dict(os.environ, KVCACHED_MIN_RESERVED_PAGES="0", KVCACHED_MAX_RESERVED_PAGES=str(limit))
+    result = subprocess.run(
+        [sys.executable, "-c", "import json, runpy, sys; "
+         "runpy.run_path(sys.argv[1])[sys.argv[2]](json.loads(sys.argv[3]))",
+         __file__, name, json.dumps(argument)],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check_batch_reuse(contiguous_layout):
+    v = _compiled_vmm_ops()
+    page_size = 2 * 1024 * 1024
+    v.init_kvcached("cuda:0", page_size, contiguous_layout)
+    # create_kv_tensors takes the per-layer K+V size, whereas PageAllocator
+    # takes the size of one buffer. Reserve four pages for each K/V buffer.
+    v.create_kv_tensors(8 * page_size, 2, "cuda:0", 2, 2, 0, False)
+    allocator = _batch_allocator(v, contiguous_layout=contiguous_layout)
+    allocator.set_use_worker_ipc(True)
+    calls = []
+    stride = 2 * 1024 * 1024 * (4 if contiguous_layout else 1)
+
+    def map_batch(world_size, offsets):
+        calls.append(list(offsets))
+        assert v.map_to_kv_tensors_with_result(offsets, 0) == (True, list(offsets))
+
+    allocator.set_broadcast_map_callback(map_batch)
+    allocator.set_broadcast_unmap_callback(lambda ws, offsets: v.unmap_from_kv_tensors(offsets, 0))
+    try:
+        pages = allocator.alloc_pages(2)
+        assert [p.page_id for p in pages] == [0, 1]
+        assert calls == [[0, stride]]
+        allocator.free_page(0)
+        assert allocator.get_num_reserved_pages() == 1
+        pages = allocator.alloc_pages(3)
+        assert [p.page_id for p in pages] == [0, 2, 3]
+        assert allocator.allocatable_page_ids() == []
+        assert allocator.try_alloc_page_at(2) is None
+        assert calls == [[0, stride], [2 * stride, 3 * stride]]
+        assert allocator.get_num_free_pages() == 0
+        # Every offset is already mapped, including the reused reserved page.
+        assert v.map_to_kv_tensors_with_result([i * stride for i in range(4)], 0) == (True, [])
+        allocator.free_pages([0, 1, 2, 3])
+        allocator.trim()
+        assert allocator.get_num_free_pages() == 4
+        assert sorted(allocator.allocatable_page_ids()) == list(range(4))
+    finally:
+        del allocator
+        v.shutdown_kvcached()
+
+
+@pytest.mark.parametrize("failure", ["recoverable", "quarantined", "unknown"])
+def test_native_batch_failure_restores_only_safe_page_ids(failure):
+    _run_reserved_batch_case("_check_batch_failure", failure)
+
+
+def _check_batch_failure(failure):
+    from kvcached.errors import MapQuarantinedError, StateConsistencyError
+
+    v = _compiled_vmm_ops()
+    allocator = _batch_allocator(v)
+    allocator.set_use_worker_ipc(True)
+    calls, unmaps = [], []
+    allocator.set_broadcast_map_callback(lambda ws, offsets: calls.append(list(offsets)))
+    allocator.set_broadcast_unmap_callback(lambda ws, offsets: unmaps.append(list(offsets)))
+    allocator.alloc_pages(2)
+    allocator.free_page(0)
+    error_type = {"recoverable": OSError, "quarantined": MapQuarantinedError,
+                  "unknown": StateConsistencyError}[failure]
+
+    def fail(ws, offsets):
+        raise error_type("injected batch failure")
+
+    allocator.set_broadcast_map_callback(fail)
+    expected = RuntimeError if failure == "recoverable" else error_type
+    with pytest.raises(expected, match="injected batch failure"):
+        allocator.alloc_pages(3)
+    assert allocator.get_num_reserved_pages() == 1
+    assert unmaps == []
+    allocator.set_broadcast_map_callback(lambda ws, offsets: calls.append(list(offsets)))
+    if failure == "recoverable":
+        assert allocator.get_num_free_pages() == 3
+        assert allocator.allocatable_page_ids() == [0, 2, 3]
+        assert allocator.get_num_inuse_pages() == 1
+        assert [p.page_id for p in allocator.alloc_pages(3)] == [0, 2, 3]
+        assert len(calls[-1]) == 2
+    else:
+        assert allocator.get_transaction_state()["quarantined_page_ids"] == [2, 3]
+        if failure == "unknown":
+            with pytest.raises(StateConsistencyError):
+                allocator.alloc_page()
+        else:
+            assert allocator.get_num_free_pages() == 1
+            assert allocator.alloc_page().page_id == 0
+            with pytest.raises(RuntimeError, match="free pages"):
+                allocator.alloc_page()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_native_batch_rollback_during_concurrent_free(limit):
+    _run_reserved_batch_case("_check_batch_concurrent_free", limit, limit)
+
+
+def _check_batch_concurrent_free(limit):
+    import threading
+    import time
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+
+    from kvcached.cli.utils import get_kv_cache_limit
+
+    name = "BATCH_" + uuid.uuid4().hex[:8]
+    allocator = _batch_allocator(_compiled_vmm_ops(), ipc_name=name)
+    allocator.set_use_worker_ipc(True)
+    allocator.set_broadcast_map_callback(lambda *_: None)
+    allocator.set_broadcast_unmap_callback(lambda *_: None)
+    allocator.alloc_pages(2)
+    allocator.free_page(0)
+    entered, proceed = threading.Event(), threading.Event()
+
+    def reject(*_):
+        entered.set()
+        assert proceed.wait(5)
+        raise RuntimeError("batch rejected")
+
+    allocator.set_broadcast_map_callback(reject)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        batch = workers.submit(allocator.alloc_pages, 2)
+        try:
+            assert entered.wait(5)
+            release = workers.submit(allocator._free_pages_with_receipt, [1])
+            # The free count is published before unmap waits for the batch's
+            # transaction lock. With two slots, free can finish immediately.
+            if limit == 2:
+                assert release.result(timeout=5) == 1
+            else:
+                deadline = time.monotonic() + 5
+                while allocator.get_num_free_pages() != 2:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.001)
+        finally:
+            proceed.set()
+        with pytest.raises(RuntimeError, match="batch rejected"):
+            batch.result(timeout=5)
+        assert release.result(timeout=5) == limit - 1
+
+    assert allocator.get_num_reserved_pages() == limit
+    assert allocator.get_num_free_pages() == 4
+    assert sorted(allocator.allocatable_page_ids()) == list(range(4))
+    info = get_kv_cache_limit(name)
+    assert info is not None
+    assert info.used_size == 0
+    assert info.prealloc_size == limit * 4 * 2 * 1024 * 1024
+    allocator.trim()
+
+
+def test_native_batch_invalid_or_exhausted_request_does_not_mutate_state():
+    v = _compiled_vmm_ops()
+    allocator = _batch_allocator(v)
+    allocator.set_use_worker_ipc(True)
+    calls = []
+    allocator.set_broadcast_map_callback(lambda ws, offsets: calls.append(list(offsets)))
+    assert allocator.alloc_pages(0) == []
+    with pytest.raises(ValueError, match="non-negative"):
+        allocator.alloc_pages(-1)
+    with pytest.raises(RuntimeError, match="free pages"):
+        allocator.alloc_pages(5)
+    assert allocator.get_num_free_pages() == 4
+    assert allocator.get_num_reserved_pages() == 0
+    assert calls == []
+    assert [p.page_id for p in allocator.alloc_pages(4)] == list(range(4))
+    assert len(calls) == 1
+
+
+
 def _compiled_vmm_ops():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

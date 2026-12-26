@@ -35,6 +35,7 @@ public:
   std::condition_variable cond_;
   std::atomic<int64_t> num_free_pages_{0};
   int64_t max_reserved_pages_ = 1;
+  int64_t pending_reserve_slots_ = 0;
   const int64_t max_num_pages_ = 16;
   kvcached::PageIdQueue reserved_page_list_, free_page_list_;
   std::vector<bool> allocatable_ = std::vector<bool>(max_num_pages_, false);
@@ -75,6 +76,15 @@ int main() {
     assert(p.free_pages_with_receipt({}) == 0);
     p.free_pages({4});
     assert((p.unmapped == std::vector<page_id_t>{2, 3, 4}));
+  }
+  {
+    PageAllocator p;
+    // The only reserve slot belongs to an unsettled batch.
+    p.pending_reserve_slots_ = 1;
+    assert(p.free_pages_with_receipt({1}) == 0);
+    assert(p.reserved_page_list_.empty() && p.unmapped == std::vector<page_id_t>{1});
+    p.pending_reserve_slots_ = 0;
+    assert(p.free_pages_with_receipt({2}) == 1);
   }
   {
     PageAllocator p;

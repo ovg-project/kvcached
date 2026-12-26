@@ -84,6 +84,8 @@ public:
 
   // Page allocation and deallocation
   std::shared_ptr<InternalPage> alloc_page();
+  // Claim resident pages first and map the missing pages as one transaction.
+  std::vector<std::shared_ptr<InternalPage>> alloc_pages(int64_t num_pages);
   // Nonblocking: nullptr if this particular page is not currently free.
   std::shared_ptr<InternalPage> try_alloc_page_at(page_id_t page_id);
   void free_page(page_id_t page_id);
@@ -175,6 +177,8 @@ private:
   // Internal methods
   std::shared_ptr<InternalPage> alloc_page_impl(page_id_t requested_id);
   void map_pages(const std::vector<page_id_t> &page_ids);
+  void map_with_reserve_slots(std::unique_lock<std::mutex> &lock,
+                              const std::vector<page_id_t> &ids, int64_t slots);
   void unmap_pages(const std::vector<page_id_t> &page_ids);
   int64_t get_num_inuse_pages_unlocked() const;
   int64_t trim_impl(int64_t max_pages, const std::vector<page_id_t> *eligible);
@@ -211,6 +215,8 @@ private:
   // Page lists
   PageIdQueue free_page_list_;
   PageIdQueue reserved_page_list_;
+  // Slots held for rollback or preallocation while map_pages drops lock_.
+  int64_t pending_reserve_slots_ = 0;
   PageIdQueue reclaimed_page_list_;
   // Membership in the union of the three lists, including reclaimed IDs.
   std::vector<bool> allocatable_;

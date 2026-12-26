@@ -778,6 +778,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("alloc_page", &kvcached::page_allocator_alloc_page,
            py::call_guard<py::gil_scoped_release>())
+      .def("alloc_pages", &kvcached::PageAllocator::alloc_pages,
+           py::arg("num_pages"), py::call_guard<py::gil_scoped_release>())
       .def("try_alloc_page_at", &kvcached::PageAllocator::try_alloc_page_at,
            py::call_guard<py::gil_scoped_release>())
       .def("free_page", &kvcached::page_allocator_free_page,
