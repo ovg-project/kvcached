@@ -50,6 +50,7 @@ _world_size: int = 1
 _pp_rank: int = 0
 _contiguous_layout: bool = CONTIGUOUS_LAYOUT
 _is_worker: bool = False
+_startup_cleanup_pending = False
 # Geometry of the KV cache tensors created by alloc_kv_cache() in this
 # process, keyed by group_id: the per-layer capacity actually reserved
 # (num_blocks, ftensor_bytes_per_layer) and the num_layers / num_kv_buffers
@@ -88,19 +89,22 @@ def init_kvcached(
     async_sched: bool = False,
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _world_size, _async_sched, _pp_rank, _is_worker
+    global _startup_cleanup_pending
+    if _startup_cleanup_pending:
+        raise RuntimeError("Retry shutdown_kvcached() to complete listener cleanup before initialization")
     if _kvcached_initialized:
         # EngineCore call init_kvcached(is_worker=False) first. When TP=1 GPUModelRunner
         # then calls init_kvcached(is_worker=True) in the same process; without this branch
         # the early return would leave _is_worker False, so KVCacheManager would try Unix IPC
         # (broadcast_kv_tensors_created) and fail with ENOENT on the socket path.
         if is_worker and not _is_worker:
-            _is_worker = True
             listener_device = _kvcached_device or device
             start_worker_listener_thread(
                 tp_rank,
                 pp_rank,
                 device_index=resolve_gpu_device_index(listener_device),
             )
+            _is_worker = True
         if async_sched and not _async_sched:
             _async_sched = True
             logger.info("kvcached async scheduler enabled")
@@ -118,7 +122,6 @@ def init_kvcached(
     _world_size = world_size
     _pp_rank = pp_rank
     _async_sched = async_sched
-    _is_worker = is_worker
 
     if _async_sched:
         logger.info("kvcached async scheduler enabled")
@@ -126,17 +129,26 @@ def init_kvcached(
     if is_worker:
         # start the listener thread for kv cache management regardless of TP size
         # because the vLLM EngineCore might need to reach this worker if PP > 1
-        start_worker_listener_thread(
-            tp_rank,
-            pp_rank,
-            device_index=resolve_gpu_device_index(device),
-        )
+        try:
+            start_worker_listener_thread(
+                tp_rank,
+                pp_rank,
+                device_index=resolve_gpu_device_index(device),
+            )
+        except BaseException:
+            # This call owns the new pool. A failed promotion above must
+            # instead keep the pre-existing scheduler and its pool intact.
+            _startup_cleanup_pending = True
+            shutdown_kvcached()
+            raise
+        _is_worker = True
 
 
 def shutdown_kvcached() -> bool:
     """Release KV resources, or return False if an active listener or an
     unstopped pool needs a retry."""
     global _kvcached_initialized, _kvcached_device, _async_sched, _is_worker
+    global _startup_cleanup_pending
     _created_kv_tensor_capacity.clear()
     if not _kvcached_initialized:
         clear_registered_kv_cache_pools(integration="vllm")
@@ -168,6 +180,7 @@ def shutdown_kvcached() -> bool:
     _kvcached_device = None
     _async_sched = False
     _is_worker = False
+    _startup_cleanup_pending = False
     return True
 
 
