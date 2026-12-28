@@ -6,8 +6,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
+from kvcached import runtime_reservations
 from kvcached.kv_cache_manager import KVCacheManager
+from kvcached.kv_geometry import PAGE_GRANULARITY
 from kvcached.observability import (
+    RuntimeReservationSnapshot,
     build_runtime_snapshot,
     get_registered_kv_cache_pool_operation_snapshot_dicts,
     get_registered_kv_cache_pool_operation_snapshots,
@@ -27,6 +30,7 @@ from kvcached.tp_ipc_util import (
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
     PAGE_SIZE,
+    KVCachedConfigError,
     get_kvcached_logger,
     get_page_size_for_block,
     normalize_gpu_device,
@@ -136,6 +140,7 @@ def shutdown_kvcached() -> bool:
     _created_kv_tensor_capacity.clear()
     if not _kvcached_initialized:
         clear_registered_kv_cache_pools(integration="vllm")
+        runtime_reservations.clear_runtime_owned_reservations(integration="vllm")
         return True
 
     if not stop_worker_listener_threads():
@@ -158,6 +163,7 @@ def shutdown_kvcached() -> bool:
         return False
     _shutdown_kvcached_impl()
     clear_registered_kv_cache_pools(integration="vllm")
+    runtime_reservations.clear_runtime_owned_reservations(integration="vllm")
     _kvcached_initialized = False
     _kvcached_device = None
     _async_sched = False
@@ -286,6 +292,50 @@ def _build_packed_kv_views(
     return tensors
 
 
+def _resolve_page_geometry(
+    logical_page_size_bytes: int,
+    padded_page_size_bytes: Optional[int],
+    num_k_or_v: int,
+    dtype: torch.dtype,
+    kernel_blocks_per_page: int,
+    block_size: int,
+    unified_pool: bool,
+) -> Tuple[int, int]:
+    """Return the physical page and per-buffer block sizes in bytes."""
+    page_size_bytes = (
+        logical_page_size_bytes
+        if padded_page_size_bytes is None
+        else padded_page_size_bytes
+    )
+    if page_size_bytes < logical_page_size_bytes:
+        raise ValueError(
+            f"physical page size ({page_size_bytes}) is smaller than the "
+            f"logical KV page ({logical_page_size_bytes})")
+    if page_size_bytes % num_k_or_v != 0:
+        raise ValueError(
+            f"physical page size ({page_size_bytes}) is not divisible by "
+            f"the K/V count ({num_k_or_v})")
+
+    block_mem_bytes = page_size_bytes // num_k_or_v
+    if block_mem_bytes % dtype.itemsize != 0:
+        raise ValueError(
+            f"per-buffer block size ({block_mem_bytes}) is not aligned to "
+            f"dtype size ({dtype.itemsize})")
+    if page_size_bytes != logical_page_size_bytes:
+        if unified_pool:
+            raise NotImplementedError("kvcached does not support padded hybrid attention pages")
+        # The scheduler stores bytes per token, the worker stores bytes per block.
+        if block_mem_bytes % block_size:
+            raise ValueError(
+                f"padded block size ({block_mem_bytes}) must give an integral "
+                f"number of bytes per token for block_size={block_size}")
+        if kernel_blocks_per_page > 1:
+            raise NotImplementedError(
+                "kvcached cannot represent a padded virtual KV page that is split "
+                "into multiple kernel blocks with one strided tensor view")
+    return page_size_bytes, block_mem_bytes
+
+
 def build_kv_views(
     raw_kv_tensors: List[torch.Tensor],
     kvcache_shape: Tuple[int, ...],
@@ -297,6 +347,7 @@ def build_kv_views(
     num_layers: int,
     kernel_block_size: Optional[int] = None,
     kv_layout: str = "NHD",
+    padded_page_size_bytes: Optional[int] = None,
 ) -> Tuple[List[torch.Tensor], int]:
     """Reinterpret already-allocated raw KV pools as per-layer KV views.
 
@@ -314,7 +365,8 @@ def build_kv_views(
     shape/stride from that one uniform block stride. The one exception is
     ``contiguous`` + ``kernel_block_size != block_size``, which raises: that
     branch reshapes at virtual-block granularity and has no kernel-block form
-    yet.
+    yet. ``padded_page_size_bytes`` is vLLM's unified physical page size;
+    when omitted, the logical tensor geometry is unchanged.
     """
     is_mla = attention_type == "MLA"
     unified_pool = attention_type == "HYBRID_LINEAR"
@@ -328,11 +380,14 @@ def build_kv_views(
     ratio = block_size // kernel_block_size
 
     if not is_mla and len(kvcache_shape) == 4:
+        logical_page_size_bytes = math.prod(kvcache_shape[1:]) * dtype.itemsize
+        if padded_page_size_bytes not in (None, logical_page_size_bytes):
+            raise NotImplementedError("kvcached: padded packed KV pages are not supported")
         views = _build_packed_kv_views(
             raw_kv_tensors, kvcache_shape, num_blocks_per_layer, block_size,
             kernel_block_size, dtype, num_layers, kv_layout,
         )
-        return views, math.prod(kvcache_shape[1:]) * dtype.itemsize
+        return views, logical_page_size_bytes
 
     if is_mla:
         blocks_dim_idx = 0
@@ -349,9 +404,18 @@ def build_kv_views(
     actual_kvcache_shape: List[int] = list(kvcache_shape)
     actual_kvcache_shape[blocks_dim_idx] = num_blocks_per_layer
 
-    page_size_bytes = math.prod(
+    logical_page_size_bytes = math.prod(
         actual_kvcache_shape[:blocks_dim_idx] + actual_kvcache_shape[blocks_dim_idx + 1:]
     ) * dtype.itemsize
+    page_size_bytes, block_mem_bytes = _resolve_page_geometry(
+        logical_page_size_bytes,
+        padded_page_size_bytes,
+        num_k_or_v,
+        dtype,
+        ratio,
+        block_size=block_size,
+        unified_pool=unified_pool,
+    )
 
     kernel_kvcache_shape: List[int] = list(actual_kvcache_shape)
     if ratio > 1:
@@ -362,11 +426,19 @@ def build_kv_views(
     if not _contiguous_layout:
         kv_tensors: List[torch.Tensor] = []
         if is_mla:
-            num_eles = math.prod(kernel_kvcache_shape)
-            kv_tensors = [
-                t.view(dtype=dtype)[:num_eles].view(kernel_kvcache_shape)
-                for t in raw_kv_tensors
-            ]
+            if page_size_bytes == logical_page_size_bytes:
+                num_eles = math.prod(kernel_kvcache_shape)
+                kv_tensors = [
+                    t.view(dtype=dtype)[:num_eles].view(kernel_kvcache_shape)
+                    for t in raw_kv_tensors
+                ]
+            else:
+                strides = list(torch.empty(kernel_kvcache_shape, device="meta").stride())
+                strides[blocks_dim_idx] = block_mem_bytes // dtype.itemsize
+                kv_tensors = [
+                    torch.as_strided(t.view(dtype=dtype), kernel_kvcache_shape, strides)
+                    for t in raw_kv_tensors
+                ]
         else:
             shape = list(kernel_kvcache_shape)
             strides = [0] * len(shape)
@@ -374,6 +446,11 @@ def build_kv_views(
             for i in range(len(shape) - 2, 1, -1):
                 strides[i] = strides[i + 1] * shape[i + 1]
             hidden_size_eles = strides[2] * shape[2]
+            block_stride_eles = (
+                block_mem_bytes // dtype.itemsize
+                if page_size_bytes != logical_page_size_bytes
+                else hidden_size_eles
+            )
             if unified_pool:
                 if blocks_dim_idx == 1:
                     strides[1] = 2 * hidden_size_eles
@@ -384,10 +461,10 @@ def build_kv_views(
             else:
                 v_offset_eles = gpu_mem_bytes_per_layer_k_or_v // dtype.itemsize
                 if blocks_dim_idx == 1:
-                    strides[1] = hidden_size_eles
+                    strides[1] = block_stride_eles
                     strides[0] = v_offset_eles
                 else:
-                    strides[0] = hidden_size_eles
+                    strides[0] = block_stride_eles
                     strides[1] = v_offset_eles
             for t in raw_kv_tensors:
                 kv_tensors.append(
@@ -409,19 +486,80 @@ def build_kv_views(
                 f"layout do not support kernel_block_size ({kernel_block_size}) "
                 f"!= block_size ({block_size}). Re-launch with "
                 "KVCACHED_CONTIGUOUS_LAYOUT=false.")
-        layer_elem_shape = actual_kvcache_shape[:blocks_dim_idx] + actual_kvcache_shape[blocks_dim_idx + 1:]
-        contiguous_shape = [num_blocks_per_layer, num_layers] + layer_elem_shape
-        num_eles = math.prod(contiguous_shape)
-        contiguous_tensor = raw_kv_tensors[0].view(dtype=dtype)[:num_eles].view(contiguous_shape)
-        kv_tensors = [
-            contiguous_tensor[:, i].permute(*permute_order) for i in range(num_layers)
-        ]
+        if page_size_bytes == logical_page_size_bytes:
+            layer_elem_shape = actual_kvcache_shape[:blocks_dim_idx] + actual_kvcache_shape[blocks_dim_idx + 1:]
+            contiguous_shape = [num_blocks_per_layer, num_layers] + layer_elem_shape
+            num_eles = math.prod(contiguous_shape)
+            contiguous_tensor = raw_kv_tensors[0].view(dtype=dtype)[:num_eles].view(contiguous_shape)
+            kv_tensors = [
+                contiguous_tensor[:, i].permute(*permute_order) for i in range(num_layers)
+            ]
+        else:
+            shape = list(kernel_kvcache_shape)
+            strides = list(torch.empty(shape, device="meta").stride())
+            page_stride_eles = page_size_bytes // dtype.itemsize
+            block_stride_eles = num_layers * page_stride_eles
+            kv_stride_eles = block_mem_bytes // dtype.itemsize
+            if is_mla:
+                strides[blocks_dim_idx] = block_stride_eles
+            elif blocks_dim_idx == 1:
+                strides[1] = block_stride_eles
+                strides[0] = kv_stride_eles
+            else:
+                strides[0] = block_stride_eles
+                strides[1] = kv_stride_eles
+            flat = raw_kv_tensors[0].view(dtype=dtype)
+            kv_tensors = [
+                torch.as_strided(
+                    flat,
+                    shape,
+                    strides,
+                    storage_offset=i * page_stride_eles,
+                )
+                for i in range(num_layers)
+            ]
 
     _set_legacy_block_copy_views(
         kv_tensors, raw_kv_tensors, num_blocks_per_layer, page_size_bytes,
         num_layers, is_mla or unified_pool, gpu_mem_bytes_per_layer_k_or_v,
     )
     return kv_tensors, page_size_bytes
+
+
+def register_runtime_owned_reservation(
+    device: str, pool_name: str, num_bytes: int, *, owner: Any,
+) -> None:
+    """Report live runtime-owned bytes; registration does not resize KV pools."""
+    runtime_reservations.register_runtime_owned_reservation(
+        device, pool_name, num_bytes, owner=owner, integration="vllm")
+
+
+def get_runtime_owned_reservation_breakdown(device: str) -> Dict[str, int]:
+    """Return reported runtime bytes by pool category for this integration."""
+    return runtime_reservations.get_runtime_owned_reservation_breakdown(
+        device, integration="vllm")
+
+
+def get_runtime_owned_reservation_bytes(device: str) -> int:
+    """Return reported runtime bytes on one device for this integration."""
+    return runtime_reservations.get_runtime_owned_reservation_bytes(
+        device, integration="vllm")
+
+
+def runtime_reservation_snapshots(
+    device: Optional[str] = None,
+) -> List[RuntimeReservationSnapshot]:
+    """Return immutable runtime reservation reports for this integration."""
+    return runtime_reservations.get_runtime_reservation_snapshots(
+        integration="vllm", device=device)
+
+
+def runtime_reservation_snapshot_dicts(
+    device: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Return JSON-serializable runtime reservation reports."""
+    return runtime_reservations.get_runtime_reservation_snapshot_dicts(
+        integration="vllm", device=device)
 
 
 def observability_snapshot():
@@ -463,6 +601,22 @@ def kv_cache_pool_operation_snapshot_dicts() -> List[Dict[str, Any]]:
     return get_registered_kv_cache_pool_operation_snapshot_dicts(integration="vllm")
 
 
+def _create_registered_kv_tensors(
+    num_blocks: int, layer_bytes: int, dtype_size: int, device: str, num_layers: int,
+    num_kv_buffers: int, group_id: int, unified_pool: bool, page_size: int,
+):
+    capacity = {
+        "num_blocks": num_blocks, "ftensor_bytes_per_layer": layer_bytes,
+        "num_layers": num_layers, "num_kv_buffers": num_kv_buffers, "page_size": page_size,
+    }
+    # A manager constructed first may map pages as soon as creation completes.
+    _validate_registered_managers(group_id, capacity)
+    raw = create_kv_tensors(layer_bytes, dtype_size, device, num_layers, num_kv_buffers=num_kv_buffers,
+                            group_id=group_id, unified_pool=unified_pool, page_size=page_size)
+    _created_kv_tensor_capacity[group_id] = capacity
+    return raw
+
+
 def alloc_kv_cache(
     kvcache_shape: Tuple[int, ...],
     block_size: int,
@@ -474,6 +628,7 @@ def alloc_kv_cache(
     group_id: int = 0,
     kernel_block_size: Optional[int] = None,
     return_meta: bool = False,
+    padded_page_size_bytes: Optional[int] = None,
 ) -> List[torch.Tensor]:
     """Allocate KV cache tensors for all supported attention types.
 
@@ -489,6 +644,9 @@ def alloc_kv_cache(
       - Packed KV: (num_blocks, head_num, block_size, 2 * head_dim)
     For MLA, kvcache_shape is expected to be:
       - (num_blocks, block_size, head_size)
+
+    ``padded_page_size_bytes`` must be provided when vLLM pads attention pages
+    during page-size unification. It controls both capacity and block strides.
 
     ``attention_type="HYBRID_LINEAR"`` selects the layout for hybrid
     models that mix full attention with linear attention (mamba/SSM).
@@ -563,7 +721,9 @@ def alloc_kv_cache(
             raise ValueError(f"Unsupported packed KV cache shape: {kvcache_shape}")
         blocks_dim_idx = 0
         permute_order = [0, 1, 2, 3]
-        block_mem_bytes = math.prod(kvcache_shape[1:]) * dtype.itemsize // 2
+        logical_page_size_bytes = math.prod(kvcache_shape[1:]) * dtype.itemsize
+        if padded_page_size_bytes not in (None, logical_page_size_bytes):
+            raise NotImplementedError("kvcached: padded packed KV pages are not supported")
     elif is_mla:
         # MLA shape: (num_blocks, block_size, head_size)
         if len(kvcache_shape) <= 2:
@@ -574,7 +734,7 @@ def alloc_kv_cache(
             )
         blocks_dim_idx = 0
         permute_order = list(range(len(kvcache_shape)))
-        block_mem_bytes = math.prod(kvcache_shape[1:]) * dtype.itemsize
+        logical_page_size_bytes = math.prod(kvcache_shape[1:]) * dtype.itemsize
     else:
         # MHA/GQA shape with K/V dimension
         if (len(kvcache_shape) <= 3
@@ -593,7 +753,19 @@ def alloc_kv_cache(
         else:
             raise ValueError(f"Unsupported kv cache shape: {kvcache_shape}")
 
-        block_mem_bytes = math.prod(kvcache_shape[2:]) * dtype.itemsize
+        logical_page_size_bytes = math.prod(
+            kvcache_shape[:blocks_dim_idx] + kvcache_shape[blocks_dim_idx + 1:]
+        ) * dtype.itemsize
+
+    page_size_bytes, block_mem_bytes = _resolve_page_geometry(
+        logical_page_size_bytes,
+        padded_page_size_bytes,
+        num_k_or_v,
+        dtype,
+        ratio,
+        block_size=block_size,
+        unified_pool=unified_pool,
+    )
 
     requested_num_blocks = kvcache_shape[blocks_dim_idx]
 
@@ -639,37 +811,13 @@ def alloc_kv_cache(
     # (= gpu_mem_bytes_per_layer_k_or_v * num_k_or_v) above, which already
     # accounts for both K and V.
     compound_num_kv_buffers = 1 if unified_pool else num_k_or_v
-    created_capacity = {
-        "num_blocks": num_blocks_per_layer,
-        "ftensor_bytes_per_layer": ftensor_bytes_per_layer,
-        "num_layers": num_layers,
-        "num_kv_buffers": compound_num_kv_buffers,
-        "page_size": page_size,
-    }
-    # Manager-first order: a KVCacheManager for this group may already exist,
-    # polling kv_tensors_created() from its _post_init thread and mapping
-    # pages as soon as it flips. Validate it against the geometry about to be
-    # created before create_kv_tensors() makes the tensors available for
-    # mapping (issue #437).
-    _validate_registered_managers(group_id, created_capacity)
-    raw_kv_tensors = create_kv_tensors(
-        ftensor_bytes_per_layer, dtype.itemsize, device, num_layers,
-        num_kv_buffers=compound_num_kv_buffers, group_id=group_id,
-        unified_pool=unified_pool,
-        page_size=page_size,
+    raw_kv_tensors = _create_registered_kv_tensors(
+        num_blocks_per_layer, ftensor_bytes_per_layer, dtype.itemsize, device, num_layers,
+        compound_num_kv_buffers, group_id, unified_pool, page_size,
     )
-
-    # Record the geometry actually created for this group so that
-    # get_kv_cache_manager() can refuse (or derive) a manager configuration
-    # that does not match it (issue #437).
-    _created_kv_tensor_capacity[group_id] = created_capacity
 
     actual_kvcache_shape: List[int] = list(kvcache_shape)
     actual_kvcache_shape[blocks_dim_idx] = num_blocks_per_layer
-
-    page_size_bytes = math.prod(
-        actual_kvcache_shape[:blocks_dim_idx] + actual_kvcache_shape[blocks_dim_idx + 1:]
-    ) * dtype.itemsize
 
     # Build a second shape expressed at kernel-block granularity. vLLM's zero
     # kernel and attention kernels index the KV tensor using ``kernel_bs``-
@@ -692,11 +840,19 @@ def alloc_kv_cache(
     elif not _contiguous_layout:
         kv_tensors = []
         if is_mla:
-            num_eles = math.prod(kernel_kvcache_shape)
-            kv_tensors = [
-                t.view(dtype=dtype)[:num_eles].view(kernel_kvcache_shape)
-                for t in raw_kv_tensors
-            ]
+            if page_size_bytes == logical_page_size_bytes:
+                num_eles = math.prod(kernel_kvcache_shape)
+                kv_tensors = [
+                    t.view(dtype=dtype)[:num_eles].view(kernel_kvcache_shape)
+                    for t in raw_kv_tensors
+                ]
+            else:
+                strides = list(torch.empty(kernel_kvcache_shape, device="meta").stride())
+                strides[blocks_dim_idx] = block_mem_bytes // dtype.itemsize
+                kv_tensors = [
+                    torch.as_strided(t.view(dtype=dtype), kernel_kvcache_shape, strides)
+                    for t in raw_kv_tensors
+                ]
         else:
             # Build attention view with as_strided. Two modes:
             #   split-half (default): K occupies [0, v_offset), V occupies
@@ -714,6 +870,11 @@ def alloc_kv_cache(
                 strides[i] = strides[i + 1] * shape[i + 1]
             # hidden_size_eles uses kernel_block_size (shape[2]), not block_size.
             hidden_size_eles = strides[2] * shape[2]  # = kernel_bs * h * d
+            block_stride_eles = (
+                block_mem_bytes // dtype.itemsize
+                if page_size_bytes != logical_page_size_bytes
+                else hidden_size_eles
+            )
             if unified_pool:
                 # Block-interleaved at kernel granularity: inter-(kernel-)block
                 # stride = 2*hidden_size; K/V dim stride = hidden_size.
@@ -726,10 +887,10 @@ def alloc_kv_cache(
             else:
                 v_offset_eles = gpu_mem_bytes_per_layer_k_or_v // dtype.itemsize
                 if blocks_dim_idx == 1:          # FlashAttn (2, N*ratio, ...)
-                    strides[1] = hidden_size_eles
+                    strides[1] = block_stride_eles
                     strides[0] = v_offset_eles
                 else:                             # FlashInfer (N*ratio, 2, ...)
-                    strides[0] = hidden_size_eles
+                    strides[0] = block_stride_eles
                     strides[1] = v_offset_eles
             for t in raw_kv_tensors:
                 kv_tensors.append(
@@ -761,13 +922,37 @@ def alloc_kv_cache(
                              storage_offset=i * 2 * hidden_size_eles)
             for i in range(num_layers)
         ]
-    else:
+    elif page_size_bytes == logical_page_size_bytes:
         layer_elem_shape = actual_kvcache_shape[:blocks_dim_idx] + actual_kvcache_shape[blocks_dim_idx + 1:]
         contiguous_shape = [num_blocks_per_layer, num_layers] + layer_elem_shape
         num_eles = math.prod(contiguous_shape)
         contiguous_tensor = raw_kv_tensors[0].view(dtype=dtype)[:num_eles].view(contiguous_shape)
         kv_tensors = [
             contiguous_tensor[:, i].permute(*permute_order) for i in range(num_layers)
+        ]
+    else:
+        shape = list(kernel_kvcache_shape)
+        strides = list(torch.empty(shape, device="meta").stride())
+        page_stride_eles = page_size_bytes // dtype.itemsize
+        block_stride_eles = num_layers * page_stride_eles
+        kv_stride_eles = block_mem_bytes // dtype.itemsize
+        if is_mla:
+            strides[blocks_dim_idx] = block_stride_eles
+        elif blocks_dim_idx == 1:
+            strides[1] = block_stride_eles
+            strides[0] = kv_stride_eles
+        else:
+            strides[0] = block_stride_eles
+            strides[1] = kv_stride_eles
+        flat = raw_kv_tensors[0].view(dtype=dtype)
+        kv_tensors = [
+            torch.as_strided(
+                flat,
+                shape,
+                strides,
+                storage_offset=i * page_stride_eles,
+            )
+            for i in range(num_layers)
         ]
 
     if not packed_kv:
@@ -782,6 +967,7 @@ def alloc_kv_cache(
         "gpu_mem_bytes_per_layer_k_or_v": gpu_mem_bytes_per_layer_k_or_v,
         "num_layers": num_layers,
         "dtype": dtype,
+        "page_size_bytes": page_size_bytes,
     }
 
     if not is_hybrid_linear:
@@ -927,6 +1113,7 @@ def _resolve_manager_num_blocks(
     num_layers: int,
     num_kv_buffers: int,
     group_id: int,
+    page_size: Optional[int] = None,
 ) -> int:
     """Validate or derive the manager's block capacity for ``group_id``.
 
@@ -953,7 +1140,7 @@ def _resolve_manager_num_blocks(
     if num_blocks is None:
         num_blocks = _created_capacity_num_blocks(record, block_mem_size, num_kv_buffers)
     _validate_manager_against_created_tensors(
-        record, num_blocks, block_mem_size, num_layers, num_kv_buffers, group_id
+        record, num_blocks, block_mem_size, num_layers, num_kv_buffers, group_id, page_size
     )
     return num_blocks
 
@@ -966,6 +1153,7 @@ def get_kv_cache_manager(
     num_kv_buffers: int = 2,
     group_id: int = 0,
     pool_name: Optional[str] = None,
+    permanent_block_ids: tuple[int, ...] = (),
 ) -> KVCacheManager:
     """Create and register the KVCacheManager for one KV cache group.
 
@@ -975,12 +1163,29 @@ def get_kv_cache_manager(
     manager is created first, ``alloc_kv_cache`` runs the same validation
     before creating the tensors.
     """
+    return _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_buffers,
+                                 group_id, pool_name, None, permanent_block_ids=permanent_block_ids)
+
+
+def _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_buffers,
+                          group_id, pool_name, page_size, *, permanent_block_ids=()) -> KVCacheManager:
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
 
+    block_bytes = block_size * cell_size
+    if block_bytes <= 0:
+        raise ValueError("KV block size in bytes must be positive")
+    resolved_page_size = get_page_size_for_block(block_bytes, PAGE_SIZE) if page_size is None else page_size
+    if page_size is not None and (page_size <= 0 or page_size % PAGE_GRANULARITY):
+        raise KVCachedConfigError("Manager page size must be a positive multiple of 2 MiB")
     num_blocks = _resolve_manager_num_blocks(
-        num_blocks, block_size, cell_size, num_layers, num_kv_buffers, group_id
+        num_blocks, block_size, cell_size, num_layers, num_kv_buffers, group_id, resolved_page_size
     )
+    if page_size is not None and num_blocks * block_bytes < page_size:
+        minimum = (page_size + block_bytes - 1) // block_bytes
+        raise KVCachedConfigError(
+            f"KV pool has {num_blocks} blocks and needs at least {minimum} for one physical page"
+        )
 
     manager = KVCacheManager(
         num_blocks,
@@ -995,7 +1200,9 @@ def get_kv_cache_manager(
         reserve_null_block=True,
         pool_name=pool_name,
         defer_physical_release=_async_sched,
-        page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
+        page_size=resolved_page_size,
+        permanent_block_ids=permanent_block_ids,
+        reserve_padding_together=bool(permanent_block_ids),
     )
     register_kv_cache_pool(
         manager,

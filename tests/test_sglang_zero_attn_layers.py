@@ -208,6 +208,7 @@ def _load_interfaces_under_stubs(monkeypatch):
     setattr(utils_module, "CONTIGUOUS_LAYOUT", False)
     setattr(utils_module, "PAGE_SIZE", 2 * 1024 * 1024)
     setattr(utils_module, "get_page_size_for_block", lambda block, page: page)
+    setattr(utils_module, "KVCachedConfigError", RuntimeError)
     setattr(utils_module, "get_kvcached_logger",
             lambda: types.SimpleNamespace())
     setattr(utils_module, "normalize_gpu_device", lambda device: device)
@@ -386,8 +387,9 @@ def _make_allocator_module(monkeypatch, with_native=True):
     def _kernel(*args, **kwargs):
         pass
 
-    alloc_mod.alloc_extend_kernel = _kernel
-    alloc_mod.alloc_decode_kernel = _kernel
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_kernel, alloc_decode_kernel=_kernel)
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
     return alloc_mod
 
 

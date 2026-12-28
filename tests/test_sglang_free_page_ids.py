@@ -206,8 +206,9 @@ def alloc_mod(monkeypatch, request):
     base = FakeLegacyBase if request.param == "legacy" else FakeModernBase
     module: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     module.BaseTokenToKVPoolAllocator = base
-    module.alloc_extend_kernel = _FakeKernel()
-    module.alloc_decode_kernel = _FakeKernel()
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_FakeKernel(), alloc_decode_kernel=_FakeKernel())
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
 
     patch = ElasticAllocatorPatch()
     assert patch.inject_elastic_allocator(module) is True
@@ -257,6 +258,28 @@ def test_token_free_still_works_outside_group(alloc_mod):
     allocator.free(FakeTensor([7, 8]))
 
     assert manager.free_calls == [[7, 8]]
+
+
+@pytest.mark.parametrize("size, copy_first", [(4096, True), (4097, False)])
+def test_paged_free_reduces_on_expected_device(alloc_mod, monkeypatch, size, copy_first):
+    allocator = _make_paged_allocator(alloc_mod)
+    indices = FakeTensor([12, 4, 13] + [4] * (size - 3))
+    copies = []
+
+    def copy_to_cpu():
+        copies.append(size)
+        return indices
+
+    monkeypatch.setattr(indices, "cpu", copy_to_cpu)
+    credits = []
+    monkeypatch.setattr("kvcached.integration.sglang.patches._sglang_budget_move",
+                        lambda manager, count: credits.append(count))
+
+    allocator.free(indices)
+
+    assert copies == ([size] if copy_first else [])
+    assert allocator.kvcached_allocator.free_calls == [[1, 3]]
+    assert credits == [2]
 
 
 def test_paged_free_page_ids_releases_exact_page_ids(alloc_mod):
@@ -331,14 +354,21 @@ def test_paged_clear_resets_group_state(alloc_mod):
     assert manager.free_calls == [[5]]
 
 
-def test_modern_group_defers_a_copy_of_the_tensor(monkeypatch):
+@pytest.mark.parametrize("method, original, mutated, expected", [
+    ("free_page_ids", 2, 9, 2),
+    ("free", 8, 36, 2),
+])
+def test_modern_group_defers_a_copy_of_the_tensor(
+    monkeypatch, method, original, mutated, expected,
+):
     _install_fake_torch(monkeypatch)
     _install_fake_sglang_utils(monkeypatch)
 
     module: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
     module.BaseTokenToKVPoolAllocator = FakeModernBase
-    module.alloc_extend_kernel = _FakeKernel()
-    module.alloc_decode_kernel = _FakeKernel()
+    kernels = types.SimpleNamespace(alloc_extend_kernel=_FakeKernel(), alloc_decode_kernel=_FakeKernel())
+    monkeypatch.setattr("kvcached.integration.sglang.patches._import_sglang_allocator_kernels",
+                        lambda: kernels)
     patch = ElasticAllocatorPatch()
     assert patch.inject_elastic_paged_allocator(module) is True
 
@@ -348,10 +378,10 @@ def test_modern_group_defers_a_copy_of_the_tensor(monkeypatch):
     )
     manager = allocator.kvcached_allocator
 
-    deferred = FakeTensor([2])
+    deferred = FakeTensor([original])
     allocator.free_group_begin()
-    allocator.free_page_ids(deferred)
-    deferred.data[0] = 9  # caller mutates its tensor after the deferred free
+    getattr(allocator, method)(deferred)
+    deferred.data[0] = mutated  # caller mutates its tensor after the deferred free
     allocator.free_group_end()
 
-    assert manager.free_calls == [[2]]
+    assert manager.free_calls == [[expected]]

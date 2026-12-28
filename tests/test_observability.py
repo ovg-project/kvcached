@@ -20,6 +20,7 @@ from kvcached.kv_geometry import backing_blocks_for_capacity  # noqa: E402
 from kvcached.observability import (  # noqa: E402
     KVCachePoolOperationSnapshot,
     KVCachePoolSnapshot,
+    RuntimeReservationSnapshot,
     RuntimeSnapshot,
     build_kv_cache_pool_operation_snapshot,
     build_kv_cache_pool_snapshot,
@@ -573,9 +574,7 @@ def test_pool_snapshot_reports_logical_capacity_beside_the_backing_extent():
 
 
 def test_pool_snapshot_logical_capacity_equals_the_backing_extent_without_a_limit():
-    """vLLM and the SGLang MHA pools size num_blocks to the capacity they
-    asked for, so the manager keeps logical_num_blocks unset and the two
-    fields agree. A manager-like without the attribute reads the same."""
+    """An absent or unset logical limit defaults to the backing extent."""
 
     class UnlimitedManager(FakeManager):
         logical_num_blocks = None
@@ -632,6 +631,15 @@ def test_manager_snapshot_counts_available_blocks_against_logical_capacity(monke
             indices, self.free_indices = self.free_indices[:count], self.free_indices[count:]
             return indices
 
+        def get_free_blocks(self):
+            return list(self.free_indices)
+
+        def alloc_exact(self, ids):
+            if not set(ids).issubset(self.free_indices):
+                return False
+            self.free_indices = [i for i in self.free_indices if i not in ids]
+            return True
+
         def free_batch(self, indices):
             self.free_indices.extend(indices)
             self.free_indices.sort()
@@ -659,6 +667,22 @@ def test_manager_snapshot_counts_available_blocks_against_logical_capacity(monke
                     return page
             raise RuntimeError("physical page pool exhausted")
 
+        def try_alloc_page_at(self, page_id):
+            if page_id not in self.allocatable_page_ids():
+                return None
+            page = self.inuse[page_id] = FakeInternalPage(page_id)
+            return page
+
+        def allocatable_page_ids(self, limit=None, neighbors=()):
+            free = [i for i in range(self.total_pages) if i not in self.inuse]
+            return list(dict.fromkeys([*free[:limit], *(p for p in neighbors if p in free)]))
+
+        def allocatable_page_snapshot(self, limit=None, neighbors=()):
+            return self.allocatable_page_ids(limit, neighbors), 0
+
+        def request_preallocation(self):
+            pass
+
         def free_pages(self, page_ids):
             for page_id in page_ids:
                 del self.inuse[page_id]
@@ -685,6 +709,17 @@ def test_manager_snapshot_counts_available_blocks_against_logical_capacity(monke
 
         def get_num_reserved_pages(self):
             return 0
+
+        def get_allocatable_block_capacity(self, block_mem_size, new_page_limit):
+            free_ids = (
+                page_id for page_id in range(self.total_pages)
+                if page_id not in self.inuse)
+            capacity = 0
+            for _, page_id in zip(range(max(0, new_page_limit)), free_ids):
+                start, end = FakeInternalPage.get_block_range(
+                    page_id, page_size, block_mem_size)
+                capacity += end - start
+            return capacity
 
         def get_resize_target(self):
             return -1
@@ -878,6 +913,7 @@ def test_sglang_manager_factory_registers_and_shutdown_clears_pool(monkeypatch):
     setattr(utils_module, "CONTIGUOUS_LAYOUT", False)
     setattr(utils_module, "PAGE_SIZE", 2 * 1024 * 1024)
     setattr(utils_module, "get_page_size_for_block", lambda block, page: page)
+    setattr(utils_module, "KVCachedConfigError", RuntimeError)
     setattr(utils_module, "get_kvcached_logger", lambda: types.SimpleNamespace())
     setattr(utils_module, "normalize_gpu_device", lambda device: device)
 
@@ -978,6 +1014,7 @@ def test_vllm_manager_factory_registers_and_shutdown_clears_pool(monkeypatch):
     setattr(utils_module, "CONTIGUOUS_LAYOUT", False)
     setattr(utils_module, "PAGE_SIZE", 2 * 1024 * 1024)
     setattr(utils_module, "get_page_size_for_block", lambda block, page: page)
+    setattr(utils_module, "KVCachedConfigError", RuntimeError)
     setattr(utils_module, "get_kvcached_logger", lambda: types.SimpleNamespace())
     setattr(utils_module, "normalize_gpu_device", lambda device: device)
 
@@ -1045,11 +1082,17 @@ def test_capabilities_distinguish_available_and_planned_surfaces():
     features = get_capabilities()["features"]
 
     assert features["operation_counters"] is True
-    assert features["runtime_reservation_reporting"] is False
-    # Landed in #414: the one write path on the surface.
+    assert features["runtime_reservation_reporting"] is True
+    # Landed in #414: revisioned allocator control.
     assert features["instance_memory_limit"] is True
     # Landed with #375 item (5): poll-only lifecycle readiness.
     assert features["lifecycle_readiness"] is True
+
+
+def test_capabilities_describe_runtime_reservation_reports():
+    capabilities = get_capabilities()
+    assert capabilities["runtime_reservation_snapshot_fields"] == list(
+        RuntimeReservationSnapshot.__dataclass_fields__)
 
 
 def test_capabilities_expose_backend_and_integration_records():

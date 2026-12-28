@@ -5,6 +5,7 @@
 import multiprocessing as mp
 import os
 import signal
+import socket
 import sys
 import types
 from pathlib import Path
@@ -84,15 +85,21 @@ def _signal_owner(writer, directory, entrypoint, replace, delivery, handler):
     if handler == "framework":
         signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGINT, interrupt)
-    try:
-        # Publishing readiness lets the parent signal immediately. Install the
-        # finally first so SIGINT cannot land between ready and cleanup scope.
-        writer.send(pid)
-        writer.close()
-        signal.pause()
-    finally:
-        frontend.kill_process_tree(os.getpid(), include_parent=False)
-        worker.join(5)
+    wake_reader, wake_writer = socket.socketpair()
+    with wake_reader, wake_writer:
+        wake_writer.setblocking(False)
+        previous_fd = signal.set_wakeup_fd(wake_writer.fileno())
+        try:
+            # A signal arriving before recv(), or on a native thread, must
+            # still wake the owner so its Python handler can unwind the stack.
+            writer.send(pid)
+            writer.close()
+            while True:
+                wake_reader.recv(1)
+        finally:
+            signal.set_wakeup_fd(previous_fd)
+            frontend.kill_process_tree(os.getpid(), include_parent=False)
+            worker.join(5)
 
 
 @pytest.mark.parametrize("entrypoint", ["sglang.launch_server", "sglang.cli.serve", "__main__"])

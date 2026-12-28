@@ -11,7 +11,11 @@ from kvcached.integration.patch_base import (
     is_integration_version_supported,
     log_patch_results,
 )
-from kvcached.integration.vllm.model_runner_v2 import KVLayoutV2Patch, ModelRunnerV2Patch
+from kvcached.integration.vllm.model_runner_v2 import (
+    ExtensibleKVConfigPatch,
+    KVLayoutV2Patch,
+    ModelRunnerV2Patch,
+)
 from kvcached.integration.vllm.model_runner_v2_028 import (
     VLLM_028_MRV2_RANGE,
     GPUModelRunnerV2Patch,
@@ -19,9 +23,8 @@ from kvcached.integration.vllm.model_runner_v2_028 import (
 from kvcached.integration.vllm.nixl_compat import NixlConnectorPatch
 from kvcached.integration.vllm.patches import (
     VLLM_ALL_RANGE,
+    VLLM_EXTENSIBLE_KV_RANGE,
     VLLM_MRV2_RANGE,
-    VLLM_V8_RANGE,
-    VLLM_V9_PLUS_RANGE,
     CoreEngineProcManagerPatch,
     ElasticBlockPoolPatch,
     EngineCorePatch,
@@ -30,9 +33,9 @@ from kvcached.integration.vllm.patches import (
     HybridBlockSizeAlignPatch,
     KVCacheCoordinatorPatch,
     KVCacheManagerAllocateSlotsPatch,
-    KVCacheManagerPatch,
     MambaPartialTailPatch,
     MPClientPatch,
+    SchedulerDemandPatch,
     TritonAttentionPatch,
 )
 from kvcached.utils import get_kvcached_logger
@@ -58,23 +61,23 @@ def _patch_vllm(_vllm: types.ModuleType) -> None:
 
     patch_manager.register_patches_with_versions(
         [
+            (ExtensibleKVConfigPatch(), VLLM_EXTENSIBLE_KV_RANGE),
             (NixlConnectorPatch(), VLLM_ALL_RANGE),
             (ElasticBlockPoolPatch(), VLLM_ALL_RANGE),
             (EngineCorePatch(), VLLM_ALL_RANGE),
             (MPClientPatch(), VLLM_ALL_RANGE),
-            # CoreEngineProcManager lives in vllm.v1.engine.utils from 0.10
-            (CoreEngineProcManagerPatch(), ">=0.10.0"),
-            (GPUModelRunnerPatch(), ">=0.8.4,<0.29.0"),
+            (CoreEngineProcManagerPatch(), VLLM_ALL_RANGE),
+            (GPUModelRunnerPatch(), ">=0.20.0,<0.29.0"),
             (GPUModelRunnerV2Patch(), VLLM_028_MRV2_RANGE),
             (ModelRunnerV2Patch(), VLLM_MRV2_RANGE),
             (KVLayoutV2Patch(), VLLM_MRV2_RANGE),
             (GPUWorkerPatch(), VLLM_ALL_RANGE),
             (HybridBlockSizeAlignPatch(), VLLM_ALL_RANGE),
-            (KVCacheCoordinatorPatch(), VLLM_V9_PLUS_RANGE),
-            (KVCacheManagerPatch(), VLLM_V8_RANGE),
+            (KVCacheCoordinatorPatch(), VLLM_ALL_RANGE),
             (KVCacheManagerAllocateSlotsPatch(), VLLM_ALL_RANGE),
-            (MambaPartialTailPatch(), ">=0.28.0,<0.31.0"),
-            (TritonAttentionPatch(), ">=0.9.0,<0.29.0"),
+            (SchedulerDemandPatch(), VLLM_ALL_RANGE),
+            (MambaPartialTailPatch(), MambaPartialTailPatch.supported_versions),
+            (TritonAttentionPatch(), ">=0.20.0,<0.29.0"),
         ]
     )
 

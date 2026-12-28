@@ -128,6 +128,16 @@ class Container:
                      "-v", f"{out_dir}:{OUT_IN_CONTAINER}", "-e", "HF_TOKEN",
                      "--entrypoint", "sleep", engine.image, "infinity"], check=True)
 
+    def host_gpu(self, i: int) -> str:
+        """Host index of the run's i-th GPU, which the container sees as i."""
+        return str(i) if self.gpus == "all" else self.gpus.split(",")[i]
+
+    def gpu_env(self, i: Optional[int] = None) -> dict[str, str]:
+        """Environment that puts a server on the run's i-th GPU, or, with
+        None, on all of the run's GPUs in their order. The container sees
+        only the run's GPUs, as 0, 1, ...; a local server sees the host's."""
+        return {} if i is None else {"CUDA_VISIBLE_DEVICES": str(i)}
+
     def exec(self, script: str, timeout: Optional[float] = None,
              input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
         flags = ["-i"] if input_bytes is not None else []
@@ -236,10 +246,25 @@ class LocalHost(Container):
     def __init__(self, engine: EngineSpec, name: str, gpus: str, out_dir: Path) -> None:
         self.engine = engine
         self.name = name
+        # A local server inherits this process's environment, so with --gpus
+        # all the run's GPUs are the ones an inherited CUDA_VISIBLE_DEVICES
+        # exposes, not the host indices 0, 1, ... Resolving them here keeps
+        # A (all of the run's GPUs), B (one of them), the memory sampler and
+        # the ballast on the same host devices, whatever the run inherited.
+        if gpus == "all":
+            inherited = [x.strip() for x in
+                         os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
+            if inherited:
+                gpus = ",".join(inherited)
         self.gpus = gpus
         self.gpu = "0" if gpus == "all" else gpus.split(",")[0]
         self.out_dir = out_dir
         self.out_path = str(out_dir)
+
+    def gpu_env(self, i: Optional[int] = None) -> dict[str, str]:
+        if i is None:
+            return {} if self.gpus == "all" else {"CUDA_VISIBLE_DEVICES": self.gpus}
+        return {"CUDA_VISIBLE_DEVICES": self.host_gpu(i)}
 
     def exec(self, script: str, timeout: Optional[float] = None,
              input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
@@ -361,13 +386,15 @@ def case_setup(case: Case) -> dict[str, Any]:
 
 
 def launch(ct: Container, case: Case, run_id: str, port: int,
-           extra_args: tuple[str, ...] = ()) -> Server:
+           extra_args: tuple[str, ...] = (),
+           extra_env: Optional[dict[str, str]] = None) -> Server:
     model = MODELS[case.model]
     case_dir = ct.out_dir / case.name
     case_dir.mkdir(parents=True, exist_ok=True)
 
     ipc = ipc_name(case.name, run_id)
     env = server_env(case, ipc)
+    env.update(extra_env or {})
     argv = server_argv(case.engine, model.hf_id, case.args() + extra_args, port)
     cmd = " ".join(f"{k}={v}" for k, v in env.items()) + " " + shlex.join(argv)
     (case_dir / "cmd.txt").write_text(cmd + "\n")
@@ -419,9 +446,9 @@ WORKLOAD = (
     "64 output tokens, one request at a time",
     "gen_conc: the same 9 prompts, all at once",
     "the prefix cache is reset",
-    "apc_0, apc_1, apc_2: 4 questions about one shared 1300-word document, greedy, "
-    "32 output tokens, one request at a time",
-    "apc_conc: the same 4 questions, all at once",
+    "apc_0, apc_1, apc_2: 4 prompts sharing a 1300-word document (excerpt continuations "
+    "for vLLM Qwen3.5-9B TP2, questions otherwise), greedy, 32 output tokens, one at a time",
+    "apc_conc: the same 4 prompts, all at once",
     "the server is stopped with SIGINT to its process group (E2E_STOP_SIGNAL), "
     "SIGKILL after 90 s",
 )
@@ -442,6 +469,13 @@ CHECKS = {
 }
 
 
+def apc_prompts_for(case: Case) -> list[str]:
+    # Native vLLM Qwen3.5-9B TP2 can disagree with itself on half the
+    # questions. Give both sides the same extractive task.
+    copy_spans = (case.engine, case.model, case.tp) == ("vllm", "qwen35_9b", 2)
+    return cl.apc_prompts(copy_spans=copy_spans)
+
+
 def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: float,
                     extra_args: tuple[str, ...] = ()) -> CaseResult:
     res = CaseResult(case.name)
@@ -455,9 +489,10 @@ def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: 
         res.phases["gen_seq"] = client.run_phase("gen_seq", cl.gen_prompts(), 64, 1)
         res.phases["gen_conc"] = client.run_phase("gen_conc", cl.gen_prompts(), 64, 9)
         res.add("prefix_cache_reset", client.reset_prefix_cache())
+        prompts = apc_prompts_for(case)
         for rnd in range(3):
-            res.phases[f"apc_{rnd}"] = client.run_phase(f"apc_{rnd}", cl.apc_prompts(), 32, 1)
-        res.phases["apc_conc"] = client.run_phase("apc_conc", cl.apc_prompts(), 32, 4)
+            res.phases[f"apc_{rnd}"] = client.run_phase(f"apc_{rnd}", prompts, 32, 1)
+        res.phases["apc_conc"] = client.run_phase("apc_conc", prompts, 32, 4)
         for name, phase in res.phases.items():
             res.add(f"{name}_ok", phase.all_ok,
                     "; ".join(f"{r.status} {r.error}" for r in phase.results if not r.ok)[:500])
@@ -549,11 +584,11 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
                 gpus: str, engines: dict[str, dict[str, Any]],
                 results: list[CaseResult]) -> None:
     """Record what this run tested, for the CI results issue (tools/ci/report.py)."""
-    from e2e import elastic, limit
+    from e2e import elastic, limit, priority
 
     setups = [{"name": r.name, **r.log["setup"]} for r in results if "setup" in r.log]
     hf_ids = {s["hf_id"] for s in setups if "hf_id" in s}
-    hf_ids |= {s[k]["hf_id"] for s in setups for k in ("a", "b") if k in s}
+    hf_ids |= {s[k]["hf_id"] for s in setups for k in ("a", "b", "l", "h") if k in s}
     for engine, info in engines.items():
         info.update(env=dict(ENGINES[engine].env),
                     server=shlex.join(server_argv(engine, "MODEL", (), port)))
@@ -562,13 +597,65 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
         "stop_signal": os.environ.get("E2E_STOP_SIGNAL", "INT"),
         "model_revisions": {h: model_revision(hf_cache, h) for h in sorted(hf_ids)},
         "workload": WORKLOAD, "checks": CHECKS,
-        "cases": [s for s in setups if s.get("kind") not in ("elastic", "limit")],
+        "cases": [s for s in setups if s.get("kind") not in ("elastic", "limit", "priority")],
         "elastic": [s for s in setups if s.get("kind") == "elastic"],
         "elastic_workload": elastic.WORKLOAD, "elastic_checks": elastic.CHECKS,
         "limit": [s for s in setups if s.get("kind") == "limit"],
         "limit_workload": limit.WORKLOAD, "limit_checks": limit.CHECKS,
+        "priority": [s for s in setups if s.get("kind") == "priority"],
+        "priority_workload": priority.WORKLOAD, "priority_checks": priority.CHECKS,
     }
     (out / "setup.json").write_text(json.dumps(setup, indent=1))
+
+
+def hicache_patches_apply(ct: Container) -> tuple[Optional[bool], str]:
+    """Whether the kvcached installed where the servers run patches that
+    SGLang's HiCache, with the reason; None when it cannot tell. The answer
+    comes from kvcached's own range, so it cannot differ from what the server
+    registers."""
+    code = ("import json, importlib.metadata as md\n"
+            "from kvcached.integration.sglang.hicache import HICACHE_RANGE\n"
+            "from kvcached.integration.version_utils import VersionRange\n"
+            "v = md.version('sglang')\n"
+            "print(json.dumps([VersionRange(HICACHE_RANGE).contains(v), v, HICACHE_RANGE]))")
+    unknown = "could not read SGLang's version or kvcached's HICACHE_RANGE"
+    try:
+        proc = ct.exec(f"cd /tmp && python3 -c {shlex.quote(code)}", timeout=300)
+    except subprocess.TimeoutExpired:
+        return None, f"{unknown}: timed out"
+    try:
+        applies, version, rng = json.loads(proc.stdout.decode().strip().splitlines()[-1])
+    except (TypeError, ValueError, IndexError):
+        applies = None
+    if not isinstance(applies, bool):
+        error = proc.stderr.decode(errors="replace").strip().splitlines()[-1:]
+        return None, ": ".join([unknown] + [line[-300:] for line in error])
+    where = "inside" if applies else "outside"
+    return applies, f"SGLang {version} is {where} HICACHE_RANGE {rng}"
+
+
+def check_unified_retention(ct: Container, setup: CaseResult, out: Path, command: str) -> None:
+    """Run the unified HiCache retention test where the servers run. Its
+    patch is registered only for the SGLang versions in HICACHE_RANGE: on
+    another version the check is left out and the log says why, and a range
+    that cannot be read fails the check instead of skipping it."""
+    log = out / "sglang-unified-retention.log"
+    applies, detail = hicache_patches_apply(ct)
+    if applies is None:
+        setup.add("unified_hicache_retention", False, detail)
+        return
+    if not applies:
+        log.write_text(f"Not run: {detail}\n")
+        return
+    try:
+        proc = ct.exec(f"timeout 175s bash -c {shlex.quote(command)}", timeout=180)
+        output = proc.stdout + proc.stderr
+        passed = proc.returncode == 0 and b"PASSED " in proc.stdout
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.stdout or b"") + (exc.stderr or b"") + b"\nRetention check timed out\n"
+        passed = False
+    log.write_bytes(output)
+    setup.add("unified_hicache_retention", passed, "sglang-unified-retention.log")
 
 
 def main() -> int:
@@ -586,6 +673,7 @@ def main() -> int:
     ap.add_argument("--models", nargs="*", help="subset of the profile's models")
     ap.add_argument("--skip-elastic", action="store_true")
     ap.add_argument("--skip-limit", action="store_true")
+    ap.add_argument("--skip-priority", action="store_true")
     ap.add_argument("--skip-cases", action="store_true",
                     help="run only the elastic and limit tests")
     ap.add_argument("--local", action="store_true",
@@ -597,6 +685,8 @@ def main() -> int:
     ap.add_argument("--elastic-gpu-mib", type=int, default=0,
                     help="hold GPU memory during the elastic test so that only this much "
                          "is usable, to run it on a larger GPU than the CI one")
+    ap.add_argument("--priority-gpu-mib", type=int, default=0,
+                    help="the same, for the priority test")
     a = ap.parse_args()
 
     profile = PROFILES[a.profile]
@@ -619,6 +709,18 @@ def main() -> int:
                 if not a.no_install:
                     ct.install_kvcached(a.repo, out / f"{engine}-install.log")
                 setup.add("install_kvcached", True)
+                if engine == "sglang" and a.profile == "basic" and not a.skip_cases:
+                    tests_dir = str(a.repo.resolve() / "tests") if a.local else f"{SRC_IN_CONTAINER}/tests"
+                    if a.no_install and not a.local:
+                        tests_dir = "/tmp/kvcached-e2e-tests"
+                        sh(DOCKER + ["cp", str(a.repo.resolve() / "tests"), f"{ct.name}:{tests_dir}"], check=True)
+                    retention_test = (f"{tests_dir}/test_sglang_unified_page_aware_eviction.py"
+                                      "::test_hicache_retention_preserves_unified_host_backups")
+                    command = f"cd /tmp && python3 -m pytest -q -rA {shlex.quote(retention_test)}"
+                    if not a.local:
+                        command = ("(python3 -c 'import pytest' || python3 -m pip install -q 'pytest>=8,<9') && "
+                                   + command)
+                    check_unified_retention(ct, setup, out, command)
                 containers[engine] = ct
                 engine_info[engine] = {"image": spec.image, "digest": ct.image_digest(),
                                        **ct.versions()}
@@ -637,6 +739,9 @@ def main() -> int:
         if not a.skip_elastic:
             models += [m for p in profile.elastic for m in (p.model_a, p.model_b)
                        if p.engine_a in containers and p.engine_b in containers]
+        if not a.skip_priority:
+            models += [m for p in profile.priority for m in (p.model_l, p.model_h)
+                       if p.engine_l in containers and p.engine_h in containers]
         hf_ids = list(dict.fromkeys(MODELS[m].hf_id for m in models))
         if hf_ids:
             # One cache for the run: every container mounts it.
@@ -676,6 +781,15 @@ def main() -> int:
                 if ct_a and ct_b:
                     results.append(run_elastic(ct_a, ct_b, pair, run_id, a.port,
                                                a.ready_timeout, a.elastic_gpu_mib))
+                    report(results[-1])
+
+        if not a.skip_priority:
+            from e2e.priority import run_priority
+            for prio in profile.priority:
+                ct_l, ct_h = containers.get(prio.engine_l), containers.get(prio.engine_h)
+                if ct_l and ct_h:
+                    results.append(run_priority(ct_l, ct_h, prio, run_id, a.port,
+                                                a.ready_timeout, a.priority_gpu_mib))
                     report(results[-1])
 
         if not a.skip_limit:
