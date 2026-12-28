@@ -32,7 +32,7 @@ def load_native_step(source):
     return namespace["step_with_batch_queue"]
 
 
-def exercise_native_queue(native_step, deferred_sampling, worker_failure):
+def exercise_native_queue(native_step, deferred_sampling, worker_failure, overlap=False):
     from kvcached.integration.vllm.patches import EngineCorePatch
 
     events: list[Any] = []
@@ -75,7 +75,8 @@ def exercise_native_queue(native_step, deferred_sampling, worker_failure):
         else lambda: result("newer-result")
     )
     next_output = SimpleNamespace(total_num_scheduled_tokens=1,
-                                  pending_structured_output_tokens=deferred_sampling)
+                                  pending_structured_output_tokens=deferred_sampling,
+                                  has_structured_output_spec_decode=False)
 
     def update(*_):
         if manager.marker == 0:
@@ -88,10 +89,18 @@ def exercise_native_queue(native_step, deferred_sampling, worker_failure):
         get_grammar_bitmask=Mock(return_value=None), update_from_output=update,
         kv_cache_manager=SimpleNamespace(block_pool=SimpleNamespace(kv_cache_manager=manager)),
     )
+    engine.scheduler.should_schedule = engine.scheduler.has_requests
     engine.model_executor = SimpleNamespace(execute_model=Mock(return_value=newer),
                                            sample_tokens=Mock(return_value=newer))
     engine.batch_queue = deque([(older, object(), older)])
     engine.batch_queue_size = 2
+    engine.deferred_step = None
+    engine.num_executed_steps = 0
+    engine.is_mm_encoder_only = False
+    engine._wait_for_new_request = lambda queue: False
+    engine._wait_for_output = lambda future: future.result()
+    engine._untimed_iteration_details = lambda output: None
+    engine._attach_weight_version = lambda outputs: None
     engine.is_ec_consumer = True
     engine.is_pooling_model = False
     engine.check_for_draft_tokens = False
@@ -101,8 +110,23 @@ def exercise_native_queue(native_step, deferred_sampling, worker_failure):
     engine._attach_iteration_details = lambda *_: None
     engine._process_aborts_queue = lambda: None
 
+    if overlap:
+        engine.batch_queue_size = 3
+        pending = Mock()
+        pending.result.side_effect = lambda: result("pending-result")
+        shared = SimpleNamespace(shares_requests_with=lambda output: output is next_output)
+        engine.batch_queue.appendleft((pending, shared, pending))
+
     assert engine.step_with_batch_queue() == ({}, True)
-    assert events == ["older-result", "logical-free", "barrier", ("unmap", 1)]
+    if overlap:
+        assert engine.deferred_step is not None
+        assert events == ["older-result", "logical-free"]
+        assert engine.step_with_batch_queue() == ({}, False)
+        assert engine.deferred_step is None
+        assert events[:4] == ["older-result", "logical-free", "pending-result", "logical-free"]
+        assert events[4:] == ["barrier", ("unmap", 1)]
+    else:
+        assert events == ["older-result", "logical-free", "barrier", ("unmap", 1)]
     assert len(engine.batch_queue) == 1
     assert engine.batch_queue[0][0] is newer
     engine.scheduler.has_requests.return_value = False
@@ -124,4 +148,7 @@ def test_installed_native_queue_preserves_inflight_mapping(deferred_sampling, wo
         pytest.skip("requires an installed vLLM engine source")
     assert spec is not None and spec.origin is not None
     source = Path(spec.origin).parent / "v1/engine/core.py"
-    exercise_native_queue(load_native_step(source.read_text()), deferred_sampling, worker_failure)
+    step = load_native_step(source.read_text())
+    exercise_native_queue(step, deferred_sampling, worker_failure)
+    if deferred_sampling and "deferred_step" in step.__code__.co_names:
+        exercise_native_queue(step, deferred_sampling, worker_failure, overlap=True)

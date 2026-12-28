@@ -19,9 +19,13 @@ from kvcached.integration.sglang.dsv4_pool_stats import (
 )
 from kvcached.integration.sglang.hicache import (
     HICACHE_RANGE,
+    HIRADIX_RANGE,
+    LEGACY_HOST_COPY_RANGE,
     HiCacheKVHostPoolPatch,
+    HiCacheLegacyMLARefusalPatch,
     HiCacheMambaHostPoolPatch,
     HiCacheMLAHostPoolPatch,
+    HiCacheMLARefusalPatch,
     HiCacheSizeSplitPatch,
     HiRadixCacheRetentionPatch,
     UnifiedHiCacheRetentionPatch,
@@ -77,6 +81,12 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
     if not is_integration_version_supported("sglang", SGLANG_ALL_RANGE):
         return
 
+    # Install before other patches import scheduler modules that capture the resolver.
+    if enable_kvcached():
+        from kvcached.integration.sglang.metrics import patch_scheduler_metrics
+
+        when_imported("sglang.srt.observability.metrics_collector")(patch_scheduler_metrics)
+
     # Create patch manager and register version-specific SGLang patches
     patch_manager = PatchManager("sglang")
 
@@ -91,8 +101,8 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (ElasticMambaPoolPatch(), SGLANG_ALL_RANGE),
             (ElasticHybridLinearKVPoolPatch(), SGLANG_ALL_RANGE),
             (QSAIndexPatch(), "==0.5.20"),
-            (DeepSeekV4RuntimeReservationPatch(), ">=0.5.13,<0.5.21.dev0"),
-            (DeepSeekV4KVPoolPatch(), ">=0.5.13"),
+            (DeepSeekV4RuntimeReservationPatch(), SGLANG_ALL_RANGE),
+            (DeepSeekV4KVPoolPatch(), ">=0.5.20"),
             (DeepSeekV4SWAAllocatorPatch(), ">=0.5.13"),
             (DeepSeekV4RunnerOwnershipPatch(), ">=0.5.13"),
             (DeepSeekV4RequestStatePatch(), ">=0.5.20"),
@@ -100,7 +110,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             # module globals, so apply these only after every pool alias.
             (SGLangLegacyVirtualKVCapacityPatch(), ">=0.5.13,<0.5.16"),
             (SGLangVirtualKVCapacityPatch(), ">=0.5.16"),
-            (ResidentDSAPoolPatch(), "==0.5.20"),
+            (ResidentDSAPoolPatch(), ">=0.5.20"),
             (SchedulerMemoryLeakPatch(), SGLANG_ALL_RANGE),
             # A kvcached pool can miss after admission. These turn the
             # miss into a retried prefill instead of a scheduler exit
@@ -124,18 +134,21 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (DeepSeekV4PoolStatsPatch(), ">=0.5.20"),
             (DeepSeekV4FullPoolCheckPatch(), ">=0.5.20"),
             (RadixCacheLimitPatch(), SGLANG_ALL_RANGE),
-            (PureSWARadixCacheLimitPatch(), ">=0.5.15"),
+            (PureSWARadixCacheLimitPatch(), ">=0.5.15,<0.5.21.dev0"),
             # Prefix caches that are not RadixCache subclasses.
             (UnifiedRadixCacheLimitPatch(), ">=0.5.13"),
-            (SWARadixCacheLimitPatch(), ">=0.5.13"),
-            (MambaRadixCacheLimitPatch(), ">=0.5.13"),
+            (SWARadixCacheLimitPatch(), ">=0.5.13,<0.5.21.dev0"),
+            (MambaRadixCacheLimitPatch(), ">=0.5.13,<0.5.21.dev0"),
             # Async copies can keep device KV locked past a retention update.
-            (HiRadixCacheRetentionPatch(), HICACHE_RANGE),
+            (HiRadixCacheRetentionPatch(), HIRADIX_RANGE),
             (UnifiedHiCacheRetentionPatch(), HICACHE_RANGE),
             # HiCache host copies that assume dense device layers.
-            (HiCacheKVHostPoolPatch(), HICACHE_RANGE),
-            (HiCacheMLAHostPoolPatch(), HICACHE_RANGE),
-            (HiCacheMambaHostPoolPatch(), HICACHE_RANGE),
+            (HiCacheKVHostPoolPatch(), LEGACY_HOST_COPY_RANGE),
+            (HiCacheMLAHostPoolPatch(), LEGACY_HOST_COPY_RANGE),
+            # MLA host pools moved to pool_host.mla in 0.5.16.
+            (HiCacheLegacyMLARefusalPatch(), ">=0.5.13,<0.5.16"),
+            (HiCacheMLARefusalPatch(), ">=0.5.16,<0.5.18"),
+            (HiCacheMambaHostPoolPatch(), LEGACY_HOST_COPY_RANGE),
             (HiCacheSizeSplitPatch(), HICACHE_RANGE),
         ]
     )
@@ -145,7 +158,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
 
     # A frontend client can import SGLang without the serving dependencies.
     version = VersionManager.get_instance().detect_version("sglang")
-    if enable_kvcached() and version and VersionRange("==0.5.20").contains(version):
+    if enable_kvcached() and version and VersionRange(">=0.5.20").contains(version):
         from kvcached.integration.sglang.scheduler.rank_coordination import patch_rank_coordination
 
         when_imported("sglang.srt.managers.scheduler")(patch_rank_coordination)

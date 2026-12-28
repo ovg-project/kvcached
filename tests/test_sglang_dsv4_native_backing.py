@@ -154,6 +154,41 @@ class Tensor:
         return len(self.values)
 
 
+@pytest.mark.parametrize("room", [0, 3, 100])
+def test_shared_prefix_capacity_scans_only_new_pages(room):
+    pages = [7, 3, 9, 2, 6, 5, 8, 1, 4, 10, 11]
+    reads = []
+
+    class Census(Tensor):
+        def __getitem__(self, index):
+            reads.extend(range(len(self))[index])
+            return super().__getitem__(index)
+
+    class QuotingManager(Manager):
+        def exact_recovery_quote(self, ids):
+            # Reserved ID 2 is already mapped.
+            return len(set(ids) - {2}), [], 0
+
+    # The pools have different boundaries. Page 3 is live, and the last
+    # physical page in each pool is a permanent sentinel.
+    pools = []
+    for width in (6, 3):
+        tail = (12 * width - 1) // 8
+        manager = QuotingManager(permanent_block_ids=[tail])
+        manager.page_allocator.get_avail_physical_bytes = lambda: room
+        backing = SWABacking(manager, native_pages=12, native_page_bytes=width,
+                             physical_page_bytes=8, permanent_pages=frozenset({0, tail}))
+        assert backing.acquire({3})
+        pools.append(backing)
+    expected = max(n for n in range(len(pages) + 1)
+                   if sum(len(p.missing_physical_pages(set(pages[:n])) - {2}) for p in pools) <= room)
+    result = MODULE.shared_prefix_capacity(tuple(pools), Census(pages), len(pages), len(pages), 1, 1)
+    assert result == (expected, expected == len(pages))
+    assert reads == list(range(len(reads)))
+    if room == 0:
+        assert reads == [0]
+
+
 class NativeChild:
     def __init__(self, page_size, prefix, output):
         self.page_size = page_size

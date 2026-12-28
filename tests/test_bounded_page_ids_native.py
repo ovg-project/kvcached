@@ -55,10 +55,10 @@ def _exercise(fail_map):
     try:
         manager.wait_ready(timeout=15)
         assert vmm_ops.set_instance_budget_limit(9 * page * layers, 1) == "applied"
-        blocks = manager.alloc(247)
-        assert blocks is not None and len(blocks) == 247
-        page3 = [b for b in blocks if b * block // page == 3]
-        assert len(page3) == 27
+        blocks = manager.alloc(255)
+        assert blocks is not None and len(blocks) == 255
+        page3 = [b for b in blocks if b * block // page <= 3 <= ((b + 1) * block - 1) // page]
+        assert len(page3) == 29
         live = torch.tensor([b * block for b in blocks if b not in page3], device=device)
         for tensor in tensors:
             tensor[live] = 37
@@ -68,17 +68,15 @@ def _exercise(fail_map):
             manager.free(page3)
             manager.trim()
             assert manager.page_allocator.get_avail_physical_pages() == 1
-            # Before the fix free order is [9, 3]: the empty page consumes
-            # the only forecast grant, hiding all 27 reusable blocks.
-            assert manager.available_size() == 27
+            assert manager.available_size() == len(page3)
             if fail_map:
                 # Fail the second layer's allocation after the first succeeds.
                 driver.kvcached_fault_arm(2, 0, 0)
-                assert manager.alloc(27) is None
+                assert manager.alloc(len(page3)) is None
                 assert driver.kvcached_fault_hits() == 1
                 driver.kvcached_fault_arm(0, 0, 0)
-                assert manager.available_size() == 27
-            assert manager.alloc(27) == page3
+                assert manager.available_size() == len(page3)
+            assert set(manager.alloc(len(page3))) == set(page3)
             for tensor in tensors:
                 assert torch.all(tensor[live] == 37).item()
                 for b in page3:
@@ -93,8 +91,8 @@ def _exercise(fail_map):
         assert manager.page_allocator.get_num_total_pages() == 9
         manager.clear()
         assert manager.null_block == [0]
-        blocks = manager.alloc(247)
-        assert blocks is not None and len(blocks) == 247
+        blocks = manager.alloc(255)
+        assert blocks is not None and len(blocks) == 255
         assert manager.available_size() == 0
     finally:
         driver.kvcached_fault_arm(0, 0, 0)

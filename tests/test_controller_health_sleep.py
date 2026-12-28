@@ -1,83 +1,84 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
 
-"""A health check must not probe the engine of a sleeping model.
+"""A model health check must not probe a sleeping or suspending engine."""
 
-A health request can fail a sleeping engine, so the router reports the model
-as "sleeping" instead, in the usual 200 response, and leaves it asleep.
-"""
-
-import json
+import asyncio
 import sys
-import time
-from contextlib import asynccontextmanager
 from pathlib import Path
 
+import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestServer
+from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "controller"))
 
-import frontend as frontend_module  # noqa: E402
-from router import LLMRouter  # noqa: E402
-from sleep_manager import SleepConfig, SleepManager  # noqa: E402
-from traffic_monitor import TrafficMonitor  # noqa: E402
+from frontend import MultiLLMFrontend  # noqa: E402
+from sleep_manager import SleepConfig  # noqa: E402
 
 
-@asynccontextmanager
-async def _engine(probes):
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_health_during_and_after_sleep(accepted):
+    probes: list[str] = []
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
     async def health(request):
         probes.append(request.path)
         return web.Response(text="ok")
 
+    async def sleep(request):
+        started.set()
+        await finish.wait()
+        return web.Response(status=200 if accepted else 500)
+
+    async def wake(request):
+        return web.Response()
+
     app = web.Application()
     app.router.add_get("/health", health)
-    server = TestServer(app)
-    await server.start_server()
-    try:
-        yield server.port
-    finally:
-        await server.close()
+    app.router.add_post("/sleep", sleep)
+    app.router.add_post("/wake_up", wake)
 
-
-def _router(port):
-    models = {"models": {"m": {"endpoint": {"host": "127.0.0.1", "port": port}}}}
-    sleep_manager = SleepManager(SleepConfig(), traffic_monitor=TrafficMonitor())
-    return LLMRouter(models, sleep_manager=sleep_manager,
-                     traffic_monitor=TrafficMonitor()), sleep_manager
-
-
-async def test_awake_model_is_probed():
-    probes: list[str] = []
-    async with _engine(probes) as port:
-        router, _ = _router(port)
+    async with TestServer(app) as engine:
+        endpoint = {"host": "127.0.0.1", "port": str(engine.port)}
+        url = f"http://127.0.0.1:{engine.port}"
+        frontend = MultiLLMFrontend(
+            port=0,
+            model_config_json={"models": {"m": {"endpoint": endpoint}}},
+            sleep_config=SleepConfig(vllm_models_config={"m": endpoint}),
+        )
         try:
-            status = await router.health_check("m")
+            async with TestClient(TestServer(frontend.app)) as client:
+                async def get(path):
+                    async with client.get(path) as response:
+                        assert response.status == 200
+                        return await response.json()
+
+                async def assert_not_ready():
+                    assert (await get("/health/m"))["health"][url] is False
+                    assert (await get("/health/all"))["health"]["m"][url] is False
+                    assert probes == []
+
+                pending = asyncio.ensure_future(client.post("/action/sleep/m"))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    await assert_not_ready()
+                    assert not (await get("/sleep/status"))["sleeping_models"]
+                finally:
+                    finish.set()
+                    result = await pending
+                    result.release()
+                assert result.status == (200 if accepted else 400)
+                sleeping = (await get("/sleep/status"))["sleeping_models"]
+                assert ("m" in sleeping) is accepted
+                if accepted:
+                    await assert_not_ready()
+                    async with client.post("/action/wakeup/m") as response:
+                        assert response.status == 200
+
+                assert (await get("/health/m"))["health"][url] is True
+                assert probes == ["/health"]
         finally:
-            await router.close()
-    assert list(status.values()) == [True]
-    assert probes == ["/health"]
-
-
-async def test_sleeping_model_is_reported_without_a_probe():
-    probes: list[str] = []
-    async with _engine(probes) as port:
-        router, sleep_manager = _router(port)
-        sleep_manager.sleeping_models["m"] = time.time()
-        try:
-            status = await router.health_check("m")
-            all_status = await router.health_check("all")
-
-            frontend = object.__new__(frontend_module.MultiLLMFrontend)
-            frontend.router = router
-            request = type("Request", (), {"match_info": {"model_name": "m"}})()
-            response = await frontend.handle_model_health(request)
-        finally:
-            await router.close()
-    assert list(status.values()) == ["sleeping"]
-    assert list(all_status["m"].values()) == ["sleeping"]
-    assert response.status == 200
-    assert list(json.loads(response.text)["health"].values()) == ["sleeping"]
-    assert probes == []
-    assert "m" in sleep_manager.sleeping_models
+            await frontend.router.close()

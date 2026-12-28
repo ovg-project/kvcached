@@ -37,6 +37,10 @@ def declared_payload(config: Any) -> int:
         raise KVCachedConfigError("kvcached CPU offloading does not support a rank without KV tensors")
     specs = {}
     for group in config.kv_cache_groups:
+        # vLLM 0.35 exposes the stage's local layers directly, possibly none.
+        if hasattr(group, "kv_cache_specs"):
+            specs.update(group.kv_cache_specs)
+            continue
         per_layer = getattr(group.kv_cache_spec, "kv_cache_specs", {})
         for name in group.layer_names:
             specs[name] = per_layer.get(name, group.kv_cache_spec)

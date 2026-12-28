@@ -73,12 +73,12 @@ def _priority_cache(parent_locked):
 def _poll_to_limit(cache, limit):
     """Drive the scheduler's bounded victim plan to a verdict for protocol tests."""
     plan = retention._VictimPlan()
-    demand, _, proposer = retention._group_demand(cache, limit, True)
+    demand, _, proposer, _ = retention._group_demand(cache, limit, True)
     while demand:
         result = plan.poll(cache, demand, proposer, False)
         if result is not None:
             return result
-        demand, _, proposer = retention._group_demand(cache, limit, False)
+        demand, _, proposer, _ = retention._group_demand(cache, limit, False)
     return True
 
 
@@ -115,9 +115,9 @@ def test_limit_shrink_polls_once_per_call(monkeypatch):
     limits = []
     group_demand = retention._group_demand
 
-    def count_demand(cache, limit, changed):
+    def count_demand(cache, limit, changed, **kwargs):
         limits.append(limit)
-        return group_demand(cache, limit, changed)
+        return group_demand(cache, limit, changed, **kwargs)
 
     monkeypatch.setattr(retention, "_group_demand", count_demand)
     target = cache.evictable_size_ - 2
@@ -129,6 +129,29 @@ def test_limit_shrink_polls_once_per_call(monkeypatch):
         assert len(limits) == calls
     assert result and order == [11, 10]
     assert set(limits) == {target}
+
+
+def test_write_back_full_host_keeps_scanning_device_victims():
+    cache, _, _ = _priority_cache(False)
+    root = cache.root_node
+    leaves = [Leaf(token, root) for token in range(retention._VICTIMS_PER_BATCH + 1)]
+    for node in leaves:
+        root.children[node.key[0]] = node
+        node.backuped = node is leaves[-1]
+    cache.evictable_leaves = set(leaves)
+    cache.evictable_size_ = len(leaves)
+    cache.evictable_host_leaves = set()
+    cache.cache_controller = SimpleNamespace(write_policy="write_back",
+                                             mem_pool_host=SimpleNamespace(available_size=lambda: 0))
+    cache.eviction_strategy.get_priority = lambda node: node.key[0]
+    retention._track_device_leaves(cache)
+    result = retention.evict_parallel_hicache(cache, 1)
+    for _ in range(12):
+        if result is not None:
+            break
+        result = retention.evict_parallel_hicache(cache, 0)
+    assert result is True
+    assert [node for node in leaves if node.evicted] == leaves[-1:]
 
 
 @pytest.mark.parametrize("still_needed", [0, 32])
@@ -556,7 +579,7 @@ def test_locked_parents_allow_full_victim_pages(monkeypatch, unified):
     accepted = []
     def count(vote, op):
         if op == dist.ReduceOp.MIN:
-            accepted.append(vote.numel())
+            accepted.append(vote.numel() - 1)  # Minus the host room.
 
     monkeypatch.setattr(retention, "_reduce_victims", count)
     cache.evictable_leaves = leaves
@@ -735,6 +758,40 @@ def test_zero_limit_skips_decode_storage_reservation(monkeypatch):
     assert queue._build_decode_prefix_match(req, root) is native
 
 
+def test_decode_window_bound_uses_request_prefix(monkeypatch):
+    module = ModuleType("sglang.srt.disaggregation.decode")
+    setattr(module, "DecodePrefixMatch", SimpleNamespace)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cache, _, _ = _priority_cache(False)
+    cache.tp_world_size = 2
+    cache._all_reduce = cache._enforce_prefix_cache_retention = cache.check_hicache_events = lambda *_: None
+    cache.prefix_device_indices = lambda req: req.indices
+    queue = SimpleNamespace(_build_decode_prefix_match=lambda req, result, *, max_prefix_len: max_prefix_len)
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, enable_decode_hicache=True,
+                                disagg_decode_prealloc_queue=queue, _engine_paused=False, process_input_requests=lambda _: None)
+    req = SimpleNamespace(req_pool_idx=None, extend_batch_idx=0, retracted_stain=False, session=None, output_ids=[], indices=())
+    root = SimpleNamespace(last_device_node=0)
+    monkeypatch.setattr(retention, "get_prefix_cache_retention_limit", lambda: 0)
+    retention.install_parallel_hicache_retention(scheduler)
+    match = queue._build_decode_prefix_match(req, root, max_prefix_len=8)
+    assert match.prefix_indices == () and match.l2_host_hit_length == match.l3_storage_hit_length == 0
+    req.retracted_stain = True
+    assert queue._build_decode_prefix_match(req, root, max_prefix_len=8) == 8
+
+
+def test_buffer_only_pp_skips_distributed_trim_and_preserves_callback():
+    # The mock records direct calls. It cannot show whether request finish
+    # actually trims the cache across pipeline stages.
+    calls: list[int] = []
+    cache = SimpleNamespace(cache_controller=SimpleNamespace(write_policy="write_through"), pp_size=2,
+                            host_memory_mode="buffer_only", _enforce_prefix_cache_retention=calls.append)
+    scheduler = SimpleNamespace(enable_hierarchical_cache=True, tree_cache=cache)
+    assert retention.parallel_trim_cache(scheduler) is None
+    retention.install_parallel_hicache_retention(scheduler)
+    cache._enforce_prefix_cache_retention(3)
+    assert calls == [3]
+
+
 def test_rid_based_buffer_pipeline_releases_only_cold_request_before_splice(monkeypatch):
     @dataclass
     class Match:
@@ -792,7 +849,8 @@ def test_lowering_limit_terminates_only_unowned_waiting_prefetches(monkeypatch, 
 
 
 @pytest.mark.parametrize("change", ["session", "flush", "request"])
-def test_paused_continuation_refreshes_after_tree_changes(monkeypatch, change):
+@pytest.mark.parametrize("pause_fields", [dict(_engine_paused=True), dict(pause_state=SimpleNamespace(paused=True))])
+def test_paused_continuation_refreshes_after_tree_changes(monkeypatch, change, pause_fields):
     root = Leaf(-1, None)
     children = []
     for token in range(0, 32, 2):
@@ -833,8 +891,9 @@ def test_paused_continuation_refreshes_after_tree_changes(monkeypatch, change):
                     child.parent.parent = cache.root_node
 
     cache._evict_backuped = evict
-    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, _engine_paused=True,
-                                session_controller=SimpleNamespace(sessions=sessions), process_input_requests=dispatch)
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True,
+                                session_controller=SimpleNamespace(sessions=sessions),
+                                process_input_requests=dispatch, **pause_fields)
     monkeypatch.setattr(retention, "get_prefix_cache_retention_limit", lambda: 0)
     retention.install_parallel_hicache_retention(scheduler)
     scheduler.process_input_requests([])
@@ -1438,17 +1497,21 @@ def test_retention_agrees_across_attention_and_pipeline_groups(tmp_path):
     torch.multiprocessing.spawn(_exercise, args=((tmp_path / "store").as_uri(),), nprocs=4)
 
 
-def test_unlimited_pipeline_keeps_native_scheduler_and_leaf_set(monkeypatch):
+@pytest.mark.parametrize("attn_dp_size", [1, 2])
+def test_unlimited_pipeline_keeps_native_scheduler_and_leaf_set(monkeypatch, attn_dp_size):
     cache = SimpleNamespace(pp_size=4, pp_rank=0, cache_controller=SimpleNamespace(write_policy="write_through"),
                             evictable_leaves=set(), check_hicache_events=lambda: None, _all_reduce=lambda *_: None)
-    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, ps=SimpleNamespace(attn_dp_size=1),
+    # SGLang 0.5.21+ keeps the attention topology in the runtime context.
+    parallel = SimpleNamespace(attn_dp_size=attn_dp_size)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace(get_parallel=lambda: parallel))
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, pp_group=object(),
                                 disaggregation_mode=SimpleNamespace(value="null"))
     votes = []
     monkeypatch.setattr(retention, "_reduce_victims", lambda data, op: votes.append(data.tolist()))
     monkeypatch.setattr(retention, "get_prefix_cache_retention_limit", lambda: -1)
     native_cache, native_scheduler = vars(cache).copy(), vars(scheduler).copy()
     retention.install_parallel_hicache_retention(scheduler)
-    assert votes == [[0, 0, 1, 0]]
+    assert votes == ([[0, 0, 1, 0]] if attn_dp_size == 1 else [])
     assert vars(scheduler) == native_scheduler and vars(cache) == native_cache
     assert cache.evictable_leaves is native_cache["evictable_leaves"]
 
@@ -1482,3 +1545,44 @@ def test_scheduler_installs_hook_after_cache_creation(monkeypatch, enabled):
     assert patch.apply(module)
     scheduler = Scheduler()
     assert caches == ([scheduler.tree_cache] if enabled else [])
+
+
+def test_hicache_shm_poll_carries_retention_votes_only_while_capped(monkeypatch):
+    cache, evicted, _ = _priority_cache(False)
+    cache.tp_world_size = 2
+    counts = []
+    exchange = object()
+    cache._shm_count_exchange = lambda: exchange
+    cache._all_reduce = lambda data, op: counts.append(data.numel())
+    cache._enforce_prefix_cache_retention = lambda _: None
+
+    def poll():
+        # 1.0.0 returns early after an SHM allgather. Its Gloo fallback
+        # carries two completion counts and the duplicate-reclaim digest.
+        if cache._shm_count_exchange() is None:
+            cache._all_reduce(torch.zeros(4, dtype=torch.int64), dist.ReduceOp.MIN)
+
+    cache.check_hicache_events = poll
+    scheduler = SimpleNamespace(tree_cache=cache, enable_hierarchical_cache=True, _engine_paused=False,
+                                is_fully_idle=lambda: False, process_input_requests=lambda _: None)
+    policy = retention.prefix_cache_retention._policy
+    monkeypatch.setattr(policy, "limit_tokens", 2)
+    monkeypatch.setattr(policy, "applied_revision", None)
+    retention.install_parallel_hicache_retention(scheduler)
+    assert cache._shm_count_exchange() is exchange
+    cache.check_hicache_events()
+    assert counts == [5]
+    assert evicted == [11]
+
+    monkeypatch.setattr(policy, "limit_tokens", -1)
+    monkeypatch.setattr(policy, "applied_revision", (1,))
+    scheduler.process_input_requests([])
+    cache.check_hicache_events()
+    assert counts == [5]
+
+    monkeypatch.setattr(policy, "limit_tokens", 1)
+    monkeypatch.setattr(policy, "applied_revision", (2,))
+    scheduler.process_input_requests([])
+    cache.check_hicache_events()
+    assert counts == [5, 5]
+    assert evicted == [11, 10]

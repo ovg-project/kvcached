@@ -76,6 +76,7 @@ All kvcached processes on a GPU must see the same `/dev/shm`.
 | `min` | not reclaimed below this | 0 |
 | priority | order of watermarks and reclaim | equal |
 | `headroom` | reserve kept from lower priorities | 0 |
+| `allow_running_reclaim` | allow peers to reclaim requests that are running on this instance | `true` |
 
 With the defaults, behavior is today's: first come, first served.
 
@@ -94,6 +95,11 @@ memory tier by tier, the lowest priority first within a tier: free pre-mapped
 pages, then evict prefix cache. Then the higher-priority instance uses its
 own prefix cache, and only after that are lower priorities' running requests
 preempted through the engine's own preemption.
+
+Set `allow_running_reclaim=False` on a donating instance to keep its running
+requests out of that last tier. It can still give empty pages and evictable
+prefixes within its reclaim floor. Priority, watermarks, and ordinary
+engine-local preemption still apply.
 
 ### 2.5 CPU tier
 

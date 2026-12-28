@@ -551,6 +551,7 @@ class FakeKV:
         self.req_pool_idx: Optional[int] = None
         self.mamba_pool_idx: Optional[torch.Tensor] = None
         self.mamba_ping_pong_track_buffer: Optional[torch.Tensor] = None
+        self.mamba_ping_pong_empty: Optional[List[bool]] = None
         self.mamba_next_track_idx: Optional[int] = None
         self.mamba_last_track_idx: Optional[int] = None
         self.mamba_needs_clear = False
@@ -1524,6 +1525,300 @@ def test_budget_round_ignores_the_mamba_group_preallocation(
     assert gloo.rounds == [[[2], [8]]]
 
 
+def _hybrid_adder(monkeypatch):
+    class PrefillAdder:
+        page_size = 1
+        rem_chunk_tokens = None
+        rem_total_token_offset = 0
+        is_hybrid_swa = is_all_swa = is_hybrid_ssm_cache = False
+        tree_cache = types.SimpleNamespace(disable=False)
+
+        def __init__(self):
+            self.can_run_list = []
+
+        def _lock_node(self, node):
+            return contextlib.nullcontext()
+
+        def add_one_req(self, req):
+            self.can_run_list.append(req)
+            self.rem_total_token_offset += len(req.full_untruncated_fill_ids) + 1
+            return "accepted"
+
+    policy = types.ModuleType("hybrid_policy")
+    setattr(policy, "PrefillAdder", PrefillAdder)
+    setattr(policy, "AddReqResult", types.SimpleNamespace(OTHER="queued"))
+    patch = patches.PrefillAdderDemandPatch()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda library: "0.5.20")
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    assert patch.apply(policy)
+    return PrefillAdder
+
+
+def _hybrid_scheduler(headroom, tokens=0, slots=0, lazy=False):
+    # Four blocks per page, 8 and 12 bytes per physical bundle respectively.
+    def manager(name, ready, cost):
+        return types.SimpleNamespace(
+            pool_name=name, page_size=4, block_mem_size=1,
+            backed_blocks=lambda: ready, _memory_limit_page_bundle_bytes=lambda: cost,
+            available_size=lambda: ready + headroom // cost * 4,
+            physical_headroom_bytes=lambda: headroom)
+
+    state = types.SimpleNamespace(kvcached_allocator=manager("mamba", slots, 12))
+    return types.SimpleNamespace(
+        waiting_queue=[object()],
+        token_to_kv_pool_allocator=types.SimpleNamespace(
+            kvcached_allocator=manager("mha", tokens, 8)),
+        req_to_token_pool=types.SimpleNamespace(
+            mamba_allocator=types.SimpleNamespace(mamba_pool=state),
+            enable_mamba_extra_buffer=True, enable_mamba_extra_buffer_lazy=lazy,
+            mamba_ping_pong_track_buffer_size=2))
+
+
+def _hybrid_req(rid, length=4):
+    req = FakeReq(rid)
+    setattr(req, "full_untruncated_fill_ids", list(range(length)))
+    return req
+
+
+@pytest.mark.parametrize("headroom,tokens,slots", [(32, 0, 0), (20, 3, 0), (20, 0, 2)])
+def test_hybrid_prefill_charges_growth_once_before_admission(monkeypatch, headroom, tokens, slots):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)()
+    # Neither pool, only Mamba, or only attention needs to evict. Even a
+    # large cache doesn't make either pool evict more than its shortfall.
+    adder.is_hybrid_ssm_cache = True
+    adder.tree_cache = types.SimpleNamespace(
+        disable=False, full_evictable_size=lambda: 16, mamba_evictable_size=lambda: 8)
+    first, second = _hybrid_req("a"), _hybrid_req("b")
+    with _sglang_budget_round(_hybrid_scheduler(headroom, tokens, slots)):
+        assert adder.add_one_req(first) == "accepted"
+        assert adder.add_one_req(second) == "queued"
+        assert adder.can_run_list == [first]
+    with _sglang_budget_round(_hybrid_scheduler(headroom, tokens, slots)):
+        assert type(adder)().add_one_req(second) == "accepted"
+
+
+@pytest.mark.parametrize("state,freed,expected", [
+    (4, 3, [(0, 3)]),
+    (4, 0, [(0, 3), (4, 0)]),
+    (0, 0, [(4, 0)]),
+])
+def test_hybrid_prefill_only_credits_confirmed_eviction(monkeypatch, state, freed, expected):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)
+    evictions = []
+    scheduler = _hybrid_scheduler(12)
+    attention = scheduler.token_to_kv_pool_allocator.kvcached_allocator
+    mamba = scheduler.req_to_token_pool.mamba_allocator.mamba_pool.kvcached_allocator
+    cache = types.SimpleNamespace(disable=False, full_evictable_size=lambda: 4,
+                                  mamba_evictable_size=lambda: state)
+    monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: types.SimpleNamespace)
+
+    def evict(tree, params):
+        assert tree is cache
+        evictions.append((params.num_tokens, getattr(params, "mamba_num", 0)))
+        if params.num_tokens:
+            attention.backed_blocks = lambda: params.num_tokens
+            return types.SimpleNamespace(num_tokens_evicted=params.num_tokens)
+        mamba.backed_blocks = lambda: freed
+        return types.SimpleNamespace(mamba_num_evicted=freed)
+
+    monkeypatch.setattr(patches, "evict_prefix_cache", evict)
+    req = _hybrid_req("head")
+    for outcome in ("queued", "accepted"):
+        batch = adder()
+        batch.is_hybrid_ssm_cache = True
+        batch.tree_cache = cache
+        with _sglang_budget_round(scheduler):
+            assert batch.add_one_req(req) == outcome
+            if outcome == "queued":
+                assert not evictions
+        assert evictions == expected
+
+
+@pytest.mark.parametrize("rollback,tp_head,tokens,slots,extra", [
+    (False, False, 11, 3, 12),
+    (True, False, 11, 6, 24),
+    (True, True, 6, 3, 12),
+])
+def test_hybrid_miss_posts_only_unbound_state_in_bytes(monkeypatch, rollback, tp_head, tokens, slots, extra):
+    _install_queue_groups(monkeypatch, None, 1)
+    if tp_head:
+        # A TP head can miss at allocation without an admission rejection.
+        monkeypatch.setattr(patches, "queue_cpu_groups", lambda: [object()])
+        monkeypatch.setattr(patches, "reduce_counts", lambda counts, groups, op: counts)
+    batch = _hybrid_adder(monkeypatch)()
+    scheduler = _hybrid_scheduler(12 if tp_head else 32)
+    manager = scheduler.token_to_kv_pool_allocator.kvcached_allocator
+    state = scheduler.req_to_token_pool.mamba_allocator.mamba_pool.kvcached_allocator
+    requests, posted = [], []
+    # Two decode blocks allocated after a TP miss do not back the retry.
+    allocated = 2 if tp_head else (0 if rollback else 4)
+    manager.take_step_alloc_blocks = iter([0, allocated, 0, 0]).__next__
+
+    def token_pages(n):
+        requests.append(("tokens", n))
+        return 2 if n else 0
+
+    def state_pages(n):
+        requests.append(("slots", n))
+        return -(-n // 4)
+
+    manager.demand_pages = token_pages
+    state.demand_pages = state_pages
+    manager.post_demand = lambda n, extra_bytes=0: posted.append((n, extra_bytes))
+    first = _hybrid_req("a")
+    setattr(first, "extend_input_len", 4)
+    scheduler.chunked_req = None
+    scheduler.tree_cache = FakeTreeCache(None)
+    scheduler.req_to_token_pool.mamba_allocator.free = lambda ids: None
+
+    class Scheduler:
+        def _get_new_batch_prefill_raw(self):
+            assert batch.add_one_req(first) == "accepted"
+            if not tp_head:
+                assert batch.add_one_req(_hybrid_req("b")) == "queued"
+            first.kv.mamba_pool_idx = torch.tensor(1)
+            if rollback:
+                raise SGLangPrefillCapacityMiss(
+                    types.SimpleNamespace(reqs=[first]), patches.KVCachePoolExhausted("late miss"))
+            first.kv.mamba_ping_pong_track_buffer = torch.tensor([2, 3])
+            return batch, None
+
+    module = types.ModuleType("hybrid_scheduler")
+    setattr(module, "Scheduler", Scheduler)
+    assert SchedulerCapacityMissPatch().patch_prefill_batch_builder(module)
+    with patches._sglang_demand_round(scheduler), _sglang_budget_round(scheduler):
+        Scheduler._get_new_batch_prefill_raw(scheduler)
+    with patches._sglang_demand_round(scheduler):
+        pass
+    # A committed request owns its slots. A rolled-back request needs them
+    # again, crossing the four-slot page boundary together with the waiter.
+    assert (first in scheduler.waiting_queue) == rollback
+    assert requests == [("tokens", tokens), ("slots", slots), ("tokens", 0)]
+    assert posted == [(2, extra), (0, 0)]
+
+
+def test_hybrid_prefill_accounts_for_backed_and_held_slots(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)
+    # Only one bundle can grow. The first chunk needs both unless there
+    # are backed tokens, free state slots or a pre-existing tracking buffer.
+    req = _hybrid_req("a")
+    for scheduler, expected in [
+        (_hybrid_scheduler(12), "queued"),
+        (_hybrid_scheduler(20), "accepted"),
+        (_hybrid_scheduler(12, tokens=4), "accepted"),
+        (_hybrid_scheduler(12, slots=2), "queued"),
+        (_hybrid_scheduler(12, slots=2, lazy=True), "accepted"),
+    ]:
+        with _sglang_budget_round(scheduler):
+            assert adder().add_one_req(req) == expected
+    req.kv.mamba_ping_pong_track_buffer = torch.tensor([1, 2])
+    with _sglang_budget_round(_hybrid_scheduler(12, slots=1)):
+        assert adder().add_one_req(req) == "accepted"
+
+
+def test_hybrid_prefill_mamba_only_shortfall(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)
+    scheduler = _hybrid_scheduler(0, tokens=32, slots=2)
+    # The independent pool's native token budget admits both requests.
+    # Each needs three slots, including its two tracking buffers.
+    with _sglang_budget_round(scheduler):
+        assert adder().add_one_req(_hybrid_req("short")) == "queued"
+
+    batch = adder()
+    batch.is_hybrid_ssm_cache = True
+    pinned = []
+
+    @contextlib.contextmanager
+    def pin(node):
+        pinned.append(node)
+        try:
+            yield
+        finally:
+            pinned.pop()
+
+    batch._lock_node = pin
+    batch.tree_cache = types.SimpleNamespace(
+        disable=False, full_evictable_size=lambda: 32, mamba_evictable_size=lambda: 3 if pinned else 4)
+    with _sglang_budget_round(scheduler):
+        assert batch.add_one_req(_hybrid_req("first")) == "accepted"
+        # Two backed plus three evictable slots cannot cover two requests.
+        assert batch.add_one_req(_hybrid_req("second")) == "queued"
+    assert not pinned
+
+
+def test_hybrid_prefill_evictable_tokens_are_whole_blocks(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)
+    for evictable, expected in [(3, "queued"), (4, "accepted")]:
+        batch = adder()
+        batch.page_size = 4
+        batch.per_req_token_overhead = 1
+        batch.is_hybrid_ssm_cache = True
+        batch.tree_cache = types.SimpleNamespace(
+            disable=False, full_evictable_size=lambda: evictable, mamba_evictable_size=lambda: 6)
+        with _sglang_budget_round(_hybrid_scheduler(0, tokens=2)):
+            assert batch.add_one_req(_hybrid_req("first")) == "accepted"
+            # Two prompts plus the native reservation require three blocks.
+            assert batch.add_one_req(_hybrid_req("second")) == expected
+
+
+def test_hybrid_prefill_prices_only_the_first_chunk_and_new_state(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)()
+    adder.rem_chunk_tokens = 4
+    with _sglang_budget_round(_hybrid_scheduler(20)):
+        assert adder.add_one_req(_hybrid_req("chunk", 64)) == "accepted"
+
+    # Only the slot handed out for this request was consumed from the
+    # preallocation. Its two tracking slots are still pending.
+    sched = _hybrid_scheduler(12, slots=2)
+    manager = sched.req_to_token_pool.mamba_allocator.mamba_pool.kvcached_allocator
+    req = _hybrid_req("cow")
+    req.kv.mamba_pool_idx = torch.tensor(1)
+    with _sglang_budget_round(sched):
+        patches._sglang_budget_move(manager, -1)
+        assert type(adder)().add_one_req(req) == "queued"
+        patches._sglang_budget_move(manager, 1)
+        assert type(adder)().add_one_req(req) == "accepted"
+
+
+def test_hybrid_prefill_does_not_charge_native_unified_state_twice(monkeypatch):
+    _install_queue_groups(monkeypatch, None, 1)
+    adder = _hybrid_adder(monkeypatch)()
+    adder._mamba_slot_cost = 12
+    with _sglang_budget_round(_hybrid_scheduler(12)):
+        assert adder.add_one_req(_hybrid_req("native")) == "accepted"
+
+
+def test_hybrid_prefill_tp_reuses_one_round_collective(monkeypatch, cpu_tensors):
+    gloo = FakeGloo(2)
+    _install_queue_groups(monkeypatch, gloo, 2)
+    adder = _hybrid_adder(monkeypatch)
+
+    def schedule(headroom):
+        batch = adder()
+        with _sglang_budget_round(_hybrid_scheduler(headroom)):
+            return [batch.add_one_req(_hybrid_req(rid)) for rid in ("a", "b")]
+
+    assert _run_ranks([lambda: schedule(64), lambda: schedule(32)]) == [
+        ["accepted", "queued"], ["accepted", "queued"]]
+    assert len(gloo.rounds) == 1
+
+    # Independent minima are conservative. Each rank can fit the first
+    # request using a different backed pool, so it must still make progress.
+    def first(tokens, slots):
+        with _sglang_budget_round(_hybrid_scheduler(12, tokens=tokens, slots=slots)):
+            return adder().add_one_req(_hybrid_req("head"))
+
+    assert _run_ranks([lambda: first(4, 0), lambda: first(0, 3)]) == [
+        "accepted", "accepted"]
+    assert len(gloo.rounds) == 2
+
+
 def test_budget_is_local_at_tp_size_one(monkeypatch, cpu_tensors):
     """A group of one opens no round: admission reads the local count and
     no collective runs."""
@@ -1898,33 +2193,205 @@ def test_budget_round_registers_from_the_allocator_split(
 
 
 @pytest.mark.parametrize("consumer", [-1, 0, 2])
-def test_an_unwound_batch_waits_for_its_hicache_loads(monkeypatch, consumer):
-    """Wait for this batch's loads before releasing its admission state."""
-    calls = []
+@pytest.mark.parametrize("peer_miss", [False, True])
+def test_an_unwound_batch_waits_for_its_hicache_loads(
+        monkeypatch, cpu_tensors, mamba_slot_allocator_cls, consumer, peer_miss):
+    """A failed batch has no forward to wait for its outstanding load."""
+    rank = Pipeline(monkeypatch, rows=1, mamba_slots=3, tokens=4 if peer_miss else 0,
+                    mamba_slot_allocator_cls=mamba_slot_allocator_cls)
+    req = FakeReq("retry")
+    rank.enqueue(req)
+    before = rank.free_state()
+    calls: List[int] = []
     monkeypatch.setattr(torch.cuda, "synchronize",
                         lambda: pytest.fail("must not synchronize the whole device"))
-    events = [
-        types.SimpleNamespace(finish_event=types.SimpleNamespace(
-            synchronize=lambda index=index: calls.append(("wait", index))))
-        for index in range(3)
-    ]
-    tree_cache = types.SimpleNamespace(
-        cache_controller=types.SimpleNamespace(
-            layer_done_counter=types.SimpleNamespace(events=events)),
-        dec_lock_ref=lambda node: calls.append(("unlock", node)))
-    mamba_allocator = types.SimpleNamespace(
-        free=lambda slots: calls.append(("free", slots.tolist())))
-    req = types.SimpleNamespace(
-        last_node="node",
-        kv=types.SimpleNamespace(holds_mamba=True, mamba_pool_idx=torch.tensor(7)))
-    scheduler = types.SimpleNamespace(tree_cache=tree_cache,
-                                      req_to_token_pool=types.SimpleNamespace(
-                                          mamba_allocator=mamba_allocator),
-                                      chunked_req=None, waiting_queue=[])
-    batch = types.SimpleNamespace(reqs=[req], hicache_consumer_index=consumer)
 
-    assert patches._unwind_prefill_admission(scheduler, batch, None, None) == [req]
-    wait = [("wait", consumer)] if consumer >= 0 else []
-    assert calls == wait + [("unlock", "node"), ("free", [7])]
-    assert req.kv.mamba_pool_idx is None
-    assert scheduler.waiting_queue == [req]
+    def wait(index):
+        calls.append(index)
+        assert req.kv.holds_kv and req.kv.holds_mamba
+        assert not rank.token_manager.free_calls
+        assert rank.mamba_manager is not None and not rank.mamba_manager.free_calls
+        assert rank.tree_cache.lock_calls == [("inc", req.last_node)]
+
+    events = [types.SimpleNamespace(finish_event=types.SimpleNamespace(
+        synchronize=functools.partial(wait, i))) for i in range(3)]
+    monkeypatch.setattr(FakeBatch, "hicache_consumer_index", consumer, raising=False)
+    monkeypatch.setattr(rank.tree_cache, "cache_controller", types.SimpleNamespace(
+        layer_done_counter=types.SimpleNamespace(events=events)), raising=False)
+
+    def verdict(local_miss):
+        assert local_miss != peer_miss
+        return True
+
+    monkeypatch.setattr(patches, "_sglang_group_capacity_miss", verdict)
+    assert rank.round()[0] is None
+    assert calls == ([consumer] if consumer >= 0 else [])
+    assert rank.free_state() == before
+    assert not req.kv.holds_kv and not req.kv.holds_mamba
+    assert rank.tree_cache.lock_calls[-1][:2] == ("dec", req.last_node)
+    assert rank.scheduler.waiting_queue == [req]
+
+    monkeypatch.setattr(patches, "_sglang_group_capacity_miss", lambda local: local)
+    if not peer_miss:
+        rank.token_manager.free_ids.extend(range(4))
+    assert rank.round()[0].reqs == [req]
+    assert calls == ([consumer] if consumer >= 0 else [])
+
+
+def test_prefill_retry_releases_owned_lock_and_parks_existing_chunk():
+    released: List[Any] = []
+    lock = object()
+    chunk = types.SimpleNamespace(
+        lock=object(), prefix_len=13, extend_end=27, inflight_middle_chunks=1)
+    fresh = types.SimpleNamespace(
+        lock=lock, last_node="different match", kv=FakeKV())
+    uncached = types.SimpleNamespace(lock=None, kv=FakeKV())
+    scheduler = types.SimpleNamespace(
+        tree_cache=types.SimpleNamespace(unlock=released.append),
+        req_to_token_pool=types.SimpleNamespace(), chunked_req=chunk, waiting_queue=[])
+
+    patches._unwind_prefill_admission(
+        scheduler, types.SimpleNamespace(reqs=[chunk, fresh, uncached]), chunk, None)
+
+    assert released == [lock, None]
+    assert fresh.lock is None
+    assert scheduler.waiting_queue == [fresh, uncached]
+    assert scheduler.chunked_req is chunk and chunk.lock is not None
+    assert chunk.extend_end == chunk.prefix_len
+    assert chunk.inflight_middle_chunks == 0
+
+
+def test_prefill_rollback_clears_tracking_slot_bitmap():
+    freed = []
+    pool = types.SimpleNamespace(mamba_allocator=types.SimpleNamespace(
+        free=lambda slots: freed.extend(slots.tolist())))
+    fresh, continuing = FakeReq("new"), FakeReq("continuing")
+    continuing.kv.mamba_ping_pong_track_buffer = torch.tensor([7, -1])
+    continuing.kv.mamba_ping_pong_empty = [False, True]
+    held = [patches._prefill_entry_state(req) for req in (fresh, continuing)]
+    fresh.kv.mamba_ping_pong_track_buffer = torch.tensor([-1, 3])
+    fresh.kv.mamba_ping_pong_empty = [True, False]
+
+    patches._release_prefill_allocations(pool, held)
+
+    assert freed == [3]
+    assert fresh.kv.mamba_ping_pong_empty is None
+    assert fresh.kv.mamba_ping_pong_track_buffer is None
+    assert continuing.kv.mamba_ping_pong_empty == [False, True]
+    assert continuing.kv.mamba_ping_pong_track_buffer.tolist() == [7, -1]
+
+
+def test_request_demand_uses_native_prefix_and_extend_end():
+    req = types.SimpleNamespace(prefix_len=5, extend_end=9, full_untruncated_fill_ids=range(16))
+    assert patches._sglang_request_need_tokens(req) == 11
+    assert patches._sglang_prefill_input_blocks(types.SimpleNamespace(can_run_list=[req]), 4) == 1
+
+
+@pytest.mark.parametrize("short_rank", [None, "local", "peer"])
+def test_streaming_handoff_waits_for_peer_verdict(monkeypatch, cpu_tensors, short_rank):
+    taken = []
+    class Session:
+        def __init__(self):
+            self.slots = {}
+
+        def take(self, req):
+            taken.append(req)
+            if req.session.session_id not in self.slots:
+                self.slots[req.session.session_id], req.lock = req.lock, None
+
+    session = Session()
+    first: Any = FakeReq("first")
+    continuing: Any = FakeReq("continuing")
+    first.session = types.SimpleNamespace(streaming=True, session_id="new")
+    continuing.session = types.SimpleNamespace(streaming=True, session_id="old")
+    first.lock = object()
+    continuing.lock = None
+    lock = first.lock
+    prior = object()
+    session.slots["old"] = prior
+    patch = patches.ScheduleBatchCapacityMissPatch()
+    patch.defer_session_handoff(types.SimpleNamespace(StreamingSession=Session))
+
+    allocator, _ = _token_allocator(0)
+
+    def allocate(batch):
+        for req in batch.reqs:
+            session.take(req)
+        assert session.slots == {"old": prior}
+        if short_rank == "local":
+            allocator.alloc(1)
+        return "allocated"
+
+    module = types.ModuleType("batch")
+    setattr(module, "alloc_for_extend", allocate)
+    assert patch.patch_alloc_for_extend(module)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+    monkeypatch.setattr(patches, "_sglang_group_capacity_miss", lambda local: local or short_rank == "peer")
+    batch = types.SimpleNamespace(req_to_token_pool=object(), reqs=[first, continuing])
+    with patches._sglang_demand_round(types.SimpleNamespace()):
+        if short_rank:
+            with pytest.raises(patches.SGLangPrefillCapacityMiss) as caught:
+                module.alloc_for_extend(batch)
+            assert caught.value.batch is batch and batch.reqs == [first, continuing]
+            assert first.lock is lock and session.slots == {"old": prior} and not taken
+            miss = patches.native_prefill_allocation_miss()
+            if short_rank == "local":
+                assert miss is not None and miss.requests == (first, continuing)
+            else:
+                assert miss is None
+
+    short_rank = None
+    with patches._sglang_demand_round(types.SimpleNamespace()):
+        assert module.alloc_for_extend(batch) == "allocated"
+        assert patches.native_prefill_allocation_miss() is None
+    assert first.lock is None and session.slots == {"new": lock, "old": prior}
+    assert taken == [first, continuing]
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_failed_prefill_restores_request_list_owners(monkeypatch, resumed):
+    move_module = types.ModuleType("sglang.srt.managers.scheduler_components.request_list")
+
+    def move(reqs, target, *, at=None):
+        for req in reqs:
+            assert req.owner_list is not target
+            req.owner_list.remove(req)
+            req.owner_list = target
+        if at is None:
+            target.extend(reqs)
+        else:
+            target[at:at] = reqs
+
+    setattr(move_module, "move", move)
+    monkeypatch.setitem(sys.modules, move_module.__name__, move_module)
+
+    class Scheduler:
+        chunked_reqs: List[Any]
+
+        @property
+        def chunked_req(self):
+            return next(iter(self.chunked_reqs), None)
+
+    scheduler: Any = Scheduler()
+    scheduler.tree_cache = types.SimpleNamespace(unlock=lambda lock: None)
+    scheduler.req_to_token_pool = object()
+    first: Any = FakeReq("first")
+    second: Any = FakeReq("second")
+    tail: Any = FakeReq("tail")
+    launched = [first]
+    scheduler.chunked_reqs = [second]
+    scheduler.waiting_queue = [tail]
+    for req, owner in ((first, launched), (second, scheduler.chunked_reqs), (tail, scheduler.waiting_queue)):
+        req.lock, req.owner_list = object(), owner
+        req.prefix_len, req.extend_end = 7, 16
+    batch = types.SimpleNamespace(reqs=[first, second])
+    old = first if resumed else None
+    patches._unwind_prefill_admission(scheduler, batch, old, None)
+    assert not launched
+    assert scheduler.chunked_req is old
+    assert scheduler.waiting_queue == ([second, tail] if resumed else [first, second, tail])
+    for req in scheduler.waiting_queue:
+        assert req.owner_list is scheduler.waiting_queue
+    if resumed:
+        assert first.owner_list is scheduler.chunked_reqs and first.extend_end == 7
