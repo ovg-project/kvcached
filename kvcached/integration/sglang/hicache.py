@@ -26,12 +26,13 @@ from typing import Any, Callable, List, NamedTuple, Optional, Tuple
 
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
+from kvcached.integration.sglang import SGLANG_1X_RANGE
 from kvcached.integration.version_utils import VersionAwarePatch, version_range
 from kvcached.utils import KVCachedConfigError, get_kvcached_logger
 
 logger = get_kvcached_logger()
 
-HICACHE_RANGE = "stable,>=0.5.18,<0.5.24 || stable,>=1.0.0,<1.0.1"
+HICACHE_RANGE = f"stable,>=0.5.18,<0.5.24 || {SGLANG_1X_RANGE}"
 # 0.5.21 retired HiRadixCache. From 0.5.22 native host copies understand
 # strided KV and Mamba rows. Host pools take buffer descriptors from 0.5.23.
 HIRADIX_RANGE = "stable,>=0.5.18,<0.5.21"

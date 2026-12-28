@@ -36,6 +36,7 @@ import torch
 from kvcached import prefix_cache_retention
 from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
+from kvcached.integration.sglang import SGLANG_1X_RANGE
 from kvcached.integration.sglang.page_eviction import (
     evict_prefix_cache,
 )
@@ -47,6 +48,7 @@ from kvcached.integration.sglang.rank_groups import (
     reduce_counts,
     stage_cpu_groups,
 )
+from kvcached.integration.sglang.scheduler.admission import admission_module, admission_module_name
 from kvcached.integration.sglang.scheduler.pipeline import (
     managed_dsv4_allocator as _sglang_dsv4_demand_allocator,
     scheduler_parallel,
@@ -81,7 +83,7 @@ PAGED_FREE_CPU_UNIQUE_MAX_INDICES = 4096
 
 # SGLang jumped from 0.5.23 to 1.0.0. Keep the release windows separate so
 # intermediate source builds never pick up the shared patches by accident.
-SGLANG_ALL_RANGE = "stable,>=0.5.13,<0.5.24 || stable,>=1.0.0,<1.0.1"
+SGLANG_ALL_RANGE = f"stable,>=0.5.13,<0.5.24 || {SGLANG_1X_RANGE}"
 
 logger = get_kvcached_logger()
 
@@ -359,7 +361,8 @@ class _HybridPrefillBudget:
             return True
         # Each native check only evicts its own shortfall. An abundant
         # cache cannot pay for growth the other pool would still attempt.
-        if adder.is_hybrid_ssm_cache and max(token_bytes, state_bytes) > self.headroom:
+        has_state_cache = _sglang_has_state_cache(adder)
+        if has_state_cache and max(token_bytes, state_bytes) > self.headroom:
             cache = adder.tree_cache
             slots_due = self._shortfall(self.mamba, slot_need, self.headroom)
             blocks_due = self._shortfall(self.token, token_need, self.headroom)
@@ -375,7 +378,7 @@ class _HybridPrefillBudget:
         # Neither scalar check necessarily evicts when both pass separately.
         # Finish a partial batch first. For a blocked single-rank head, wait
         # until SGLang has unwound the match before asking its cache to evict.
-        if not selected and adder.is_hybrid_ssm_cache:
+        if not selected and has_state_cache:
             deficit = token_bytes + state_bytes - self.headroom
             slots_to_free = self._shortfall(self.mamba, slot_need, state_bytes - deficit)
             blocks_to_free = self._shortfall(self.token, token_need, token_bytes - deficit)
@@ -823,6 +826,13 @@ def _sglang_prefill_miss_is_backed(scheduler: Any, manager: Any, miss: int) -> b
     return False
 
 
+def _sglang_has_state_cache(adder: Any) -> bool:
+    if hasattr(adder, "is_hybrid_ssm_cache"):
+        return bool(adder.is_hybrid_ssm_cache)
+    # 1.0.1 no longer mirrors this cache property on PrefillAdder.
+    return bool(adder.tree_cache.supports_mamba())
+
+
 def _sglang_prefill_retry_budgets(adder: Any) -> Any:
     """Snapshot native resource budgets before a candidate temporarily pins cache."""
     memory = getattr(adder, "memory_budget", None)
@@ -832,7 +842,8 @@ def _sglang_prefill_retry_budgets(adder: Any) -> Any:
         window = "remaining_window_tokens" if hasattr(type(memory), "remaining_window_tokens") else "remaining_swa"
         has_window = adder.is_hybrid_swa
         has_slots = getattr(adder, "rem_mamba_slots", None) is not None
-        has_state_cache = adder.is_hybrid_ssm_cache
+        has_state_cache = has_slots and _sglang_has_state_cache(adder)
+        state_slots = getattr(memory, "has_state_slots", False)
 
         def capacities():
             values = [memory.remaining_total + memory.total_offset]
@@ -841,6 +852,13 @@ def _sglang_prefill_retry_budgets(adder: Any) -> Any:
             if has_slots:
                 free = memory.allocator.mamba_allocator.schedulable_available_size()
                 values.append(free + (memory.tree_cache.mamba_evictable_size() if has_state_cache else 0))
+            elif state_slots:
+                # Match fixed-pool PrefillBudget.state_slots_fit in 1.0.1.
+                cache = memory.tree_cache
+                free = memory.allocator.state_slots.schedulable_available_size()
+                if cache.supports_mamba() and not cache.request_mamba_only:
+                    free += cache.mamba_evictable_size(include_pinned=False)
+                values.append(free)
             return values
 
         before = capacities()
@@ -1023,7 +1041,7 @@ def _sglang_request_need_tokens(req: Any) -> int:
     max_new = max(0, int(getattr(params, "max_new_tokens", 0) or 0)
                   - len(getattr(req, "output_ids", ()) or ()))
     try:
-        from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+        CLIP_MAX_NEW_TOKENS = admission_module().CLIP_MAX_NEW_TOKENS
     except Exception:
         CLIP_MAX_NEW_TOKENS = 4096
     return max(0, len(fill) - prefix_len) + min(
@@ -4749,9 +4767,12 @@ class PrefillAdderDemandPatch(VersionAwarePatch, BasePatch):
     """
 
     library = "sglang"
-    target_module = "sglang.srt.managers.schedule_policy"
     target_class = "PrefillAdder"
     patch_name = "prefill_adder_demand"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.target_module = admission_module_name()
 
     def apply(self, policy_mod: types.ModuleType) -> bool:
         if not self.initialize_version_info():
@@ -4856,11 +4877,11 @@ class PrefillAdderDemandPatch(VersionAwarePatch, BasePatch):
         add_chunked = getattr(PrefillAdder, "add_chunked_req", None)
         if add_chunked is not None:
             @functools.wraps(add_chunked)
-            def add_chunked_req(self, req: Any) -> Any:
+            def add_chunked_req(self, req: Any, *args: Any, **kwargs: Any) -> Any:
                 count = len(self.can_run_list)
                 from kvcached.integration.sglang.dsv4_request_state import admit_candidate
 
-                result = admit_candidate(self, req, lambda: add_chunked(self, req), req)
+                result = admit_candidate(self, req, lambda: add_chunked(self, req, *args, **kwargs), req)
                 if result is req and len(self.can_run_list) == count:
                     _release_cuda_cache_for_parked_dsv4(self)
                 return result
