@@ -129,6 +129,7 @@ class CoordinationFixture(ContextTestCase):
 
         class Batch:
             transaction: Any
+            tree_cache: Any
             prepare_error: bool
             allocate: Any
             token_to_kv_pool_allocator: Any
@@ -196,6 +197,9 @@ class CoordinationFixture(ContextTestCase):
             def add_one_req(self, req, **kwargs):
                 if hasattr(self, "memory_budget"):
                     if not self.memory_budget.state_slots_fit(2):
+                        return Result.NO_TOKEN
+                    prepare = getattr(self.memory_budget, "prepare_state_slots", None)
+                    if prepare is not None and not prepare(2):
                         return Result.NO_TOKEN
                     self.accepted.append(req)
                     return self.budget_state()
@@ -338,11 +342,24 @@ class CoordinationFixture(ContextTestCase):
                 sys.modules, {"sglang.srt.mem_cache.prefill_budget": NS(PrefillBudget=budget)}
             ))
         self.Batch, self.Scheduler, self.Adder, self.Result = (Batch, Scheduler, Adder, Result)
+
+        def alloc_req_slots(storage, state, reqs, tree_cache):
+            # Static SGLang first calls ensure_mamba_capacity, then binds rows.
+            if tree_cache is not None and state is not None and not state.slots.slots_fit(1):
+                tree_cache.evict_for_alloc(NS(state_slots=1))
+            return storage.acquire(reqs)
+
+        class StateSlotsExhausted(RuntimeError):
+            pass
+
+        self.slot_error = StateSlotsExhausted
         self.context.enter_context(
             mock.patch.dict(
                 sys.modules,
                 {
-                    "sglang.srt.mem_cache.allocation": NS(alloc_req_slots=lambda storage, reqs: storage.acquire(reqs)),
+                    "sglang.srt.mem_cache.allocation": NS(alloc_req_slots=alloc_req_slots),
+                    "sglang.srt.mem_cache.kv.state_storage": NS(StateSlotsExhausted=StateSlotsExhausted),
+                    "sglang.srt.mem_cache.base_prefix_cache": NS(EvictParams=NS),
                     "sglang.srt.managers.scheduler": NS(Scheduler=Scheduler, NextBatchPlan=NS),
                     "sglang.srt.managers.schedule_batch": NS(ScheduleBatch=Batch),
                     "sglang.srt.managers.schedule_policy": NS(
@@ -754,7 +771,7 @@ class CoordinationTests(CoordinationFixture):
                 return [1]
 
             def allocate(batch):
-                allocation.alloc_req_slots(NS(acquire=acquire), batch.reqs)
+                allocation.alloc_req_slots(NS(acquire=acquire), None, batch.reqs, None)
                 evictions[rank] += 1
 
             batch.allocate = allocate
@@ -774,6 +791,80 @@ class CoordinationTests(CoordinationFixture):
             self.assertEqual(self.world.run(worker), [None] * 4)
             self.assertEqual(evictions, [1] * 4)
             self.assertTrue(all(tx.commit.call_count == 1 for tx in transactions))
+
+    def test_qsa_state_reclaim_waits_for_rollback_and_a_common_shortfall(self):
+        allocation = sys.modules["sglang.srt.mem_cache.allocation"]
+        # Rank 0 could replace a checkpoint but rank 3 cannot. Once a
+        # checkpoint is unlocked on rank 3, every peer can reclaim one.
+        free = [0, 1, 1, 0]
+        cached = [1, 1, 1, 0]
+        trace: list[list[str]] = [[] for _ in free]
+
+        def worker(rank):
+            runtime = coord._runtime(self.Scheduler(rank, 65536))
+            runtime.prefill_attempt = object()
+            runtime.record_qsa_miss = mock.Mock()
+            runtime.defer_prefill = mock.Mock()
+            batch = self.Batch([Req("prefill")], "EXTEND")
+            slots = NS(slots_fit=lambda n: free[rank] >= n, schedulable_available_size=lambda: free[rank])
+            state = NS(slots=slots, pending_request_slots=lambda table, req: 1, ckpt_pool=None)
+            batch.token_to_kv_pool_allocator = NS(_pipeline_index=object(), state=state)
+            batch.req_to_token_pool = NS(holds_state_slots=True, available_size=lambda: 1)
+            held = False
+
+            def acquire(reqs):
+                nonlocal held
+                if not free[rank]:
+                    raise self.slot_error()
+                held = True
+                free[rank] -= 1
+                return [1]
+
+            def rollback():
+                free[rank] += int(held)
+                trace[rank].append("rollback")
+
+            def evict(params):
+                self.assertEqual(params.mamba_num, 1)
+                self.assertGreater(cached[rank], 0)
+                cached[rank] -= 1
+                free[rank] += 1
+                trace[rank].append("reclaim")
+                return NS(mamba_num_evicted=1)
+
+            cache = batch.tree_cache = NS(
+                supports_mamba=lambda: True, request_mamba_only=False,
+                mamba_evictable_size=lambda: cached[rank], evict=evict,
+                evict_for_alloc=lambda demand: cached[rank] and evict(NS(mamba_num=demand.state_slots - free[rank])),
+            )
+            storage = NS(acquire=acquire, requests=batch.req_to_token_pool)
+
+            def allocate(batch):
+                allocation.alloc_req_slots(storage, state, batch.reqs, cache)
+                trace[rank].append("KV")
+
+            batch.allocate = allocate
+            batch.transaction = mock.MagicMock(qsa_held=[], rollback=rollback)
+            token = coord._ACTIVE.set(runtime)
+            try:
+                batch.prepare_for_extend()
+            finally:
+                coord._ACTIVE.reset(token)
+
+        with mock.patch.object(coord.PrefillAllocationTransaction, "create", side_effect=lambda b: b.transaction):
+            rejected = self.world.run(worker)
+            self.assertTrue(all(isinstance(e, coord.PrefillPrepareDeferred) for e in rejected), rejected)
+            self.assertEqual(cached, [1, 1, 1, 0])
+            self.assertEqual(free, [0, 1, 1, 0])
+            cached[3] = 1
+            self.world.rounds.clear()
+            retry = self.world.run(worker)
+            self.assertTrue(all(isinstance(e, coord.PrefillPrepareDeferred) for e in retry), retry)
+            self.assertEqual(trace, [["rollback", "rollback", "reclaim"]] * 4)
+            self.world.rounds.clear()
+            self.assertEqual(self.world.run(worker), [None] * 4)
+            self.assertEqual(cached, [0] * 4)
+            self.assertEqual(free, [0, 1, 1, 0])
 
     def test_qsa_checkpoint_consensus_before_result_callbacks(self):
         checkpoints = importlib.import_module(package.__name__ + ".qsa_checkpoints")
@@ -1071,6 +1162,23 @@ class SplitPlannerTests(CoordinationFixture):
 
 class SeparateBudgetTests(CoordinationFixture):
     separate_budget = True
+
+    def test_qsa_admission_defers_native_checkpoint_eviction(self):
+        def worker(rank):
+            scheduler = self.Scheduler(rank, 8192)
+            scheduler.token_to_kv_pool_allocator = NS(_pipeline_index=object())
+            adder = self.Adder(8192)
+            prepare = mock.Mock(return_value=True)
+            adder.memory_budget = NS(state_slots_fit=lambda count: True, prepare_state_slots=prepare)
+            token = coord._ACTIVE.set(coord.RankCoordinator(scheduler))
+            try:
+                adder.add_one_req(Req("qsa"))
+            finally:
+                coord._ACTIVE.reset(token)
+            self.assertIs(adder.memory_budget.prepare_state_slots, prepare)
+            return prepare.call_count, len(adder.accepted)
+
+        self.assertEqual(self.world.run(worker), [(0, 1)] * 4)
 
     def test_only_initial_state_slot_check_votes_before_asymmetric_budget_verdict(self):
         def worker(rank):
