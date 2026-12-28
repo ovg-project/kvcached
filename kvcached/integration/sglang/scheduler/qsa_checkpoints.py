@@ -1,12 +1,50 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Reserve optional radix checkpoints at the common batch-selection point."""
+"""Coordinate QSA radix checkpoint reservation and reclamation."""
 
 from contextvars import ContextVar
 from functools import wraps
 from weakref import finalize
 
 _checkpoint: ContextVar = ContextVar("kvcached_qsa_checkpoint", default=None)
+
+
+def reclaim_for_retry(batch, local_miss, runtime):
+    """After all ranks rolled back, reclaim only a jointly fundable retry."""
+    shortfall, evictable, error = 0, 0, None
+    try:
+        state = getattr(batch.token_to_kv_pool_allocator, "state", None)
+        # INT8 checkpoints cannot pay for requests in the working-state pool.
+        if state is not None and getattr(state, "ckpt_pool", None) is None:
+            cache, table = batch.tree_cache, batch.req_to_token_pool
+            if table.holds_state_slots and cache.supports_mamba() and not cache.request_mamba_only:
+                needed = sum(state.pending_request_slots(table, req) for req in batch.reqs)
+                shortfall = max(0, needed - state.slots.schedulable_available_size())
+                rows = sum(getattr(req.kv, "req_pool_idx", None) is None for req in batch.reqs)
+                # A row miss or a failed take despite sufficient space cannot
+                # be solved by discarding cached state.
+                if rows <= table.available_size() and (shortfall or not local_miss):
+                    if getattr(cache, "has_pinned_device_slots", False):
+                        evictable = cache.mamba_evictable_size(include_pinned=False)
+                    else:
+                        evictable = cache.mamba_evictable_size()
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    offers = runtime.exchange("qsa.reclaim_capacity", (shortfall, evictable), error=error)
+    count = max(need for need, _ in offers)
+    if not count or count > min(available for _, available in offers):
+        return False
+
+    # Use an explicit, common count. evict_for_alloc would independently
+    # subtract each rank's free slots and leave different prefixes behind.
+    freed = 0
+    try:
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+        freed = batch.tree_cache.evict(EvictParams(mamba_num=count)).mamba_num_evicted
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    return runtime.agree("qsa.reclaim_result", freed, error=error) >= count
 
 
 class CheckpointSlots:

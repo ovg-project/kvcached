@@ -22,6 +22,7 @@ def _initialize_kvcached_worker(runner: Any) -> None:
     from kvcached.integration.vllm import interfaces as kvi
     from kvcached.integration.vllm.patches import (
         _should_enable_async_sched,
+        _worker_device,
         stage_rank_and_size,
     )
 
@@ -31,7 +32,7 @@ def _initialize_kvcached_worker(runner: Any) -> None:
         world_size=size,
         pp_rank=get_pp_group().rank_in_group,
         is_worker=True,
-        device=str(runner.device),
+        device=_worker_device(runner),
         async_sched=_should_enable_async_sched(runner.vllm_config),
     )
 

@@ -26,6 +26,24 @@ def _mock_torch(monkeypatch, current_device=0):
     return torch
 
 
+@pytest.mark.parametrize("integration", ["vllm", "sglang"])
+@pytest.mark.parametrize("device", [None, "cuda", "hip"])
+def test_interface_resolves_device_before_listener(monkeypatch, integration, device):
+    torch = _mock_torch(monkeypatch, current_device=3)
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())
+    module_name = f"kvcached.integration.{integration}.interfaces"
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    interfaces = importlib.import_module(module_name)
+    listener = mock.Mock()
+    monkeypatch.setattr(interfaces, "start_worker_listener_thread", listener)
+    kwargs = {"tp_rank": 2, "world_size": 4, "device": device}
+    if integration == "vllm":
+        kwargs["is_worker"] = True
+    interfaces.init_kvcached(**kwargs)
+    listener.assert_called_once_with(2, 0, device_index=3)
+    torch.cuda.current_device.assert_called_once()
+
+
 def test_listener_thread_restores_cuda_device(monkeypatch, tmp_path):
     torch = _mock_torch(monkeypatch)
     monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())

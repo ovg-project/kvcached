@@ -826,13 +826,18 @@ def patch_rank_coordination(scheduler_module) -> bool:
     if allocation is not None and native_req_slots is not None:
         state_exhausted = getattr(sys.modules.get("sglang.srt.mem_cache.kv.state_storage"), "StateSlotsExhausted", ())
 
+        def take_qsa_slots(storage, state, reqs, tree_cache):
+            # Static storage still binds the rows, working state and tracking
+            # buffers. No tree means ensure_mamba_capacity cannot evict locally.
+            return native_req_slots(storage, state, reqs, None)
+
         @functools.wraps(native_req_slots)
         def alloc_req_slots(*args, **kwargs):
             runtime = _ACTIVE.get()
             if runtime is None or not runtime.qsa_slots_pending:
                 return native_req_slots(*args, **kwargs)
             try:
-                rows = native_req_slots(*args, **kwargs)
+                rows = take_qsa_slots(*args, **kwargs)
             except state_exhausted as exc:
                 raise PrefillAllocationMiss("native state slots exhausted") from exc
             if not runtime.vote_qsa_request_slots(rows is not None):
@@ -1196,6 +1201,9 @@ def patch_rank_coordination(scheduler_module) -> bool:
         budget: Any = getattr(self, "memory_budget", None)
         state_slots_fit: Any = getattr(budget, "state_slots_fit", None)
         own_slots_fit = getattr(budget, "__dict__", {}).get("state_slots_fit")
+        allocator = getattr(runtime.scheduler, "token_to_kv_pool_allocator", None)
+        defer_state = hasattr(budget, "prepare_state_slots") and getattr(allocator, "_pipeline_index", None) is not None
+        own_prepare = getattr(budget, "__dict__", {}).get("prepare_state_slots")
 
         initial_slot_check = True
 
@@ -1248,6 +1256,10 @@ def patch_rank_coordination(scheduler_module) -> bool:
             cache.init_load_back = coordinated_init_load_back
         if state_slots_fit is not None:
             budget.state_slots_fit = coordinated_slots_fit
+        if defer_state:
+            # 1.0.1 may evict after selection but before committing admission.
+            # Selection already priced these slots. Bind them in prepare_extend.
+            budget.prepare_state_slots = lambda state_slots: True
         try:
             try:
                 if not separate_budget and hasattr(self, "_mamba_gap_budget_for_req"):
@@ -1271,6 +1283,11 @@ def patch_rank_coordination(scheduler_module) -> bool:
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
+            if defer_state:
+                if own_prepare is None:
+                    del budget.prepare_state_slots
+                else:
+                    budget.prepare_state_slots = own_prepare
             if state_slots_fit is not None:
                 if own_slots_fit is None:
                     del budget.state_slots_fit
@@ -1503,14 +1520,15 @@ def patch_rank_coordination(scheduler_module) -> bool:
                             [str(req.rid) for req in self.reqs],
                         )
                         error = f"{type(exc).__name__}: {exc}"
-                    if runtime.qsa_slots_pending:
+                    local_slot_miss = runtime.qsa_slots_pending
+                    if local_slot_miss:
                         # An exception before the native helper returns still
                         # has to join peers waiting at the request-state vote.
                         if error is None and miss is None:
                             error = "static QSA prefill bypassed native request-slot acquisition"
                         runtime.vote_qsa_request_slots(False, error=error)
                     states = runtime.exchange(
-                        name + ".ready", {"ready": miss is None, "miss": miss}, error=error
+                        name + ".ready", {"ready": miss is None, "miss": miss, "slot_miss": local_slot_miss}, error=error
                     )
                     if all((state["ready"] for state in states)):
                         transaction.commit()
@@ -1526,7 +1544,11 @@ def patch_rank_coordination(scheduler_module) -> bool:
                         rollback_error = f"{type(exc).__name__}: {exc}"
                     runtime.exchange(name + ".allocation_rollback", True, error=rollback_error)
                     if transaction.qsa_held is not None:
-                        runtime.record_qsa_miss(self.reqs)
+                        from .qsa_checkpoints import reclaim_for_retry
+
+                        reclaim = any(s["slot_miss"] for s in states)
+                        if not reclaim or not reclaim_for_retry(self, local_slot_miss, runtime):
+                            runtime.record_qsa_miss(self.reqs)
                     runtime.defer_prefill(name + ".allocation", states)
                     raise PrefillPrepareDeferred()
             else:
