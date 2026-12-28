@@ -271,6 +271,8 @@ class MultiLLMFrontend:
                                 self.handle_sleep_candidates)
         self.app.router.add_post('/action/sleep/{model_name}',
                                  self.handle_model_sleep)
+        self.app.router.add_post('/action/reconcile_sleep/{model_name}',
+                                 self.handle_reconcile_sleep)
         self.app.router.add_post('/action/wakeup/{model_name}',
                                  self.handle_model_wakeup)
 
@@ -696,6 +698,8 @@ class MultiLLMFrontend:
             return web.Response(text=json.dumps({
                 "sleeping_models":
                 sleeping_models,
+                "sleep_transitions":
+                self.sleep_manager.get_sleep_transitions(),
                 "sleep_candidates":
                 candidates,
                 "auto_sleep_enabled":
@@ -781,6 +785,30 @@ class MultiLLMFrontend:
             return web.Response(text=json.dumps({"error": str(e)}),
                                 status=500,
                                 content_type='application/json')
+
+    async def handle_reconcile_sleep(self, request: web.Request) -> web.Response:
+        """Confirm a lost /sleep reply after independently checking the engine."""
+        model = request.match_info["model_name"]
+        if model not in self.router.models:
+            return web.json_response({"error": f"Model {model} not found"}, status=404)
+        if request.content_type != "application/json":
+            return web.json_response({"error": "Expected application/json"}, status=415)
+        try:
+            body = await request.json()
+        except (ValueError, LookupError):
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        if (not isinstance(body, dict)
+                or not isinstance(body.get("transition_id"), str)
+                or not body["transition_id"]
+                or not isinstance(body.get("offloaded"), bool)):
+            return web.json_response(
+                {"error": "Expected transition_id and a boolean offloaded"}, status=400)
+        confirmed = await self.sleep_manager.reconcile_unknown_sleep(
+            model, transition_id=body["transition_id"], offloaded=body["offloaded"])
+        if not confirmed:
+            return web.json_response(
+                {"error": "No matching unknown sleep transition"}, status=409)
+        return web.json_response({"model_name": model, "success": True})
 
     async def handle_model_wakeup(self, request: web.Request) -> web.Response:
         """Handle requests to wake up a sleeping model"""
