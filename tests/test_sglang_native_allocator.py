@@ -439,7 +439,6 @@ def _pool(cls: type, **attrs: Any) -> Any:
     (MHA(), 128, False),  # HiSparse and DCP widen the logical size.
     (Subclass(), 64, False),  # Specialized pools.
     (_pool(MLA, use_dsa=True), 64, False),
-    (_pool(MHA, allocation_label="SWA"), 64, False),
     (QSA(MHA()), 64, False),
     (HybridLinear(Subclass()), 64, False),
     (HybridLinear(_pool(MHA, size=32)), 64, False),
@@ -447,6 +446,26 @@ def _pool(cls: type, **attrs: Any) -> Any:
 def test_eligibility(kvcache, size, expected):
     assert native_allocator.native_backing_eligible(
         size, kvcache, (MHA, MLA), HybridLinear) is expected
+
+
+def test_standalone_pool_with_a_swa_label_is_not_eligible():
+    assert not native_allocator.native_backing_eligible(
+        64, _pool(MHA, allocation_label="SWA"), (MHA, MLA), HybridLinear)
+
+
+@pytest.mark.parametrize("kvcache,pipeline,expected", [
+    (_pool(MHA, allocation_label="Full"), False, True),
+    (_pool(MHA, allocation_label="SWA"), False, True),
+    (MLA(), False, True),  # An elastic MLA sub-pool carries no label.
+    (_pool(MHA, allocation_label="SWA"), True, False),  # A pipeline.
+    (MLA(), True, False),
+    (None, False, False),  # DSV4's full side.
+    (_pool(MHA, _kvcached_dsv4_backing=object()), False, False),  # DSV4.
+    (_pool(MHA, allocation_label="MiniMax MSA-v1 main NVFP4"), False, False),
+    (_pool(Subclass, allocation_label="SWA"), False, False),
+])
+def test_swa_sub_pool_eligibility(kvcache, pipeline, expected):
+    assert native_allocator.swa_sub_pool_eligible(64, kvcache, (MHA, MLA), pipeline) is expected
 
 
 def test_blocked_pipeline_keeps_the_elastic_allocator():
@@ -461,6 +480,126 @@ def test_blocked_pipeline_keeps_the_elastic_allocator():
 ])
 def test_zero_layer_pool_is_not_eligible(kvcache):
     assert not native_allocator.native_backing_eligible(64, kvcache, (MHA, MLA), HybridLinear)
+
+
+class SWAComposite:
+    """SGLang's SWA allocator, as far as its decode gate reads it."""
+
+    page_size = PAGE
+
+    def __init__(self, full_budget=100, swa_budget=100, swa_req_ring=False):
+        self.full_attn_allocator, self.full = make(budget=full_budget)
+        self.swa_attn_allocator, self.swa = make(budget=swa_budget)
+        self.swa_req_ring = swa_req_ring
+
+    def available_size(self):
+        return min(self.full_attn_allocator.available_size(),
+                   self.swa_attn_allocator.available_size())
+
+    def check_decode_capacity(self, *, num_tokens, tree_cache, requests=None, spec_algorithm=None):
+        children = native_allocator.swa_native_children(self)
+
+        def native_gate(allocator, **kwargs):
+            return allocator.available_size() >= kwargs["num_tokens"]
+
+        return native_allocator.check_swa_decode_capacity(
+            self, children, native_gate, num_tokens=num_tokens, tree_cache=tree_cache,
+            requests=requests, spec_algorithm=spec_algorithm)
+
+
+def test_swa_decode_gate_supplies_both_sides():
+    composite = SWAComposite()
+    assert composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert composite.full.live == composite.swa.live == {1, 2}
+    lens = [PAGE + 1] * 2
+    assert composite.full_attn_allocator.alloc_decode(lens, lens, None) == [1, 2]
+    assert composite.swa_attn_allocator.alloc_decode(lens, lens, None) == [1, 2]
+    assert Pages.reads == 0
+
+
+def test_swa_decode_gate_returns_both_sides_when_one_is_short(monkeypatch):
+    # The native gate passes on an overstated count; the SWA supply misses
+    # after the full side was supplied.
+    composite = SWAComposite(swa_budget=1)
+    monkeypatch.setattr(native_allocator, "_sglang_budget_available", lambda manager: 100)
+    assert not composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert composite.full.live == composite.swa.live == set()
+    assert list(composite.full_attn_allocator.free_pages) == []
+
+
+def test_swa_decode_gate_returns_both_sides_when_a_peer_misses(monkeypatch):
+    composite = SWAComposite()
+    monkeypatch.setattr(native_allocator, "_sglang_group_capacity_miss", lambda local: True)
+    assert not composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert composite.full.live == composite.swa.live == set()
+
+
+def test_swa_decode_gate_reads_a_non_native_sides_priority(monkeypatch):
+    # Only the full side is native; the other side's manager holds an ask.
+    composite = SWAComposite()
+    elastic_manager = object()
+    composite.swa_attn_allocator = types.SimpleNamespace(kvcached_allocator=elastic_manager)
+    monkeypatch.setattr(native_allocator, "_sglang_priority_decode_miss",
+                        lambda manager, requests: manager is elastic_manager)
+    assert not composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert composite.full.live == set()
+
+
+def test_swa_decode_gate_fails_when_the_smaller_side_is_short(demand_round):
+    composite = SWAComposite(swa_budget=1)
+    assert not composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert composite.full.live == composite.swa.live == set()
+    assert demand_round.need == 2
+
+
+class FusedSWAPaged(NativePaged):
+    """SGLang 1.0.1's paged allocator: a fused decode with ``swa`` takes the
+    same pages from the SWA side's free list in the same launch."""
+
+    def alloc_decode(self, seq_lens, seq_lens_cpu, last_loc, req_to_token_write=None, swa=None):
+        count = _new_pages(seq_lens_cpu, decode=True)
+        sides = [self] if swa is None else [self, swa[0]]
+        if any(count > len(side.free_pages) for side in sides):
+            return None
+        taken = [side._take(count) for side in sides]
+        return taken[0] if swa is None else taken
+
+
+def test_swa_fused_decode_supplies_the_swa_side():
+    """1.0.1's SWA allocator calls only the full side's alloc_decode, passing
+    the SWA side, so the SWA side must hold its pages before the launch."""
+    full, full_manager = make(paged=FusedSWAPaged)
+    swa_side, swa_manager = make(budget=1, paged=FusedSWAPaged)
+    lens = [PAGE + 1]
+    # Without a decode gate first, the full side supplies the SWA side too.
+    assert full.alloc_decode(lens, lens, None, swa=(swa_side, None)) == [[1], [1]]
+    assert full_manager.live == swa_manager.live == {1}
+
+    # A short SWA side fails before the launch takes anything.
+    assert full.alloc_decode(lens, lens, None, swa=(swa_side, None)) is None
+    assert swa_manager.live == {1}
+    assert list(swa_side.free_pages) == []
+
+
+def test_swa_ring_decode_gate_supplies_only_the_full_side():
+    # A per-request ring never allocates from the SWA sub-allocator.
+    composite = SWAComposite(swa_req_ring=True)
+    assert composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert composite.full.live == {1, 2}
+    assert composite.swa.live == set()
+
+
+def test_swa_batch_rollback_returns_the_first_side_when_the_second_misses():
+    """SGLang's composite runs the full side, then the SWA side. A miss on
+    the SWA side must give back what the full side's kernels took."""
+    composite = SWAComposite(swa_budget=1)
+    with _sglang_batch_allocation_zone() as journal:
+        assert extend(composite.full_attn_allocator, [0], [2 * PAGE]) == [1, 2]
+        with pytest.raises(KVCachePoolExhausted):
+            extend(composite.swa_attn_allocator, [0], [2 * PAGE])
+        _sglang_return_journaled_blocks(journal)
+    assert composite.full.live == composite.swa.live == set()
+    assert list(composite.full_attn_allocator.free_pages) == []
 
 
 @pytest.fixture
@@ -544,13 +683,30 @@ def test_platform_stays_default_without_a_gpu(platform_module, monkeypatch):
     assert platform_module.activate() is None
 
 
-def test_swa_module_loses_only_the_hook(platform_module):
+def test_swa_module_gets_a_narrowed_hook(platform_module, monkeypatch):
+    monkeypatch.setattr(platform_module, "_swa_native_allocator_cls", lambda module: "swa-native")
+
+    class Base:
+        def check_decode_capacity(self, **kwargs):
+            return "sglang"
+
+    class Composite(Base):
+        def check_decode_capacity(self, **kwargs):  # kvcached's elastic wrapper
+            return "elastic"
+
     platform = platform_module.KVCachedCudaPlatform()
     platform.device_name = "cuda"
-    module = types.SimpleNamespace(current_platform=platform)
+    module = types.SimpleNamespace(current_platform=platform, SWATokenToKVPoolAllocator=Composite,
+                                   BaseTokenToKVPoolAllocator=Base)
     assert platform_module.hide_paged_allocator_hook(module)
-    assert module.current_platform.get_paged_allocator_cls() is None
+    assert module.current_platform.get_paged_allocator_cls() == "swa-native"
     assert module.current_platform.device_name == "cuda"
+    # Without a native child, the gate kvcached's other patches installed runs.
+    assert Composite().check_decode_capacity(num_tokens=1, tree_cache=None) == "elastic"
+    gate = Composite.check_decode_capacity
+    module.current_platform = platform
+    assert platform_module.hide_paged_allocator_hook(module)
+    assert Composite.check_decode_capacity is gate  # wrapped once
 
     other = types.SimpleNamespace(current_platform=types.SimpleNamespace())
     assert not platform_module.hide_paged_allocator_hook(other)

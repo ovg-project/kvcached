@@ -4443,7 +4443,8 @@ class DeepSeekV4SWAAllocatorPatch(VersionAwarePatch, BasePatch):
         setattr(swa_allocator_mod, "TokenToKVPoolAllocator", TokenAllocatorDispatch)
         setattr(swa_allocator_mod, "PagedTokenToKVPoolAllocator", PagedAllocatorDispatch)
         # SGLang 1.0.0 builds paged sub-allocators from the platform hook
-        # before this name; kvcached's hook covers standalone MHA pools only.
+        # before this name. kvcached's platform swaps in a hook that serves
+        # the sub-pools it covers and leaves every other one to this name.
         native_platform = sys.modules.get("kvcached.integration.sglang.native_platform")
         if native_platform is not None:
             native_platform.hide_paged_allocator_hook(swa_allocator_mod)
