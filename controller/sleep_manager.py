@@ -6,9 +6,11 @@ import hashlib
 import math
 import os
 import time
+from collections import Counter
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from uuid import uuid4
 
 import aiohttp
@@ -17,6 +19,9 @@ from traffic_monitor import TrafficMonitor
 from kvcached.utils import get_kvcached_logger
 
 logger = get_kvcached_logger()
+
+# The standalone controller can run against older kvcached installations.
+_INSTANCE_HEADER = "X-KVCached-Instance-ID"
 
 # After a state probe finds the engine unreachable, requests go on without a
 # resync for this long, instead of each one waiting out a probe timeout.
@@ -86,12 +91,17 @@ class SleepManager:
         self.traffic_monitor = traffic_monitor  # Injected dependency
         self.sleeping_models: Dict[str, float] = {
         }  # model_name -> sleep_start_time
+        self._sglang_sleep_ids: Dict[str, str] = {}
+        self.health_check_path: Callable[[str], str] = lambda _: "/health"
         self._last_wakeup: Dict[str, float] = {
         }  # model_name -> wake_up time
         self.manual_sleep_models: Set[str] = set(
         )  # Models manually put to sleep
         self._model_locks: Dict[str, asyncio.Lock] = {}
-        self._sleep_transitions: Set[str] = set()
+        self._sleep_transitions: Counter[str] = Counter()
+        self._wakeup_transitions: Counter[str] = Counter()
+        self._inflight_health_probes: Dict[str, asyncio.Task[bool]] = {}
+        self._inflight_instance_checks: Dict[str, asyncio.Task[Optional[bool]]] = {}
         # (host, port) -> /sleep request that outlived its client timeout.
         self._unfinished_sleeps: Dict[Tuple[str, str], asyncio.Task] = {}
         # Models whose timed-out sleep is still running in the engine. While
@@ -182,6 +192,19 @@ class SleepManager:
                     pass
         logger.info("Sleep manager stopped")
 
+    @asynccontextmanager
+    async def _model_transition(self, model_name: str,
+                                transitions: Counter[str]) -> AsyncIterator[None]:
+        # Count waiters too, so later health checks never queue behind them.
+        transitions[model_name] += 1
+        try:
+            async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+                yield
+        finally:
+            transitions[model_name] -= 1
+            if not transitions[model_name]:
+                del transitions[model_name]
+
     async def put_model_to_sleep(self,
                                  model_name: str,
                                  manual: bool = False) -> bool:
@@ -195,20 +218,16 @@ class SleepManager:
         Returns:
             True if model was put to sleep, False if already sleeping or error
         """
-        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
-            return await self._put_model_to_sleep(model_name, manual)
+        async with self._model_transition(model_name, self._sleep_transitions):
+            if manual and model_name in self._sglang_sleep_ids:
+                await self._reconcile_sglang_instance(model_name)
+            if model_name in self.sleeping_models:
+                logger.info(f"Model {model_name} is already sleeping")
+                return False
+            if self._sleep_unresolved(model_name):
+                logger.info(f"Model {model_name} is still finishing a sleep call")
+                return False
 
-    async def _put_model_to_sleep(self, model_name: str,
-                                  manual: bool) -> bool:
-        if model_name in self.sleeping_models:
-            logger.info(f"Model {model_name} is already sleeping")
-            return False
-        if self._sleep_unresolved(model_name):
-            logger.info(f"Model {model_name} is still finishing a sleep call")
-            return False
-
-        self._sleep_transitions.add(model_name)
-        try:
             # The candidate list is stale by now: auto-sleep must never abort
             # traffic, manual sleep is the operator's call.
             stats = (self.traffic_monitor.get_model_stats(model_name)
@@ -281,12 +300,14 @@ class SleepManager:
                     host = model_config.get("host", "localhost")
                     port = model_config.get("port", "8000")
 
-                    success = await self._call_sglang_release_api(host, port)
-                    if not success:
+                    instance_id = await self._call_sglang_release_api(host, port)
+                    if instance_id is None:
                         logger.error(
                             f"Failed to call SGLang release API for model {model_name}"
                         )
                         return False
+                    if instance_id:
+                        self._sglang_sleep_ids[model_name] = instance_id
                 else:
                     logger.warning(
                         f"No vLLM or SGLang configuration found for model {model_name}, using fallback behavior"
@@ -300,8 +321,6 @@ class SleepManager:
             except Exception as e:
                 logger.error(f"Failed to put model {model_name} to sleep: {e}")
                 return False
-        finally:
-            self._sleep_transitions.discard(model_name)
 
     def _guard_unknown_sleep(self, model_name: str, manual: bool) -> None:
         # A paused scheduler reports asleep before offload completes. Only
@@ -316,7 +335,7 @@ class SleepManager:
         """Only a lost reply has an ID that an operator can reconcile."""
         transitions = {
             model: {"state": "pending"}
-            for model in self._sleep_transitions.union(self._pending_sleeps)
+            for model in self._sleep_transitions.keys() | self._pending_sleeps.keys()
         }
         for model, (transition_id, _) in self._unknown_sleeps.items():
             transitions[model] = {"state": "unknown", "transition_id": transition_id}
@@ -373,14 +392,24 @@ class SleepManager:
         Returns:
             True if model was woken up, False if not sleeping or error
         """
-        async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+        # Only the next transition can reuse the identity check holding the
+        # lock. An intervening sleep or wake could change the instance.
+        check = (None if self._is_transitioning(model_name)
+                 else self._inflight_instance_checks.get(model_name))
+        async with self._model_transition(model_name, self._wakeup_transitions):
+            if check is not None:
+                replaced = check.result()
+                if replaced is not False:
+                    return replaced is True  # Ready replacement or unknown.
             return await self._wakeup_model(
-                model_name, respect_manual_hold=respect_manual_hold)
+                model_name, respect_manual_hold=respect_manual_hold,
+                instance_checked=check is not None)
 
     async def _wakeup_model(self,
                             model_name: str,
                             *,
-                            respect_manual_hold: bool) -> bool:
+                            respect_manual_hold: bool,
+                            instance_checked: bool) -> bool:
         if self._sleep_unresolved(model_name):
             logger.info(f"Model {model_name} is still finishing a sleep call; "
                         f"not waking it before the offload ends")
@@ -394,8 +423,17 @@ class SleepManager:
             logger.info(f"Model {model_name} is not sleeping")
             return False
 
+        if model_name in self._sglang_sleep_ids and not instance_checked:
+            replaced = await self._reconcile_sglang_instance(model_name)
+            if replaced is None:
+                return False
+            if replaced:
+                return True
+
         # Under the lock, so a sleep that was still in flight when the request
         # arrived has recorded whether the operator asked for it.
+        if respect_manual_hold and not self.config.wakeup_on_request:
+            return False
         if respect_manual_hold and self.manual_sleep_remaining(model_name) > 0:
             logger.info(f"Model {model_name} is in an operator-initiated sleep "
                         f"window; refusing request-driven wake-up")
@@ -423,7 +461,7 @@ class SleepManager:
                 port = model_config.get("port", "8000")
 
                 # Step 1: Resume memory occupation
-                success = await self._call_sglang_resume_api(host, port)
+                success = await self._call_sglang_resume_api(host, port, model_name)
                 if not success:
                     logger.error(
                         f"Failed to call SGLang resume API for model {model_name}"
@@ -444,10 +482,7 @@ class SleepManager:
                     f"No vLLM or SGLang configuration found for model {model_name}, using fallback behavior"
                 )
 
-            del self.sleeping_models[model_name]
-            self._verified.add(model_name)
-            self.manual_sleep_models.discard(model_name)
-            self._last_wakeup[model_name] = time.time()
+            self._mark_awake(model_name)
 
             logger.info(
                 f"Woke up model {model_name} after {sleep_duration:.1f}s of sleep"
@@ -457,6 +492,87 @@ class SleepManager:
         except Exception as e:
             logger.error(f"Failed to wake up model {model_name}: {e}")
             return False
+
+    def _mark_awake(self, model_name: str) -> None:
+        del self.sleeping_models[model_name]
+        self._verified.add(model_name)
+        self._sglang_sleep_ids.pop(model_name, None)
+        self.manual_sleep_models.discard(model_name)
+        self._last_wakeup[model_name] = time.time()
+
+    async def _reconcile_sglang_instance(self, model_name: str) -> Optional[bool]:
+        """Under the model lock, return True for a ready replacement, None if unknown."""
+        expected = self._sglang_sleep_ids[model_name]
+        config = self.config.sglang_models_config.get(model_name)
+        if config is None:
+            return None
+        host = config.get("host", "localhost")
+        port = config.get("port", "8000")
+        base_url = f"http://{host}:{port}"
+        url = f"{base_url}/model_info"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=2)) as response:
+                    current = response.headers.get(_INSTANCE_HEADER)
+                    if response.status != 200 or not current:
+                        return None
+                    if current == expected:
+                        return False
+
+                # /health may generate a token. Only probe a different instance.
+                url = base_url + self.health_check_path(model_name)
+                async with session.get(url, headers={_INSTANCE_HEADER: current},
+                                       timeout=aiohttp.ClientTimeout(total=5)) as response:
+                    if response.status != 200 or response.headers.get(_INSTANCE_HEADER) != current:
+                        return None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            logger.warning("Cannot check SGLang instance at %s: %s", url, e)
+            return None
+
+        logger.info("SGLang instance for %s was replaced while asleep", model_name)
+        self._mark_awake(model_name)
+        return True
+
+    async def check_model_health(self, model_name: str,
+                                 check_awake: Callable[[], Awaitable[bool]]) -> bool:
+        """Share one SGLang probe without queuing behind a sleep or wake-up."""
+        if model_name not in self.config.sglang_models_config:
+            return await check_awake()
+        if self._is_transitioning(model_name):
+            return False
+        task = self._inflight_health_probes.get(model_name)
+        if task is None:
+            task = asyncio.create_task(self._probe_sglang_health(model_name, check_awake))
+            if not task.done():  # An eager task can finish inside create_task.
+                self._inflight_health_probes[model_name] = task
+            # The probe can outlive every waiter. Observe failures even then.
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        return await asyncio.shield(task)
+
+    async def _probe_sglang_health(self, model_name: str,
+                                   check_awake: Callable[[], Awaitable[bool]]) -> bool:
+        try:
+            # A transition can start between scheduling this task and running it.
+            if self._is_transitioning(model_name):
+                return False
+            async with self._model_locks.setdefault(model_name, asyncio.Lock()):
+                if self._is_transitioning(model_name):
+                    return False
+                if model_name not in self.sleeping_models:
+                    return await check_awake()
+                if model_name not in self._sglang_sleep_ids:
+                    return False  # No safe generation probe on a released legacy engine.
+                # A queued wake needs to distinguish the original from an
+                # unverified replacement, even though both report unhealthy.
+                check = asyncio.create_task(self._reconcile_sglang_instance(model_name))
+                self._inflight_instance_checks[model_name] = check
+                try:
+                    return await check is True
+                finally:
+                    del self._inflight_instance_checks[model_name]
+        finally:
+            if self._inflight_health_probes.get(model_name) is asyncio.current_task():
+                del self._inflight_health_probes[model_name]
 
     def _record_sleep(self, model_name: str, manual: bool) -> None:
         self.sleeping_models[model_name] = time.time()
@@ -528,10 +644,13 @@ class SleepManager:
         """Check if a model is currently sleeping"""
         return model_name in self.sleeping_models
 
+    def _is_transitioning(self, model_name: str) -> bool:
+        return model_name in self._sleep_transitions or model_name in self._wakeup_transitions
+
     def is_model_sleeping_or_transitioning(self, model_name: str) -> bool:
         """Whether a request must go through the wake path for this model."""
         return (model_name in self.sleeping_models
-                or model_name in self._sleep_transitions
+                or self._is_transitioning(model_name)
                 or self._sleep_unresolved(model_name))
 
     def get_sleeping_models(self) -> Dict[str, Dict]:
@@ -565,9 +684,7 @@ class SleepManager:
             self.config.idle_threshold_seconds)
         candidates = []
         for model in idle_models:
-            if (model in self.sleeping_models
-                    or model in self._sleep_transitions
-                    or self._sleep_unresolved(model)):
+            if self.is_model_sleeping_or_transitioning(model):
                 continue
             cooldown = self._auto_sleep_cooldown(model)
             if cooldown > 0:
@@ -708,9 +825,6 @@ class SleepManager:
         Returns:
             True if model was woken up or already awake, False if wake failed
         """
-        if not self.config.wakeup_on_request:
-            return False
-
         # An operator-initiated sleep is not undone by inference traffic.
         logger.info(
             f"Incoming request for sleeping model {model_name}, attempting to wake up"
@@ -925,8 +1039,8 @@ class SleepManager:
         """Get all configured vLLM models"""
         return self.config.vllm_models_config.copy()
 
-    async def _call_sglang_release_api(self, host: str, port: str) -> bool:
-        """Call SGLang's release_memory_occupation API endpoint"""
+    async def _call_sglang_release_api(self, host: str, port: str) -> Optional[str]:
+        """Return the releasing instance ID, empty for legacy servers, None on failure."""
         url = f"http://{host}:{port}/release_memory_occupation"
 
         try:
@@ -942,23 +1056,27 @@ class SleepManager:
                         logger.info(
                             f"Successfully called SGLang release_memory_occupation API at {url}"
                         )
-                        return True
+                        return response.headers.get(_INSTANCE_HEADER, "")
                     else:
                         logger.error(
                             f"SGLang release API returned status {response.status}: {await response.text()}"
                         )
-                        return False
+                        return None
         except Exception as e:
             logger.error(f"Error calling SGLang release API at {url}: {e}")
-            return False
+            return None
 
-    async def _call_sglang_resume_api(self, host: str, port: str) -> bool:
+    def _sglang_wake_headers(self, model_name: str) -> Dict[str, str]:
+        instance_id = self._sglang_sleep_ids.get(model_name)
+        return {_INSTANCE_HEADER: instance_id} if instance_id else {}
+
+    async def _call_sglang_resume_api(self, host: str, port: str, model_name: str) -> bool:
         """Call SGLang's resume_memory_occupation API endpoint"""
         url = f"http://{host}:{port}/resume_memory_occupation"
 
         try:
             async with aiohttp.ClientSession() as session:
-                headers = {"Content-Type": "application/json"}
+                headers = self._sglang_wake_headers(model_name)
                 payload = {}
                 async with session.post(
                         url,
@@ -1071,7 +1189,7 @@ class SleepManager:
 
         try:
             async with aiohttp.ClientSession() as session:
-                headers = {"Content-Type": "application/json"}
+                headers = self._sglang_wake_headers(model_name)
                 async with session.post(
                         url,
                         json=payload,

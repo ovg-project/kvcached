@@ -83,8 +83,10 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
 
     # Install before other patches import scheduler modules that capture the resolver.
     if enable_kvcached():
+        from kvcached.integration.sglang.instance_id import patch_http_server
         from kvcached.integration.sglang.metrics import patch_scheduler_metrics
 
+        when_imported("sglang.srt.entrypoints.http_server")(patch_http_server)
         when_imported("sglang.srt.observability.metrics_collector")(patch_scheduler_metrics)
 
     # Create patch manager and register version-specific SGLang patches
