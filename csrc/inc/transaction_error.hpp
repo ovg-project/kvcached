@@ -7,6 +7,11 @@
 
 namespace kvcached {
 
+class PhysicalPageOutOfMemory : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
 // Only a newly allocated, unpublished page may be quarantined and bypassed.
 class MapQuarantinedError : public std::runtime_error {
 public:

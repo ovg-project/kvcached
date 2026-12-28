@@ -88,21 +88,9 @@ class NixlConnectorPatch(BasePatch):
             patch.logger.info("kvcached: NixlConnector layout overridden to NHD")
             return None
 
-        # get_required_kvcache_layout only exists on newer vLLM (added to the
-        # connector base ~v0.10.1). On older versions NixlConnector does not
-        # force a layout, so NHD is already used and there is nothing to
-        # override; guard with hasattr so the patch does not AttributeError.
-        if hasattr(NixlConnector, "get_required_kvcache_layout"):
-            if not hasattr(NixlConnector, "_original_get_layout"):
-                NixlConnector._original_get_layout = (
-                    NixlConnector.get_required_kvcache_layout
-                )
-            NixlConnector.get_required_kvcache_layout = _kvcached_layout
-        else:
-            self.logger.debug(
-                "NixlConnector has no get_required_kvcache_layout on this vLLM "
-                "version; skipping layout override (NHD already in use)"
-            )
+        if not hasattr(NixlConnector, "_original_get_layout"):
+            NixlConnector._original_get_layout = NixlConnector.get_required_kvcache_layout
+        NixlConnector.get_required_kvcache_layout = _kvcached_layout
 
         # NixlConnectorWorker resolves to NixlPullConnectorWorker, which inherits
         # register_kv_caches from the base worker. NixlPushConnectorWorker overrides

@@ -3,10 +3,17 @@
 
 """Prefix retention on SGLang caches with their own request-completion methods."""
 
+import __future__
+
+import ast
 import dataclasses
+import inspect
+import os
 import sys
 import types
+from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -160,3 +167,131 @@ def test_patch_is_idempotent(monkeypatch, target):
     once = cache_cls.cache_finished_req
     _apply(monkeypatch, mod, 16000, target)
     assert cache_cls.cache_finished_req is once
+
+@pytest.mark.parametrize("keyword", ["inserted", "checkpointed"])
+def test_native_release_trims_after_unpin(monkeypatch, keyword):
+    mod, cache_cls = _modules(monkeypatch, 20, PATCHES[0])
+    delattr(cache_cls, "cache_finished_req")
+
+    def on_release(cache, req, **kwargs):
+        assert kwargs == {keyword: True}
+        cache.finished.append(req)
+        assert not cache.evicted
+        return req
+
+    setattr(cache_cls, "on_release", on_release)
+    _apply(monkeypatch, mod, 12, PATCHES[0])
+    _apply(monkeypatch, mod, 12, PATCHES[0])
+    cache = cache_cls()
+    assert cache.on_release("r", **{keyword: True}) == "r"
+    assert cache.finished == ["r"] and cache.evicted == [EvictParams(num_tokens=8)]
+
+
+@pytest.mark.parametrize("attachment", ["cache_controller", "_storage_attachment", "linker"])
+def test_host_tier_and_external_caches_keep_control_of_eviction(monkeypatch, attachment):
+    mod, native = _modules(monkeypatch, 20, PATCHES[0])
+    setattr(native, "on_release", lambda cache, req: None)
+    _apply(monkeypatch, mod, -1, PATCHES[0])
+
+    external = type("External", (native,), {"on_release": lambda cache, req: cache.finished.append(req)})()
+    delegating = type("Delegating", (native,), {"on_release": lambda cache, req: native.on_release(cache, req)})()
+    host_tier = native()
+    setattr(host_tier, attachment, object())
+    retention._policy.set_limit(12)
+    host_tier.on_release("host")
+    external.on_release("external")
+    delegating.on_release("delegating")
+    retention._policy.set_limit(0)
+    assert external.finished == ["external"] and external.evicted == []
+    assert delegating.evicted == [] and host_tier.evicted == []
+
+
+def test_pure_swa_inherits_native_release_and_live_cap(monkeypatch):
+    module_name = "sglang.srt.mem_cache.pure_swa_radix_cache"
+    base_target = ("RadixCacheLimitPatch", "sglang.srt.mem_cache.radix_cache", "RadixCache")
+    mod, native = _modules(monkeypatch, 0, base_target)
+    mod.EvictParams = EvictParams
+    setattr(native, "reset", lambda self: None)
+    setattr(native, "on_release", lambda self, req: self.finished.append(req))
+    pure_module = types.ModuleType(module_name)
+    pure_cls = type("PureSWARadixCache", (native,), {"evictable_size_": 8})
+    setattr(pure_module, "PureSWARadixCache", pure_cls)
+    monkeypatch.setitem(sys.modules, module_name, pure_module)
+    _apply(monkeypatch, mod, 3, base_target)
+
+    cache = pure_cls()
+    cache.on_release("req")
+    assert cache.finished == ["req"] and cache.evicted == [EvictParams(num_tokens=5)]
+    cache.evictable_size_ = 3
+    retention._policy.set_limit(0)
+    assert cache.evicted[-1] == EvictParams(num_tokens=3)
+
+
+@pytest.mark.parametrize("close", ["release_session", "release_radix_session"])
+def test_native_session_close_trims_after_unlock_and_preserves_result(monkeypatch, close):
+    mod, native = _modules(monkeypatch, 0, PATCHES[0])
+    setattr(native, "on_release", lambda cache, req: None)
+
+    def release_session(cache, session_id):
+        cache.full_evictable_size = lambda: 20
+        return session_id
+
+    setattr(native, close, release_session)
+    _apply(monkeypatch, mod, 12, PATCHES[0])
+    cache = native()
+    retention._policy.set_limit(12)
+    assert cache.evicted == []
+    assert getattr(cache, close)("s") == "s"
+    assert cache.evicted == [EvictParams(num_tokens=8)]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_native_release_kv_cache_trims_the_newly_unlocked_prefix(monkeypatch, streaming):
+    release_root = os.getenv("SGLANG_RELEASE_SOURCE")
+    root = Path(release_root or os.getenv("SGLANG_SOURCE") or "engine_integration/sglang")
+    path = root / "python/sglang/srt/mem_cache/common.py"
+    if not release_root and not path.is_file():
+        pytest.skip("native SGLang release source unavailable")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    release_def = next(node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "release_kv_cache")
+    if not release_root and any(isinstance(node, ast.Attribute) and node.attr == "cache_finished_req"
+                                for node in ast.walk(release_def)):
+        pytest.skip("legacy release uses cache_finished_req")
+    # Run SGLang's real release orchestration on CPU, with only the storage calls stubbed.
+    tree.body = [release_def]
+    storage = Mock()
+    ns: dict[str, Any] = dict(HybridReqToTokenPool=type("Hybrid", (), {}), kv_storage_of=lambda *args: storage,
+                              _release_overallocated_kv_indices=Mock())
+    exec(compile(tree, str(path), "exec", flags=__future__.annotations.compiler_flag), ns)
+    release = ns["release_kv_cache"]
+
+    mod, cache_cls = _modules(monkeypatch, 0, PATCHES[0])
+    setattr(cache_cls, "on_release", lambda cache, req, **kwargs: cache.finished.append(req))
+    setattr(cache_cls, "release_session", lambda cache, session_id: cache.unlock(session_id))
+    _apply(monkeypatch, mod, 12, PATCHES[0])
+    cache = cache_cls()
+    unlock = Mock()
+    cache.full_evictable_size = lambda: 20 if unlock.called else 0
+    cache.unpin = cache.unlock = unlock
+    def claim_kv_row(req):
+        if streaming:
+            req.kv.holds_kv = False
+        return streaming
+
+    cache.claim_kv_row = claim_kv_row
+    cache.insert_req = cache.checkpoint = cache.free_kv_row = Mock()
+    cache.req_to_token_pool = cache.token_to_kv_pool_allocator = Mock()
+    req = Mock(skip_radix_cache_insert=False)
+    req.kv.holds_kv, req.kv.is_kv_released = True, False
+    req.owned_kv_len.return_value = 20
+    flag = "checkpoint" if "checkpoint" in inspect.signature(release).parameters else "is_insert"
+    release(req, cache, **{flag: True})
+    if streaming:
+        unlock.assert_not_called()
+        assert cache.finished == [] and cache.evicted == []
+        cache.release_session("s")
+    else:
+        assert cache.finished == [req]
+    unlock.assert_called_once()
+    assert cache.evicted == [EvictParams(num_tokens=8)]

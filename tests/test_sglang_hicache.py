@@ -365,6 +365,37 @@ def test_host_pools_that_would_assume_dense_rows_are_rejected(monkeypatch, kerne
         own_backup(InterleavedKVPool())
 
 
+@pytest.mark.parametrize("patch_cls, version", [
+    (hicache.HiCacheLegacyMLARefusalPatch, "0.5.13"),
+    (hicache.HiCacheLegacyMLARefusalPatch, "0.5.15"),
+    (hicache.HiCacheMLARefusalPatch, "0.5.17"),
+])
+def test_interleaved_mla_is_refused_without_the_strided_backup(monkeypatch, patch_cls,
+                                                                version):
+    created = []
+
+    class MLATokenToKVPoolHost:
+        def __init__(self, device_pool, host_to_device_ratio):
+            created.append(device_pool)
+
+    module: Any = types.ModuleType(patch_cls.target_module)
+    module.MLATokenToKVPoolHost = MLATokenToKVPoolHost
+    patch = patch_cls()
+    monkeypatch.setattr(patch.version_manager, "detect_version", lambda library: version)
+    monkeypatch.setattr(hicache, "enable_kvcached", lambda: True)
+    assert patch.apply(module)
+
+    base = torch.randn(TOKENS, LAYERS, 1, DIM)
+    interleaved = types.SimpleNamespace(kv_buffer=[base[:, layer] for layer in range(LAYERS)],
+                                        kvcached_allocator=object())
+    with pytest.raises(KVCachedConfigError, match=r"interleaved MLA.*SGLang >= 0\.5\.18.*KVCACHED_CONTIGUOUS_LAYOUT=false"):
+        MLATokenToKVPoolHost(interleaved, 2.0)
+    dense = types.SimpleNamespace(kv_buffer=[base[:, layer].clone() for layer in range(LAYERS)],
+                                  kvcached_allocator=object())
+    MLATokenToKVPoolHost(dense, host_to_device_ratio=2.0)
+    assert created == [dense]
+
+
 @pytest.mark.parametrize("buffer_name", ["k_buffer", "kv_buffer"])
 @pytest.mark.parametrize("capacity, expected", [(100, 100), (1000, 1000), (2000, 1000)])
 def test_host_memory_is_split_by_logical_pool_size(buffer_name, capacity, expected):
@@ -388,7 +419,9 @@ def test_zero_layer_pool_needs_no_capacity_scaling():
     assert hicache.device_pool_bytes(pool) == 0
 
 
-@pytest.mark.parametrize("version", ["0.5.18", "0.5.19", "0.5.20"])
+@pytest.mark.parametrize("version", [
+    "0.5.18", "0.5.19", "0.5.20", "0.5.21", "0.5.22", "0.5.23", "1.0.0",
+])
 def test_host_size_split_patch_preserves_budget_and_native_fallback(monkeypatch, version):
     calls = []
     module: Any = types.ModuleType(hicache.HiCacheSizeSplitPatch.target_module)
@@ -419,3 +452,10 @@ def test_host_size_split_patch_preserves_budget_and_native_fallback(monkeypatch,
     monkeypatch.setattr(hicache, "enable_kvcached", lambda: False)
     assert module._split_hicache_size(12, pools) == (3.0, 9.0)
     assert calls == [(12, pools)]
+
+
+def test_native_host_capacity_takes_precedence_over_virtual_size():
+    pool = types.SimpleNamespace(host_capacity_bytes=(35, 17), get_kv_size_bytes=lambda: (500, 500))
+    assert hicache.device_pool_bytes(pool) == 52
+    pool.host_capacity_bytes = 0
+    assert hicache.device_pool_bytes(pool) == 0

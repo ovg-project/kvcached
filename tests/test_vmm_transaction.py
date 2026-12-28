@@ -84,6 +84,7 @@ def _compiled_vmm_ops():
         "create_kv_tensors",
         "map_to_kv_tensors_with_result",
         "prepare_map_to_kv_tensors",
+        "recalibrate_physical_budget",
         "commit_prepared_map",
         "abort_prepared_map",
         "has_prepared_map",
@@ -122,10 +123,16 @@ def test_prepared_growth_preserves_callers_cuda_device(monkeypatch, tmp_path, ou
             tensors[0][:128].fill_(19)
             torch.cuda.synchronize(1)
             assert torch.all(tensors[0][:128] == 19).item()
-        else:
+        elif outcome == "capacity":
+            assert native.recalibrate_physical_budget()
+            assert torch.cuda.current_device() == 0
             result = native.prepare_map_to_kv_tensors("device-scope", [0], 0)
             assert not result["success"]
-            assert result["capacity_rejections"] == (1 if outcome == "capacity" else 0)
+            assert result["capacity_rejections"] == 1
+            assert not native.has_prepared_map("device-scope", 0)
+        else:
+            with pytest.raises(RuntimeError, match="KVCACHED_GPU_UTILIZATION"):
+                native.recalibrate_physical_budget()
             assert not native.has_prepared_map("device-scope", 0)
         assert torch.cuda.current_device() == 0
     finally:
@@ -395,35 +402,33 @@ def test_prepared_map_deduplicates_offsets_before_reserving(
         vmm_ops.shutdown_kvcached()
 
 
-def test_physical_growth_rejects_non_finite_utilization(monkeypatch):
+def test_physical_growth_rejects_non_finite_utilization(monkeypatch, tmp_path):
     vmm_ops = _compiled_vmm_ops()
-    valid_offsets, _invalid_offset = _create_layout(vmm_ops, False, False)
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
     monkeypatch.setenv("KVCACHED_GPU_UTILIZATION", "nan")
 
     try:
-        prepared = vmm_ops.prepare_map_to_kv_tensors(
-            "invalid-limit", [valid_offsets[0]], 0
-        )
-        assert not prepared["success"]
+        with pytest.raises(RuntimeError, match="KVCACHED_GPU_UTILIZATION"):
+            _create_layout(vmm_ops, False, False)
         assert not vmm_ops.has_prepared_map("invalid-limit", 0)
     finally:
         vmm_ops.shutdown_kvcached()
 
 
 def test_physical_growth_lock_rejects_symlink(monkeypatch, tmp_path):
+    import torch
+
     vmm_ops = _compiled_vmm_ops()
-    valid_offsets, _invalid_offset = _create_layout(vmm_ops, False, False)
     monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
-    device_id = vmm_ops.current_device_pci_bus_id()
+    with torch.cuda.device(0):
+        device_id = vmm_ops.current_device_pci_bus_id()
     safe_device_id = "".join(char if char.isalnum() else "_" for char in device_id)
     lock_path = tmp_path / f"kvcached-physical-growth-{safe_device_id}.lock.budget-v2"
     lock_path.symlink_to(tmp_path / "unrelated")
 
     try:
-        prepared = vmm_ops.prepare_map_to_kv_tensors(
-            "symlink-lock", [valid_offsets[0]], 0
-        )
-        assert not prepared["success"]
+        with pytest.raises(RuntimeError, match="open KV budget"):
+            _create_layout(vmm_ops, False, False)
         assert not vmm_ops.has_prepared_map("symlink-lock", 0)
     finally:
         vmm_ops.shutdown_kvcached()
@@ -558,3 +563,89 @@ def test_page_availability_observes_instance_budget(monkeypatch, tmp_path):
     finally:
         del allocator
         native.shutdown_kvcached()
+
+
+@pytest.mark.parametrize("reserved", [0, 1])
+@pytest.mark.parametrize("defer", [False, True])
+def test_worker_growth_recovers_on_ledger_change(reserved, defer):
+    import subprocess
+    import sys
+
+    _compiled_vmm_ops()
+    # Native reserve limits are captured at extension load, not constructor time.
+    env = dict(os.environ, KVCACHED_MIN_RESERVED_PAGES=str(reserved),
+               KVCACHED_MAX_RESERVED_PAGES=str(reserved))
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys, tempfile; from pathlib import Path; import pytest; "
+         "check = runpy.run_path(sys.argv[1])['_check_worker_growth']; "
+         "\nwith tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as mp:\n"
+         "    check(mp, Path(root), int(sys.argv[2]), bool(int(sys.argv[3])))",
+         __file__, str(reserved), str(int(defer))],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check_worker_growth(monkeypatch, tmp_path, reserved, defer):
+    import tempfile
+    from types import SimpleNamespace
+
+    from kvcached import tp_ipc_util as ipc
+    from kvcached.integration.vllm import interfaces
+    from kvcached.kv_cache_manager import KVCacheManager
+    from kvcached.runtime_control import RuntimeControl
+
+    vmm_ops = _compiled_vmm_ops()
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))
+    offsets, _ = _create_layout(vmm_ops, False, False)
+    import kvcached.kv_cache_manager as manager_module
+
+    page_size = 2 * 1024 * 1024
+    monkeypatch.setattr(manager_module, "PAGE_SIZE", page_size)
+    monkeypatch.setattr(manager_module, "PAGE_PREALLOC_ENABLED", False)
+    monkeypatch.setattr(manager_module, "CONTIGUOUS_LAYOUT", False)
+    monkeypatch.setattr(manager_module, "DEFAULT_IPC_NAME", "growth-" + uuid.uuid4().hex[:8])
+    monkeypatch.setattr(interfaces, "should_use_worker_ipc", lambda: True)
+    socket_root = tempfile.TemporaryDirectory(prefix="kv-growth-", dir="/tmp")
+    monkeypatch.setattr(ipc, "SOCKET_DIR", socket_root.name)
+    ipc.start_worker_listener_thread(0, device_index=0)
+    manager = None
+    try:
+        manager = KVCacheManager(len(offsets), 1, page_size, 2, defer_physical_release=defer)
+        manager.wait_ready()
+        control = RuntimeControl(manager, worker_ipc=True, can_shrink=True, expected_participants=1)
+        monkeypatch.setattr(manager, "_runtime_control", control, raising=False)
+        clock = [1.0]
+        monkeypatch.setattr(manager_module, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], time_ns=manager_module.time.time_ns))
+
+        # The scheduler cached two pages, then a competing limit update
+        # landed before prepare. The actual worker must refuse this map.
+        assert manager.available_size() == 2
+        assert vmm_ops.set_instance_budget_limit(0, 1) == "accepted"
+        assert manager.alloc(1) is None
+        assert manager.available_size() == 0
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
+
+        bundle = control.current[0]["page_bundle_bytes"]
+        assert vmm_ops.set_instance_budget_limit(bundle, 2) == "accepted"
+        assert manager.available_size() == 0
+        clock[0] += 0.011
+        assert manager.available_size() == 1
+        blocks = manager.alloc(1)
+        assert blocks == [0]
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == bundle
+        manager.free(blocks)
+        if defer:
+            assert vmm_ops.physical_budget_state()["charged_bytes"] == bundle
+            manager.release_retired_pages_through(manager.capture_physical_release_marker())
+        assert manager.page_allocator.get_num_reserved_pages() == reserved
+        manager.trim()
+        assert vmm_ops.physical_budget_state()["charged_bytes"] == 0
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        assert ipc.stop_worker_listener_threads()
+        vmm_ops.shutdown_kvcached()
+        socket_root.cleanup()

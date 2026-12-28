@@ -358,7 +358,7 @@ class TestLazyEviction:
         _finish_request(pool, blocks)
 
         hit = pool.get_cached_block("h0", [0])[0]
-        pool.touch(([hit],))
+        pool.touch((hit,))
 
         assert hit.block_id not in pool._evictable_blocks
         assert hit.ref_cnt == 1

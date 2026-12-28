@@ -69,6 +69,28 @@ def test_post_init_timeout_keeps_last_observed_error(monkeypatch):
     assert manager.lifecycle_phase is kv_cache_manager.LifecyclePhase.FAILED
 
 
+@pytest.mark.parametrize("defer", [False, True])
+def test_optional_preallocation_follows_mandatory_page_and_can_be_deferred(monkeypatch, defer):
+    module = _import_kv_cache_manager(monkeypatch)
+    manager = module.KVCacheManager.__new__(module.KVCacheManager)
+    manager.null_block = None
+    manager.world_size, manager.group_id = 1, 0
+    manager._shutdown_requested = threading.Event()
+    manager._post_init_done = threading.Event()
+    manager._lifecycle = module.LifecycleState("paired-init")
+    manager._defer_initial_preallocation = defer
+    events = []
+    manager._reserve_null_block = lambda: events.append("zero")
+    manager.page_allocator = types.SimpleNamespace(start_prealloc_thread=lambda: events.append("reserves"))
+    monkeypatch.setattr(module, "kv_tensors_created", lambda group_id: True)
+    manager._post_init()
+    manager.wait_ready()
+    assert events == (["zero"] if defer else ["zero", "reserves"])
+    if defer:
+        manager.page_allocator.start_prealloc_thread()
+        assert events == ["zero", "reserves"]
+
+
 @pytest.mark.parametrize("contiguous", [False, True])
 @pytest.mark.parametrize("buffers", [1, 2])
 def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contiguous, buffers):
@@ -106,20 +128,20 @@ def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contigu
 
     import kvcached.tp_ipc_util as tp_ipc_util
 
-    monkeypatch.setattr(
-        tp_ipc_util,
-        "broadcast_map_to_kv_tensors",
-        lambda world_size, offsets, pp_rank=0, group_id=0, offset_stride=None: calls.append(
-            ("map", world_size, offsets, pp_rank, group_id, offset_stride)
-        ),
-    )
-    monkeypatch.setattr(
-        tp_ipc_util,
-        "broadcast_unmap_from_kv_tensors",
-        lambda world_size, offsets, pp_rank=0, group_id=0, offset_stride=None: calls.append(
-            ("unmap", world_size, offsets, pp_rank, group_id, offset_stride)
-        ),
-    )
+    reject = [False]
+
+    def do_map(world_size, offsets, pp_rank=0, group_id=0, offset_stride=None):
+        calls.append(("map", world_size, offsets, pp_rank, group_id, offset_stride))
+        if reject[0]:
+            raise tp_ipc_util.CapacityRejected("capacity")
+
+    def do_unmap(world_size, offsets, pp_rank=0, group_id=0, offset_stride=None):
+        calls.append(("unmap", world_size, offsets, pp_rank, group_id, offset_stride))
+        if reject[0]:
+            raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(tp_ipc_util, "broadcast_map_to_kv_tensors", do_map)
+    monkeypatch.setattr(tp_ipc_util, "broadcast_unmap_from_kv_tensors", do_unmap)
 
     manager = kv_cache_manager.KVCacheManager(
         num_blocks=4,
@@ -142,3 +164,19 @@ def test_broadcast_callbacks_preserve_runtime_group_context(monkeypatch, contigu
         ("map", 4, [1, 2, 3], 2, 1007, stride),
         ("unmap", 4, [4, 5], 2, 1007, stride),
     ]
+
+    growth = manager._worker_growth
+    assert growth is not None
+    reject[0] = True
+    with pytest.raises(tp_ipc_util.CapacityRejected):
+        manager.page_allocator.map_callback(4, [0, stride])
+    assert growth.missed_at is None  # A single foreground page may still fit.
+    with pytest.raises(tp_ipc_util.CapacityRejected):
+        manager.page_allocator.map_callback(4, [0])
+    assert growth.missed_at is not None
+    with pytest.raises(RuntimeError, match="commit failed"):
+        manager.page_allocator.unmap_callback(4, [0])
+    assert growth.missed_at is not None
+    reject[0] = False
+    manager.page_allocator.map_callback(4, [0])
+    assert growth.missed_at is None

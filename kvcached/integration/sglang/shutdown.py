@@ -25,7 +25,9 @@ import types
 from typing import Any, Callable
 
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
+from kvcached.integration.sglang import memory_reports
 from kvcached.integration.version_utils import VersionAwarePatch
+from kvcached.runtime_memory_reports import Manifest
 from kvcached.utils import (
     WorkerSocketCleanup,
     get_kvcached_logger,
@@ -90,12 +92,23 @@ def _run_data_parallel_controller_process(*args, **kwargs):
         bound.arguments["pipe_writer"], sockets, lock)
     # Each DP group receives readiness in its own thread. Observe only pipes
     # created by this controller module, never global multiprocessing.Pipe.
+    # All scheduler children need the same base, even when a later worker
+    # imports KVCached after the first one has created the SHM segment.
+    from kvcached import utils
+
+    previous = os.environ.get("KVCACHED_IPC_NAME")
     controller.mp = types.SimpleNamespace(**vars(original_mp))
     controller.mp.Pipe = pipe
     try:
+        if not previous:
+            os.environ["KVCACHED_IPC_NAME"] = utils.DEFAULT_IPC_NAME
         return original(*bound.args, **bound.kwargs)
     finally:
         controller.mp = original_mp
+        if previous is None:
+            os.environ.pop("KVCACHED_IPC_NAME", None)
+        elif not previous:
+            os.environ["KVCACHED_IPC_NAME"] = previous
 
 
 class _ShutdownOwner:
@@ -104,6 +117,7 @@ class _ShutdownOwner:
         self.processes = processes
         self.stop_children = stop_children
         self.worker_sockets = worker_sockets
+        self.manifest: Manifest | None = None
 
     def has_live_children(self):
         import psutil
@@ -143,6 +157,9 @@ class _ShutdownOwner:
         except Exception as e:
             logger.warning("Cannot confirm SGLang worker exit; keeping worker sockets: %s", e)
             return False
+        if self.manifest is not None:
+            self.manifest.cleanup()
+            self.manifest = None
         # Zombie status can precede the last listener thread releasing its
         # socket. The final entrypoint kill has no subsequent call to retry it.
         while True:
@@ -186,6 +203,7 @@ class SGLangShutdownPatch(VersionAwarePatch, BasePatch):
             info = original_info(self, *args, **kwargs)
             if enable_kvcached():
                 info[_SOCKETS_KEY] = _bound_worker_sockets()
+                memory_reports.start_worker(self, info)
             return info
 
         @functools.wraps(original_result_init)
@@ -201,17 +219,24 @@ class SGLangShutdownPatch(VersionAwarePatch, BasePatch):
 
             @functools.wraps(original_ready)
             def ready(*ready_args, **ready_kwargs):
-                value = original_ready(*ready_args, **ready_kwargs)
-                if enable_kvcached():
+                owner = None
+                try:
+                    value = original_ready(*ready_args, **ready_kwargs)
+                    if not enable_kvcached():
+                        return value
+                    manifest = memory_reports.ready_manifest(result)
                     with lock:
                         owners[:] = [owner for owner in owners
                                      if owner.pid == os.getpid()
                                      and (owner.has_live_children() or not owner.cleanup())]
                         owner = _capture_owner(result, engine_mod.kill_process_tree)
                         if owner is not None:
+                            owner.manifest = manifest
                             owners.append(owner)
                             register_owner_sigterm_cleanup(owner.shutdown)
-                return value
+                    return value
+                finally:
+                    memory_reports.finish_launch(result, owned=owner is not None)
 
             result.wait_for_ready = ready
 
@@ -306,6 +331,7 @@ class SGLangShutdownPatch(VersionAwarePatch, BasePatch):
 
             TokenizerManager.auto_create_handle_loop = create_handle_loop
 
+        memory_reports.install_launch(engine_mod)
         Scheduler.get_init_info = get_init_info
         InitResult.__init__ = result_init
         engine_mod.run_data_parallel_controller_process = _run_data_parallel_controller_process

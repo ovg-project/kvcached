@@ -215,6 +215,49 @@ def test_mamba_pool_cls_untouched_before_0516(monkeypatch):
     assert module.HybridReqToTokenPool.mamba_pool_cls is native_pool_cls
 
 
+@pytest.mark.parametrize("version", ["0.5.13", "0.5.20"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "null"])
+def test_mamba_pool_uses_native_storage_for_pd(monkeypatch, version, mode):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_distributed(monkeypatch)
+    record: dict[str, Any] = {}
+    _install_fake_interfaces(monkeypatch, record)
+    module = _make_memory_pool_module()
+
+    class NativeMambaPool:
+        State = module.MambaPool.State
+
+        def __init__(self, **kwargs):
+            record["native_init"] = kwargs
+
+    module.MambaPool = NativeMambaPool
+    module.HybridReqToTokenPool.mamba_pool_cls = NativeMambaPool
+    if version == "0.5.20":
+        context: Any = types.ModuleType("sglang.srt.runtime_context")
+        context.get_disagg = lambda: types.SimpleNamespace(disaggregation_mode=mode)
+        monkeypatch.setitem(sys.modules, context.__name__, context)
+    else:
+        config: Any = types.ModuleType("sglang.srt.server_args")
+        config.get_global_server_args = lambda: types.SimpleNamespace(
+            disaggregation_mode=mode)
+        monkeypatch.delitem(sys.modules, "sglang.srt.runtime_context", raising=False)
+        monkeypatch.setitem(sys.modules, config.__name__, config)
+
+    _apply_patch(monkeypatch, module, version)
+    factory = (module.HybridReqToTokenPool.mamba_pool_cls
+               if version == "0.5.20" else module.MambaPool)
+    kwargs = _mamba_pool_kwargs()
+    pool = factory(**kwargs)
+
+    if mode == "null":
+        assert type(pool) is module.ElasticMambaPool
+        assert "alloc_mamba_states" in record
+        assert "native_init" not in record
+    else:
+        assert type(pool) is NativeMambaPool
+        assert record == {"native_init": kwargs}
+
+
 @pytest.fixture
 def elastic_mamba_pool_cls(monkeypatch):
     _install_fake_torch(monkeypatch)
@@ -483,7 +526,7 @@ def elastic_state_pool_factory(monkeypatch):
         lambda device: True,
     )
 
-    def factory(*, contiguous, version="0.5.20", native_pool=None):
+    def factory(*, contiguous, version="0.5.20", native_pool=None, **kwargs):
         kvi: Any = types.ModuleType("kvcached.integration.sglang.interfaces")
         kvi.init_kvcached = lambda **kwargs: None
 
@@ -513,8 +556,12 @@ def elastic_state_pool_factory(monkeypatch):
                 "cell_size": 128,
             }
 
+        def get_kv_cache_manager(**options):
+            assert options["per_layer"] is not contiguous
+            return FakeManager()
+
         kvi.alloc_mamba_states = alloc_mamba_states
-        kvi.get_kv_cache_manager = lambda **kwargs: FakeManager()
+        kvi.get_kv_cache_manager = get_kv_cache_manager
         _install_interfaces_module(monkeypatch, kvi)
 
         module: Any = types.ModuleType("sglang.srt.mem_cache.memory_pool")
@@ -526,9 +573,46 @@ def elastic_state_pool_factory(monkeypatch):
             patch.version_manager, "detect_version", lambda library: version
         )
         assert patch.apply(module) is True
-        return module.ElasticMambaPool(**_mamba_pool_kwargs(device="cpu"))
+        return module.ElasticMambaPool(**_mamba_pool_kwargs(device="cpu", **kwargs))
 
     return factory
+
+
+@pytest.mark.parametrize("allocate_ssm", [None, False, True])
+def test_speculative_state_respects_requested_buffers(elastic_state_pool_factory,
+                                                      allocate_ssm):
+    class NativePool(_Native0520MambaPool):
+        class SpeculativeState(_Native0520MambaPool.State):
+            def __init__(self, *, conv, temporal, intermediate_ssm,
+                         intermediate_conv_window):
+                super().__init__(conv=conv, temporal=temporal)
+                self.intermediate_ssm = intermediate_ssm
+                self.intermediate_conv_window = intermediate_conv_window
+
+    params = _make_cache_params()
+    params.shape.temporal = (2, 3, 4)
+    params.dtype.temporal = torch.float32
+    params.dtype.conv = torch.float16
+    options = {} if allocate_ssm is None else {"allocate_intermediate_ssm": allocate_ssm}
+    pool = elastic_state_pool_factory(
+        contiguous=True, native_pool=NativePool, cache_params=params,
+        spec_state_size=2, speculative_num_draft_tokens=4,
+        replayssm_request_ring=True, **options)
+    assert pool.replayssm_request_ring is False
+    assert pool.replayssm_spec_write_pos is None
+    state = pool.mamba_cache
+    assert state.temporal.shape == (2, 9, 2, 3, 4)
+    assert state.conv[0].shape == (2, 9, 4, 3)
+    window, = state.intermediate_conv_window
+    assert window.shape == (2, 3, 4, 4, 3)
+    assert window.dtype == params.dtype.conv
+    assert window.device == state.temporal.device
+    if allocate_ssm is False:
+        assert state.intermediate_ssm is None
+    else:
+        assert state.intermediate_ssm.shape == (2, 3, 4, 2, 3, 4)
+        assert state.intermediate_ssm.dtype == params.dtype.temporal
+        assert state.intermediate_ssm.device == state.temporal.device
 
 
 def test_clear_slots_per_layer_clears_target_and_preserves_rest(
@@ -762,3 +846,46 @@ def test_per_layer_single_request_cpu_checkpoint(elastic_state_pool_factory):
     for i, layer in enumerate(cache.temporal_per_layer):
         assert (layer[dst] == i + 10).all()
     assert torch.equal(sibling.rows[src], sibling.rows[dst])
+
+
+@pytest.mark.parametrize("version", ["0.5.22", "0.5.23", "1.0.0"])
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_hicache_descriptor_keeps_all_checkpoint_layers(
+        elastic_state_pool_factory, contiguous, version):
+    class DescriptorPool(_Native0520MambaPool):
+        def get_device_pool_infos(self):
+            # MambaStateBufferInfo captures the two leading axes and unbinds
+            # the layer axis when the host pool builds its transfer tables.
+            cache = self.mamba_cache
+            return self.mamba_layer_ids, cache.temporal, tuple(cache.conv)
+
+    pool = elastic_state_pool_factory(contiguous=contiguous, version=version,
+                                      native_pool=DescriptorPool)
+    layer_ids, temporal, conv = pool.get_device_pool_infos()
+    assert layer_ids == [3, 7]
+    for state, field in ((temporal, "temporal"), (conv[0], "conv")):
+        assert state.ndim >= 2 and state.shape[0] == len(layer_ids)
+        layers = state.unbind(0)
+        for i in range(len(layer_ids)):
+            current = pool.mamba_cache
+            if contiguous:
+                expected = current.temporal[i] if field == "temporal" else current.conv[0][i]
+            else:
+                expected = current.temporal_per_layer[i] if field == "temporal" else current.conv_per_layer[0][i]
+            assert layers[i].device == state.device
+            assert layers[i].data_ptr() == expected.data_ptr()
+
+
+def test_per_layer_mamba_state_blocks_fused_tracking(elastic_state_pool_factory):
+    pool = elastic_state_pool_factory(contiguous=False)
+    cache = pool.mamba_cache
+    assert not hasattr(cache.conv[0], "dim")
+    assert not hasattr(cache.temporal, "dim")
+    assert not cache.conv[0].is_contiguous() and not cache.temporal.is_contiguous()
+    assert cache.conv[0].shape == (2, 9, 4, 3)
+    assert cache.temporal[1] is cache.at_layer_idx(1).temporal
+
+
+def test_speculative_decoding_rejects_per_layer_mamba_pool(elastic_state_pool_factory):
+    with pytest.raises(NotImplementedError, match="speculative decoding"):
+        elastic_state_pool_factory(contiguous=False, speculative_num_draft_tokens=3)
