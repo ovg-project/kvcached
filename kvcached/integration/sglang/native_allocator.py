@@ -10,6 +10,7 @@ and only frees read IDs back.
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from kvcached.integration.sglang.patches import (
@@ -31,27 +32,23 @@ logger = get_kvcached_logger()
 
 
 def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tuple[type, ...],
-                            hybrid_linear_cls: Optional[type], pipeline: bool = False,
+                            hybrid_linear_cls: Optional[type],
                             pipeline_blocker: Optional[str] = None) -> bool:
     """Whether a paged allocator for ``kvcache`` can use native allocation.
 
     Covers an elastic MHA or MLA pool, standalone or as the attention side
-    of a hybrid linear-attention pool, on one GPU or under TP. A pipeline
-    takes MHA and MLA pools when it can take the capacity global rank 0
-    decides (``pipeline_blocker`` names why one cannot); that capacity
-    counts KV pages only, not Mamba state slots, so a hybrid pool in a
-    pipeline keeps the elastic allocator. A pool with zero attention layers
-    has no kvcached allocator. SWA sub-pools carry an allocation label, DSA,
-    DSV4 and QSA build their own pool classes, and HiSparse and DCP widen
-    the logical size past the pool's rows; all of them keep the elastic
-    allocator.
+    of a hybrid linear-attention pool, on one GPU, under TP, or in a
+    pipeline that can take the capacity global rank 0 decides
+    (``pipeline_blocker`` names why one cannot). A pool with zero attention
+    layers has no kvcached allocator. SWA sub-pools carry an allocation
+    label, DSA, DSV4 and QSA build their own pool classes, and HiSparse and
+    DCP widen the logical size past the pool's rows; all of them keep the
+    elastic allocator.
     """
     if pipeline_blocker is not None:
         return False
     attention_pool = kvcache
     if hybrid_linear_cls is not None and type(kvcache) is hybrid_linear_cls:
-        if pipeline:
-            return False
         attention_pool = getattr(kvcache, "full_kv_pool", None)
     return (type(attention_pool) in attention_pool_classes
             and getattr(attention_pool, "allocation_label", None) is None
@@ -276,7 +273,8 @@ class PipelineNativeAllocatorMixin(NativeBackedPagedAllocatorMixin):
     this allocator behaves like the TP one.
     After that it reports ``K - used`` and keeps freed pages on the native
     list, so ``K`` stays backed and SGLang's own decode gate decides alike
-    on every rank, with no group verdict.
+    on every rank, with no group verdict. Over a hybrid pool, the prefill
+    budget also prices Mamba slots against their capacity ``S``.
     """
 
     _kvcached_capacity: Optional["PipelineCapacity"] = None
@@ -317,6 +315,15 @@ class PipelineNativeAllocatorMixin(NativeBackedPagedAllocatorMixin):
         self.kvcached_allocator.free(ids)
         return excess
 
+    def create_prefill_budget(self, tree_cache: Any, *, num_mixed_decode_tokens: int = 0) -> Any:
+        capacity = self._kvcached_capacity
+        if capacity is None or capacity.slot_allocator is None:
+            return super().create_prefill_budget(  # type: ignore[misc]
+                tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens)
+        # The Mamba slots too must fit S, the same on every rank.
+        return _slot_budget_cls()(self, tree_cache, capacity.slot_allocator,
+                                  num_mixed_decode_tokens=num_mixed_decode_tokens)
+
     def check_decode_capacity(self, *, num_tokens: int, tree_cache: Any,
                               requests: Any = None, spec_algorithm: Any = None) -> bool:
         if self._kvcached_capacity is None:
@@ -345,7 +352,175 @@ class PipelineNativeAllocatorMixin(NativeBackedPagedAllocatorMixin):
         with capacity.lock:
             super().clear()
             self.held_pages = 0
-            capacity.after_clear()
+            # SGLang clears only an idle pool, through a request every rank
+            # handles in the same round, so every rank drops K together.
+            capacity.pages.reset()
+
+
+class PipelineMambaSlotsMixin:
+    """SGLang's Mamba slot allocator over the slots a pipeline rank holds.
+
+    Combine before SGLang's ``MambaSlotAllocator``. It is the slot
+    counterpart of the paged allocator above: the pipeline capacity puts
+    slots taken from kvcached on SGLang's free list and decides ``S``, and
+    freed slots stay on the list, so ``S - used`` is backed and every rank
+    reports it alike. It replaces the elastic slot allocator when the
+    capacity starts, before any request holds a slot.
+    """
+
+    # Members supplied by SGLang's MambaSlotAllocator.
+    free_slots: Any
+    device: Any
+    _alloc_iter: Any
+    slots_fit: Callable[[int], bool]
+
+    def __init__(self, elastic: Any, table: Any) -> None:
+        self.mamba_pool = elastic.mamba_pool
+        self.manager = elastic.mamba_pool.kvcached_allocator
+        # SGLang's request table prices a request's slots.
+        self.table = table
+        self.held = 0  # taken from kvcached: in use or on the free list
+        self._kvcached_capacity: Optional["PipelineCapacity"] = None
+        super().__init__(elastic.size, elastic.device)  # type: ignore[call-arg]
+
+    def used(self) -> int:
+        return self.held - len(self.free_slots)
+
+    def available_size(self) -> int:
+        capacity = self._kvcached_capacity
+        cap = 0 if capacity is None or capacity.slots is None else capacity.slots.cap
+        return max(0, cap - self.used())
+
+    def _do_alloc(self, need_size: int) -> Any:
+        # Never past S: a rank holding more (a grow ahead of its marker)
+        # must refuse alike.
+        if need_size > self.available_size():
+            return None
+        return super()._do_alloc(need_size)  # type: ignore[misc]
+
+    def alloc_group_begin(self, num_reqs: int) -> None:
+        # Take nothing ahead, as SGLang's unified slot allocator does:
+        # slots set aside for the waiting queue would count as used while
+        # admission prices the same slots again.
+        self._alloc_iter = None
+
+    def alloc_group_end(self) -> None:
+        self._alloc_iter = None
+
+    def add(self, ids: List[int]) -> None:
+        """Put slots taken from kvcached on the free list."""
+        if ids:
+            import torch
+
+            self.held += len(ids)
+            self.free_slots = torch.cat((self.free_slots, _page_ids_tensor(ids, self.device)))
+
+    def trim(self, keep: int) -> int:
+        """Return free slots to kvcached until at most ``keep`` are held."""
+        excess = min(self.held - keep, len(self.free_slots))
+        if excess <= 0:
+            return 0
+        ids = self.free_slots[-excess:].tolist()
+        self.free_slots = self.free_slots[:-excess]
+        self.held -= excess
+        self.manager.free(ids)
+        return excess
+
+    def request_slots(self, req: Any) -> int:
+        """Slots a request still takes when it is admitted."""
+        state = self.table.state
+        if getattr(req, "kv", None) is None:  # not yet a scheduler request
+            return int(state.fresh_request_slots(self.table))
+        return int(state.pending_request_slots(self.table, req))
+
+    def clear(self) -> None:
+        super().clear()  # type: ignore[misc]
+        # SGLang's clear() fills the list; start it empty.
+        self.free_slots = self.free_slots[:0]
+        capacity = self._kvcached_capacity
+        if capacity is None or capacity.slots is None:
+            return  # the constructor
+        # The same flush as the paged allocator's clear(): every rank drops S.
+        with capacity.lock:
+            self.mamba_pool.clear()  # returns every slot
+            self.held = 0
+            capacity.slots.reset()
+
+
+def build_pipeline_mamba_slots(elastic: Any, table: Any) -> Any:
+    """``PipelineMambaSlotsMixin`` over SGLang's own Mamba slot allocator."""
+    from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+
+    cls = type("KVCachedPipelineMambaSlotAllocator", (PipelineMambaSlotsMixin, MambaSlotAllocator),
+               {"__module__": __name__})
+    return cls(elastic, table)
+
+
+def mamba_copy_spare(cache: Any) -> int:
+    """The Mamba slot admission keeps free over a radix cache that holds
+    Mamba state: the next request's prefix match takes its copy-on-write
+    slot before admission prices it, and SGLang asserts if none is free
+    after one eviction. A cache that holds no Mamba state makes no copy."""
+    return int(cache is not None and not getattr(cache, "disable", False)
+               and cache.supports_mamba()
+               and not getattr(cache, "request_mamba_only", False))
+
+
+@functools.lru_cache(maxsize=None)
+def _slot_budget_cls() -> type:
+    """SGLang's prefill budget, also pricing Mamba slots against ``S``.
+
+    SGLang's fixed-pool budget may skip state slots unless the cache pins
+    them. ``S`` can be smaller when kvcached could not
+    back the need, and a request admitted past it would fail
+    ``alloc_req_slots``, which a pipeline cannot roll back.
+    """
+    from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+
+    class PipelineSlotBudget(PrefillBudget):  # type: ignore[misc,valid-type]
+        def __init__(self, allocator: Any, tree_cache: Any, slots: PipelineMambaSlotsMixin,
+                     *, num_mixed_decode_tokens: int = 0) -> None:
+            super().__init__(allocator, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens)
+            self.has_state_slots = True
+            self.slots = slots
+            self.pending_state_slots = 0
+
+        def request_state_slots(self, req: Any) -> int:
+            return self.slots.request_slots(req)
+
+        def state_slots_fit(self, state_slots: int) -> bool:
+            if state_slots <= 0:
+                return True
+            spare = mamba_copy_spare(self.tree_cache)
+            # What ensure_mamba_capacity can free before alloc_req_slots.
+            evictable = int(self.tree_cache.mamba_evictable_size()) if spare else 0
+            need = self.pending_state_slots + state_slots + spare - evictable
+            return bool(self.slots.slots_fit(need))
+
+        def state_slots_exhausted(self) -> bool:
+            return not self.state_slots_fit(1)
+
+        def check_prefill(self, **kwargs: Any) -> Any:
+            # add_one_req pins the request's prefix around this call, so the
+            # evictable count no longer includes the state it matched.
+            if not self.state_slots_fit(int(kwargs.get("state_slots", 0))):
+                return False, None
+            return super().check_prefill(**kwargs)
+
+        def can_allocate_prefill(self, **kwargs: Any) -> bool:
+            # The ignore_eos path without a radix cache asks only this, not
+            # state_slots_fit or check_prefill.
+            if not self.state_slots_fit(int(kwargs.get("state_slots", 0))):
+                return False
+            return bool(super().can_allocate_prefill(**kwargs))
+
+        def reserve(self, *args: Any, state_slots: int = 0, **kwargs: Any) -> None:
+            # 1.0.1 also charges pending slots in the base budget. Count them once.
+            pending = self.pending_state_slots + state_slots
+            super().reserve(*args, state_slots=state_slots, **kwargs)
+            self.pending_state_slots = pending
+
+    return PipelineSlotBudget
 
 
 def build_native_paged_allocator_cls(native_cls: type, fallback_cls: Callable[[], type],

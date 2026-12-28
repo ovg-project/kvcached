@@ -455,18 +455,6 @@ def test_blocked_pipeline_keeps_the_elastic_allocator():
         pipeline_blocker="speculative decoding is enabled")
 
 
-@pytest.mark.parametrize("kvcache,expected", [
-    (MHA(), True),
-    (MLA(), True),
-    # The pipeline capacity counts KV pages, not Mamba state slots.
-    (HybridLinear(MHA()), False),
-    (HybridLinear(MLA()), False),
-])
-def test_pipeline_eligibility(kvcache, expected):
-    assert native_allocator.native_backing_eligible(
-        64, kvcache, (MHA, MLA), HybridLinear, pipeline=True) is expected
-
-
 @pytest.mark.parametrize("kvcache", [
     _pool(MHA, kvcached_allocator=None),
     HybridLinear(_pool(MHA, kvcached_allocator=None)),  # Pure Mamba.

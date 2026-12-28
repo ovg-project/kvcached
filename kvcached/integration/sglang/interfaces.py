@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import torch
 
 from kvcached import runtime_reservations
+from kvcached.integration.sglang import memory_reports
 from kvcached.integration.sglang.rank_groups import independent_replica
 from kvcached.kv_cache_manager import KVCacheManager
 from kvcached.kv_geometry import check_page_geometry
@@ -163,6 +164,7 @@ def shutdown_kvcached() -> bool:
     global _defer_physical_release, _pipeline_release_barrier, _restore_replica
     global _startup_cleanup_pending
     if not _kvcached_initialized and not _startup_cleanup_pending:
+        memory_reports.stop_worker()
         clear_registered_kv_cache_pools(integration="sglang")
         runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
         return True
@@ -176,6 +178,7 @@ def shutdown_kvcached() -> bool:
         _restore_replica = None
     clear_registered_kv_cache_pools(integration="sglang")
     runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
+    memory_reports.stop_worker()
     _kvcached_initialized = False
     _startup_cleanup_pending = False
     _contiguous_layout = CONTIGUOUS_LAYOUT
@@ -208,6 +211,7 @@ def register_runtime_owned_reservation(
     """Report live runtime-owned bytes; registration does not resize KV pools."""
     runtime_reservations.register_runtime_owned_reservation(
         device, pool_name, num_bytes, owner=owner, integration="sglang")
+    memory_reports.notify_worker()
 
 
 def get_runtime_owned_reservation_breakdown(device: str) -> Dict[str, int]:
@@ -507,7 +511,8 @@ def alloc_mamba_states(
       num_slots, *shape)`` tensors — identical in shape to the native
       ``MambaPool`` buffers.
 
-    * Non-contiguous (``KVCACHED_CONTIGUOUS_LAYOUT=false``): each layer
+    * Non-contiguous (``KVCACHED_CONTIGUOUS_LAYOUT=false``, or automatic when
+      conv-state slot offsets exceed a kernel's ``uint32`` limit): each layer
       has its own VM reservation, so a single tensor that spans all
       layers is impossible.  ``conv_state`` is a ``List[List[Tensor]]``
       (outer = conv shape, inner = layer; each inner tensor has shape
@@ -593,6 +598,31 @@ def alloc_mamba_states(
         return best
 
     cell_size = _smallest_divisor_ge(page_size, raw_cell_size)
+    per_layer = not _contiguous_layout
+    is_kda = getattr(cache_params, "is_kda", type(cache_params).__name__ == "KimiLinearCacheParams")
+    if (any(math.prod(shape) for shape in conv_shapes)
+            and not torch.version.hip
+            and not is_kda):
+        # CUDA causal_conv1d uses uint32 offsets; KDA's Triton update uses int64.
+        uint32_max = (1 << 32) - 1
+        last_slot = num_slots - 1
+        layer_conv_stride = cell_size // conv_dtype.itemsize
+        contig_conv_stride = num_mamba_layers * layer_conv_stride
+        if last_slot * layer_conv_stride > uint32_max:
+            max_slots = uint32_max // layer_conv_stride
+            raise KVCachedConfigError(
+                f"Mamba group {group_id}: slot {last_slot} exceeds uint32 "
+                f"conv-state indexing even in per-layer layout; set "
+                f"--max-mamba-cache-size <= {max_slots}."
+            )
+        if not per_layer and last_slot * contig_conv_stride > uint32_max:
+            logger.info(
+                "Mamba group %d: switching to per-layer layout because slot %d * "
+                "stride %d exceeds uint32 conv-state limit",
+                group_id, last_slot, contig_conv_stride,
+            )
+            per_layer = True
+
     if cell_size != raw_cell_size:
         overhead = (cell_size - raw_cell_size) * num_mamba_layers * num_slots
         logger.info(
@@ -616,7 +646,7 @@ def alloc_mamba_states(
     raw_tensors = create_kv_tensors(
         per_layer_bytes_aligned, torch.int8.itemsize, device,
         num_mamba_layers, num_kv_buffers=1, group_id=group_id,
-        unified_pool=not _contiguous_layout,
+        unified_pool=per_layer, per_layer=per_layer,
         page_size=page_size,
     )
 
@@ -626,10 +656,10 @@ def alloc_mamba_states(
         "num_mamba_layers": num_mamba_layers,
         "conv_offsets": conv_offsets,
         "temporal_offset": temporal_offset,
-        "is_contiguous": _contiguous_layout,
+        "is_contiguous": not per_layer,
     }
 
-    if _contiguous_layout:
+    if not per_layer:
         # Contiguous layout hands back a single flat int8 FTensor covering
         # all mamba layers: bytes laid out as [slot][layer][cell].
         flat_int8 = raw_tensors[0]
