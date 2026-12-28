@@ -124,6 +124,35 @@ These settings apply to all vLLM models in the controller; defaults are `abort` 
 
 `wait` requires vLLM >= 0.17.0 with V1 multiprocessing and [sleep mode enabled](https://docs.vllm.ai/en/latest/features/sleep_mode/#online-serving). It drains running requests, not queued ones. Allow enough timeout for draining and offload; an HTTP timeout does not cancel remote sleep.
 
+For fast SGLang swapping, launch each model with `--enable-memory-saver` and
+`--enable-weights-cpu-backup`. The frontend detects the CPU backup flag in
+`engine_args` and skips the disk reload after resume. Models without the flag
+still reload weights from disk. CPU backup uses host RAM roughly proportional
+to model weights. Keep CUDA IPC weight caching disabled for sleeping models.
+
+When using `SleepManager` directly, match the engine's actual configuration:
+
+```python
+sleep_manager.add_sglang_model(
+    "Qwen/Qwen2.5-0.5B-Instruct", "localhost", "30000",
+    weights_cpu_backup=True,
+)
+```
+
+### Returning idle PyTorch cache
+
+After a load burst, an awake vLLM model can keep many GiB in the PyTorch caching allocator. kvcached does not own this memory, and PyTorch returns it only when one of its own allocations fails, so other models on the GPU get less (#713). To return it once a model has been idle:
+
+```yaml
+sleep_manager:
+  idle_empty_cache_enabled: true
+  idle_empty_cache_seconds: 30
+```
+
+The controller then calls `torch.cuda.empty_cache()` on every worker of an awake vLLM model that has had no routed requests for `idle_empty_cache_seconds`, once per idle period. It goes through `/collective_rpc`, so the instance needs `VLLM_SERVER_DEV_MODE=1` and `KVCACHED_AUTOPATCH=1`. Requests sent to the engine directly, not through the router, do not count as activity.
+
+The next burst has to grow the cache again. If another model has taken the memory by then, that burst can fail to allocate, so this is off by default. SGLang has its own option: `--sleep-on-idle` with `SGLANG_EMPTY_CACHE_INTERVAL` set to a number of seconds.
+
 ### Note: URL Encoding for Model Names
 When using endpoints with model names containing slashes (e.g., `meta-llama/Llama-3.2-1B`), URL encode the slashes:
 * Original: `meta-llama/Llama-3.2-1B`
@@ -178,3 +207,23 @@ python test_traffic_monitor.py
 | `/action/sleep/{model_name}` | Manually put a model to sleep |
 | `/action/wakeup/{model_name}` | Manually wake up a sleeping model |
 | `/sleep/candidates` | Models that are candidates for sleep mode |
+
+### kvcached Ledger Status & Controls
+| Endpoint | Description |
+| --- | --- |
+| `/kv/status` | Read-only kvcached ledger status for all configured instances |
+| `/kv/status/{model_name}` | Read-only kvcached ledger status for one model (URL encode model names) |
+| `/kv/action/{model_name}` | Update `max`, `min`, `priority`, `headroom`, `allow_running_reclaim`, `prefix_cache_retention`, or `{"policy": "auto"}` (`POST` JSON) |
+
+#### Traffic-Driven Policy (`kvcached_policy`, Opt-In)
+When `kvcached_policy.enabled` is `true` in YAML (see `example-config.yaml`), the controller periodically reconciles each instance's `kvcached_control` bounds (`max`, `min`, `priority`, `headroom`, `allow_running_reclaim`) and switches between `prefix_cache_retention` (when active within `request_rate_window_seconds`) and `idle_prefix_cache_retention` (when idle; requires `prefix_cache_retention` to also be set).
+
+If an external writer (such as `kvctl` or a manual `POST /kv/action/{model_name}`) modifies an instance's ledger `revision`, the policy yields ownership of that instance so manual changes are not overwritten. Post `{"policy": "auto"}` to `/kv/action/{model_name}` to hand control back to the policy.
+
+The controller serves management and inference requests on the same port without authentication. Keep the listener on a trusted network and block direct access from inference clients. At the proxy, allow clients to call `POST /v1/completions` and `POST /v1/chat/completions`. Restrict `/kv/*` and `/action/*` to operators.
+
+An instance is managed by these endpoints when it sets `kvcached_control` or an effective `KVCACHED_IPC_NAME` in `engine_env`, `kvcached_env`, global `kvcached`, or the inherited process environment. `kvcached_control.ipc_name` takes precedence over `KVCACHED_IPC_NAME`.
+
+All managed instances must use the same `KVCACHED_PHYSICAL_GROWTH_LOCK_DIR`: YAML or instance overrides win, an absent setting inherits the process environment, and an explicit empty value resets the directory to `/dev/shm`. The frontend applies the same directory.
+
+`max` sets an instance's memory limit and `min` sets its reclaim floor. They are independent controls: `min` may exceed `max`, and the native ledger clamps the effective floor to the limit.

@@ -1,5 +1,5 @@
 #!/bin/bash
-set -x
+set -ex
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ENGINE_DIR=$(cd "$SCRIPT_DIR/../../engine_integration" && pwd)
@@ -12,16 +12,14 @@ SGL_PORT=30000
 op=$1
 
 if [ "$op" == "vllm" ]; then
-    source "$ENGINE_DIR/vllm-v0.9.2/.venv/bin/activate"
-    export VLLM_USE_V1=1
-    export VLLM_ATTENTION_BACKEND=FLASH_ATTN
+    source "$ENGINE_DIR/vllm-pip-venv/bin/activate"
     export ENABLE_KVCACHED=true
     export KVCACHED_AUTOPATCH=1
-    vllm serve "$MODEL" \
+    vllm serve "$MODEL" --attention-backend FLASH_ATTN \
     --no-enable-prefix-caching \
     --port="$VLLM_PORT"
 elif [ "$op" == "sgl" -o "$op" == "sglang" ]; then
-    source "$ENGINE_DIR/sglang-v0.4.6.post2/.venv/bin/activate"
+    source "$ENGINE_DIR/sglang-pip-venv/bin/activate"
     export ENABLE_KVCACHED=true
     export KVCACHED_AUTOPATCH=1
     export KVCACHED_PAGE_PREALLOC_ENABLED=true

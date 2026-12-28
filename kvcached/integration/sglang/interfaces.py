@@ -2,22 +2,42 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+import os
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 
+from kvcached import runtime_reservations
+from kvcached.integration.sglang import memory_reports
+from kvcached.integration.sglang.rank_groups import independent_replica
 from kvcached.kv_cache_manager import KVCacheManager
+from kvcached.kv_geometry import check_page_geometry
 from kvcached.observability import (
+    RuntimeReservationSnapshot,
     build_runtime_snapshot,
+    get_registered_kv_cache_pool_operation_snapshot_dicts,
+    get_registered_kv_cache_pool_operation_snapshots,
     get_registered_kv_cache_pool_snapshot_dicts,
     get_registered_kv_cache_pool_snapshots,
 )
 from kvcached.pool_registry import (
     clear_registered_kv_cache_pools,
+    get_registered_kv_cache_pools,
     register_kv_cache_pool,
 )
-from kvcached.tp_ipc_util import resolve_gpu_device_index, start_worker_listener_thread
-from kvcached.utils import CONTIGUOUS_LAYOUT, PAGE_SIZE, get_kvcached_logger, normalize_gpu_device
+from kvcached.tp_ipc_util import (
+    resolve_gpu_device_index,
+    start_worker_listener_thread,
+    stop_worker_listener_threads,
+)
+from kvcached.utils import (
+    CONTIGUOUS_LAYOUT,
+    PAGE_SIZE,
+    KVCachedConfigError,
+    get_kvcached_logger,
+    get_page_size_for_block,
+    normalize_gpu_device,
+)
 from kvcached.vmm_ops import (
     create_kv_tensors,
     init_kvcached as _init_kvcached_impl,
@@ -27,11 +47,56 @@ from kvcached.vmm_ops import (
 logger = get_kvcached_logger()
 
 _kvcached_initialized: bool = False
+_startup_cleanup_pending = False
 _kvcached_device = None
 _async_sched = False
 _contiguous_layout = CONTIGUOUS_LAYOUT
 _world_size: int = 1
 _pp_rank: int = 0
+_defer_physical_release = False
+_pipeline_release_barrier: Optional[Callable[[], None]] = None
+_restore_replica: Optional[Callable[[], None]] = None
+
+# Single source of truth for what this shim accepts. The capability record
+# in kvcached.observability reports these, so the guards below and the
+# reported record cannot drift apart. SUPPORTED_KV_LAYOUTS is enforced for
+# MHA/GQA only; the MLA path ignores the layout argument.
+SUPPORTED_ATTENTION_TYPES = ("MHA", "GQA", "MLA")
+SUPPORTED_KV_LAYOUTS = ("NHD",)
+
+
+def per_layer_layout_available() -> bool:
+    """Whether this worker can use dense per-layer views for a resident pool."""
+    if _kvcached_initialized:
+        return not _contiguous_layout
+    return os.getenv("KVCACHED_CONTIGUOUS_LAYOUT", "").lower() != "true"
+
+
+def _bind_replica() -> Optional[Callable[[], None]]:
+    """Bind an independent scheduler before it creates a pool or listener."""
+    index = independent_replica()
+    if not index:
+        return None
+
+    from kvcached import tp_ipc_util, utils
+
+    base = utils.DEFAULT_IPC_NAME
+    previous = os.environ.get("KVCACHED_IPC_NAME")
+    directory = tp_ipc_util.SOCKET_DIR
+    name = utils.replica_ipc_name(base, index)
+    tp_ipc_util.SOCKET_DIR = utils.get_tp_socket_dir(name)
+    utils.DEFAULT_IPC_NAME = name
+    os.environ["KVCACHED_IPC_NAME"] = name
+
+    def restore() -> None:
+        tp_ipc_util.SOCKET_DIR = directory
+        utils.DEFAULT_IPC_NAME = base
+        if previous is None:
+            os.environ.pop("KVCACHED_IPC_NAME", None)
+        else:
+            os.environ["KVCACHED_IPC_NAME"] = previous
+
+    return restore
 
 
 def init_kvcached(
@@ -40,42 +105,141 @@ def init_kvcached(
     pp_rank: int = 0,
     device: Optional[str] = None,
     async_sched: bool = False,
+    defer_physical_release: bool = False,
+    *,
+    contiguous_layout: Optional[bool] = None,
 ) -> None:
     global _kvcached_initialized, _kvcached_device, _async_sched, _world_size, _pp_rank
+    global _contiguous_layout, _defer_physical_release, _restore_replica
+    global _startup_cleanup_pending
+    if _startup_cleanup_pending:
+        raise RuntimeError("Retry shutdown_kvcached() to complete listener cleanup before initialization")
     if _kvcached_initialized:
+        if contiguous_layout is not None and contiguous_layout != _contiguous_layout:
+            raise KVCachedConfigError("Cannot change KV layout after worker initialization")
+        if async_sched and not _async_sched:
+            raise KVCachedConfigError("Worker was initialized without synchronization before physical unmap")
+        if defer_physical_release != _defer_physical_release:
+            raise RuntimeError("Cannot change SGLang physical-release policy after initialization")
         return
 
     if device is None:
         device = f"cuda:{torch.cuda.current_device()}"
     device = normalize_gpu_device(device)
 
-    _init_kvcached_impl(device, PAGE_SIZE, _contiguous_layout)
+    layout = _contiguous_layout if contiguous_layout is None else contiguous_layout
+    restore = _bind_replica()
+    try:
+        _init_kvcached_impl(device, PAGE_SIZE, layout)
+    except BaseException:
+        if restore is not None:
+            restore()
+        raise
+    _restore_replica = restore
+    if world_size > 1:
+        try:
+            start_worker_listener_thread(
+                tp_rank,
+                pp_rank,
+                device_index=resolve_gpu_device_index(device),
+            )
+        except BaseException:
+            # Keep the replica bound until all listeners have drained.
+            _startup_cleanup_pending = True
+            shutdown_kvcached()
+            raise
+
+    _contiguous_layout = layout
     _kvcached_initialized = True
     _kvcached_device = device
     _async_sched = async_sched
     _world_size = world_size
     _pp_rank = pp_rank
-
-    if world_size > 1:
-        # start the listener thread for tensor parallel kv cache management
-        start_worker_listener_thread(
-            tp_rank,
-            pp_rank,
-            device_index=resolve_gpu_device_index(device),
-        )
+    _defer_physical_release = defer_physical_release
 
 
-def shutdown_kvcached() -> None:
-    global _kvcached_initialized, _kvcached_device, _async_sched
-    if not _kvcached_initialized:
+def shutdown_kvcached() -> bool:
+    """Release KV resources, or return False if an active listener needs a retry."""
+    global _kvcached_initialized, _kvcached_device, _async_sched, _contiguous_layout
+    global _defer_physical_release, _pipeline_release_barrier, _restore_replica
+    global _startup_cleanup_pending
+    if not _kvcached_initialized and not _startup_cleanup_pending:
+        memory_reports.stop_worker()
         clear_registered_kv_cache_pools(integration="sglang")
-        return
+        runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
+        return True
 
+    if not stop_worker_listener_threads():
+        logger.warning("KV shutdown deferred: a worker IPC listener is still active")
+        return False
     _shutdown_kvcached_impl()
+    if _restore_replica is not None:
+        _restore_replica()
+        _restore_replica = None
     clear_registered_kv_cache_pools(integration="sglang")
+    runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
+    memory_reports.stop_worker()
     _kvcached_initialized = False
+    _startup_cleanup_pending = False
+    _contiguous_layout = CONTIGUOUS_LAYOUT
     _kvcached_device = None
     _async_sched = False
+    _defer_physical_release = False
+    _pipeline_release_barrier = None
+    return True
+
+
+def set_pipeline_release_barrier(barrier: Callable[[], None]) -> None:
+    """Install scheduler stream fences before the PP loop can send outputs."""
+    global _pipeline_release_barrier
+    if not _defer_physical_release:
+        raise RuntimeError("PP storage requires deferred physical release at initialization")
+    managers = [manager for manager, _ in get_registered_kv_cache_pools(integration="sglang")]
+    if any(
+        not manager.defer_physical_release or getattr(manager, "_uses_worker_ipc", False)
+        for manager in managers
+    ):
+        raise RuntimeError("PP storage requires rank-local deferred-release pools")
+    _pipeline_release_barrier = barrier
+    for manager in managers:
+        manager.physical_release_barrier = barrier
+
+
+def register_runtime_owned_reservation(
+    device: str, pool_name: str, num_bytes: int, *, owner: Any,
+) -> None:
+    """Report live runtime-owned bytes; registration does not resize KV pools."""
+    runtime_reservations.register_runtime_owned_reservation(
+        device, pool_name, num_bytes, owner=owner, integration="sglang")
+    memory_reports.notify_worker()
+
+
+def get_runtime_owned_reservation_breakdown(device: str) -> Dict[str, int]:
+    """Return reported runtime bytes by pool category for this integration."""
+    return runtime_reservations.get_runtime_owned_reservation_breakdown(
+        device, integration="sglang")
+
+
+def get_runtime_owned_reservation_bytes(device: str) -> int:
+    """Return reported runtime bytes on one device for this integration."""
+    return runtime_reservations.get_runtime_owned_reservation_bytes(
+        device, integration="sglang")
+
+
+def runtime_reservation_snapshots(
+    device: Optional[str] = None,
+) -> List[RuntimeReservationSnapshot]:
+    """Return immutable runtime reservation reports for this integration."""
+    return runtime_reservations.get_runtime_reservation_snapshots(
+        integration="sglang", device=device)
+
+
+def runtime_reservation_snapshot_dicts(
+    device: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Return JSON-serializable runtime reservation reports."""
+    return runtime_reservations.get_runtime_reservation_snapshot_dicts(
+        integration="sglang", device=device)
 
 
 def observability_snapshot():
@@ -106,6 +270,16 @@ def kv_cache_pool_snapshot_dicts() -> List[Dict[str, Any]]:
     return get_registered_kv_cache_pool_snapshot_dicts(integration="sglang")
 
 
+def kv_cache_pool_operation_snapshots():
+    """Return operation snapshots for all live SGLang KV pools."""
+    return get_registered_kv_cache_pool_operation_snapshots(integration="sglang")
+
+
+def kv_cache_pool_operation_snapshot_dicts() -> List[Dict[str, Any]]:
+    """Return JSON-serializable operation snapshots for live SGLang KV pools."""
+    return get_registered_kv_cache_pool_operation_snapshot_dicts(integration="sglang")
+
+
 def alloc_kv_cache(
     kvcache_shape: Tuple[int, ...],
     dtype: torch.dtype,
@@ -115,6 +289,7 @@ def alloc_kv_cache(
     attention_type: str = "MHA",  # MHA, GQA, or MLA.
     kv_layout: str = "NHD",  # NHD: (num_tokens, head_num, head_dim)
     group_id: int = 0,
+    per_layer: bool = False,
 ) -> Union[Tuple[List[torch.Tensor], List[torch.Tensor]], List[torch.Tensor]]:
     """Allocate KV cache tensors for MHA/GQA (separate K/V) or MLA (single buffer per layer).
 
@@ -124,11 +299,11 @@ def alloc_kv_cache(
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
 
-    if attention_type not in ["MHA", "GQA", "MLA"]:
+    if attention_type not in SUPPORTED_ATTENTION_TYPES:
         raise ValueError(f"Attention type {attention_type} is not supported.")
 
     is_mla = attention_type == "MLA"
-    if not is_mla and kv_layout != "NHD":
+    if not is_mla and kv_layout not in SUPPORTED_KV_LAYOUTS:
         raise ValueError(f"KV layout {kv_layout} is not supported.")
 
     num_k_or_v = 1 if is_mla else 2
@@ -137,29 +312,56 @@ def alloc_kv_cache(
     if len(kvcache_shape) <= 2:
         raise ValueError(f"Unsupported kv cache shape: {kvcache_shape}")
 
+    if num_layers <= 0:
+        # SGLang builds zero-layer attention pools for models without
+        # full-attention layers (e.g. the full-attention sub-pool of a pure
+        # Mamba2 model's HybridLinearKVPool). Those pools own no KV memory,
+        # so there is nothing to allocate; the per-layer sizing below would
+        # divide by zero. Callers must skip allocation instead (the elastic
+        # pools do), mirroring native SGLang, which allocates no buffers for
+        # zero-layer pools.
+        raise ValueError(
+            f"num_layers must be positive, got {num_layers}. A zero-layer "
+            "attention pool owns no KV memory; skip alloc_kv_cache() for it.")
+
     assert torch.cuda.is_available(), "GPU backend is not available via torch.cuda."
     device = normalize_gpu_device(device)
+    if ":" not in device:
+        device = f"{device}:{resolve_gpu_device_index(device)}"
 
     # SGLang named it "page" to be consistent with PagedAttention. But we call
     # it "block" to distinguish a KV cache block and a physical memory page.
     block_size = page_size
     block_mem_size = block_size * math.prod(kvcache_shape[1:]) * dtype.itemsize
+    physical_page_size = get_page_size_for_block(block_mem_size, PAGE_SIZE)
 
     gpu_mem_bytes = torch.cuda.get_device_properties(device).total_memory
+    # This adapter accounts only for the DeepSeek-V4 pools it recognizes.
+    # Other shared reports may already be included by the engine profiler.
+    runtime_reserved_bytes = sum(
+        num_bytes for pool_name, num_bytes in get_runtime_owned_reservation_breakdown(device).items()
+        if pool_name.startswith("dsv4.")
+    )
+    if runtime_reserved_bytes:
+        gpu_mem_bytes = max(0, gpu_mem_bytes - runtime_reserved_bytes)
+        logger.info(
+            "Reserved %.2f GB for runtime-owned DeepSeek-V4 pools on %s; "
+            "remaining kvcached backing budget is %.2f GB",
+            runtime_reserved_bytes / (1024**3), device, gpu_mem_bytes / (1024**3))
     gpu_mem_bytes_per_layer_k_or_v = gpu_mem_bytes // num_layers // num_k_or_v
-    # Round down to 2 * PAGE_SIZE for MLA backend.
+    # Round down to 2 * physical_page_size for MLA backend.
     # The get_v_base_offset() requires the ftensor size (which equals
     # gpu_mem_bytes_per_layer_k_or_v * num_k_or_v) to be a multiple of
-    # 2 * PAGE_SIZE. When num_k_or_v == 1 (MLA), we must align this value
-    # to 2 * PAGE_SIZE directly. For MHA/GQA (num_k_or_v == 2), aligning
-    # to PAGE_SIZE suffices because ftensor_bytes = 2 * aligned_value is
-    # automatically 2*PAGE_SIZE-aligned.
-    alignment = 2 * PAGE_SIZE if is_mla else PAGE_SIZE
+    # 2 * physical_page_size. When num_k_or_v == 1 (MLA), we must align this
+    # value directly. For MHA/GQA (num_k_or_v == 2), one page suffices because
+    # ftensor_bytes = 2 * aligned_value is automatically two-page-aligned.
+    alignment = 2 * physical_page_size if is_mla else physical_page_size
     gpu_mem_bytes_per_layer_k_or_v = (gpu_mem_bytes_per_layer_k_or_v // alignment) * alignment
 
     raw_kv_tensors = create_kv_tensors(
         gpu_mem_bytes_per_layer_k_or_v * num_k_or_v, dtype.itemsize, device, num_layers,
         num_kv_buffers=num_k_or_v, group_id=group_id,
+        page_size=physical_page_size, **({"per_layer": True} if per_layer else {}),
     )
 
     num_blocks_per_layer = gpu_mem_bytes_per_layer_k_or_v // block_mem_size
@@ -174,7 +376,7 @@ def alloc_kv_cache(
 
     if is_mla:
         kv_tensors: List[torch.Tensor] = []
-        if not _contiguous_layout:
+        if per_layer or not _contiguous_layout:
             num_eles = math.prod(actual_kvcache_shape)
             for t in raw_kv_tensors:
                 kv_tensors.append(t.view(dtype=dtype)[:num_eles].view(actual_kvcache_shape))
@@ -188,7 +390,7 @@ def alloc_kv_cache(
 
     k_tensors, v_tensors = [], []
 
-    if not _contiguous_layout:
+    if per_layer or not _contiguous_layout:
         # In the per-layer FTensors, K occupies [0, v_offset) and V
         # occupies [v_offset, 2*v_offset) where v_offset equals
         # gpu_mem_bytes_per_layer_k_or_v.  A plain contiguous view would
@@ -218,6 +420,71 @@ def alloc_kv_cache(
     return k_tensors, v_tensors
 
 
+def alloc_per_layer_page_buffers(
+    *,
+    num_pages: int,
+    bytes_per_page: int,
+    num_layers: int,
+    device: str,
+    group_id: int,
+    allow_subpage: bool = False,
+) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+    """Reserve a dense byte view of each layer, indexed by native token page."""
+    if not _kvcached_initialized:
+        raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
+    if _contiguous_layout:
+        raise RuntimeError(
+            "Per-layer pooling requires KVCACHED_CONTIGUOUS_LAYOUT=false"
+        )
+    if num_pages <= 0 or bytes_per_page <= 0 or num_layers <= 0:
+        raise ValueError(
+            "Per-layer pool dimensions must be positive: "
+            f"num_pages={num_pages}, bytes_per_page={bytes_per_page}, "
+            f"num_layers={num_layers}"
+        )
+
+    device = normalize_gpu_device(device)
+    page_size = get_page_size_for_block(bytes_per_page, PAGE_SIZE)
+    geometry_error = check_page_geometry(bytes_per_page, page_size, 1)
+    if geometry_error is not None:
+        raise KVCachedConfigError(geometry_error)
+    visible_bytes = num_pages * bytes_per_page
+    if visible_bytes < page_size and not allow_subpage:
+        raise ValueError(
+            "Per-layer pool must span at least one physical page to "
+            "reserve its null block: "
+            f"pool_bytes={visible_bytes}, page_bytes={page_size}. "
+            "Increase the cache size or reduce KVCACHED_PAGE_SIZE_MB."
+        )
+    per_layer_bytes = ((visible_bytes + page_size - 1) // page_size) * page_size
+    raw_tensors = create_kv_tensors(
+        per_layer_bytes,
+        torch.uint8.itemsize,
+        device,
+        num_layers,
+        num_kv_buffers=1,
+        group_id=group_id,
+        unified_pool=True,
+        page_size=page_size,
+    )
+    if len(raw_tensors) != num_layers:
+        raise RuntimeError(
+            "Expected one VMM tensor per layer, "
+            f"got {len(raw_tensors)} for {num_layers} layers"
+        )
+
+    buffers = [
+        tensor.view(dtype=torch.uint8)[:visible_bytes].view(num_pages, bytes_per_page)
+        for tensor in raw_tensors
+    ]
+    if not all(buffer.is_contiguous() for buffer in buffers):
+        raise RuntimeError("Per-layer VMM buffers are not contiguous")
+    return buffers, raw_tensors
+
+
+alloc_dsv4_swa_cache = alloc_per_layer_page_buffers
+
+
 def alloc_mamba_states(
     *,
     num_slots: int,
@@ -244,7 +511,8 @@ def alloc_mamba_states(
       num_slots, *shape)`` tensors — identical in shape to the native
       ``MambaPool`` buffers.
 
-    * Non-contiguous (``KVCACHED_CONTIGUOUS_LAYOUT=false``): each layer
+    * Non-contiguous (``KVCACHED_CONTIGUOUS_LAYOUT=false``, or automatic when
+      conv-state slot offsets exceed a kernel's ``uint32`` limit): each layer
       has its own VM reservation, so a single tensor that spans all
       layers is impossible.  ``conv_state`` is a ``List[List[Tensor]]``
       (outer = conv shape, inner = layer; each inner tensor has shape
@@ -289,15 +557,19 @@ def alloc_mamba_states(
 
     max_align = max(conv_dtype.itemsize, ssm_dtype.itemsize)
     raw_cell_size = _align_up(offset, max_align)
+    # Mamba already pads each slot to a page divisor below. When the default
+    # page is too small, round the slot to a whole page before selection so
+    # padding can use the next page size (e.g. 2.5 MiB -> 4 MiB, not 6 MiB).
+    page_size = get_page_size_for_block(_align_up(raw_cell_size, PAGE_SIZE), PAGE_SIZE)
 
-    if raw_cell_size > PAGE_SIZE:
+    if raw_cell_size > page_size:
         raise RuntimeError(
             f"Mamba per-slot super-cell ({raw_cell_size} bytes) exceeds "
-            f"kvcached PAGE_SIZE ({PAGE_SIZE} bytes). Raise "
+            f"kvcached PAGE_SIZE ({page_size} bytes). Raise "
             "KVCACHED_PAGE_SIZE_MB so a single physical page can back at "
             "least one slot.")
 
-    # Pad cell_size up to a divisor of PAGE_SIZE so blocks_per_page is an
+    # Pad cell_size up to a divisor of page_size so blocks_per_page is an
     # integer with no straddle-skipping.  Reason: kvcached's PageAllocator
     # delivers floor(page_size / block_mem_size) blocks per page when
     # block_mem_size does not divide page_size evenly (straddling block IDs
@@ -308,7 +580,7 @@ def alloc_mamba_states(
     # num_slots.  The scheduler then hits "Not enough space for mamba
     # cache" long before the real pool is full.
     #
-    # Padding to the smallest divisor of PAGE_SIZE >= raw_cell_size makes
+    # Padding to the smallest divisor of page_size >= raw_cell_size makes
     # blocks_per_page a clean integer; num_slots blocks are actually
     # deliverable.  Raising KVCACHED_PAGE_SIZE_MB exposes finer divisors
     # (e.g. 6 MB has a 1.5 MB divisor) and reduces the virtual overhead.
@@ -325,19 +597,44 @@ def alloc_mamba_states(
             i += 1
         return best
 
-    cell_size = _smallest_divisor_ge(PAGE_SIZE, raw_cell_size)
+    cell_size = _smallest_divisor_ge(page_size, raw_cell_size)
+    per_layer = not _contiguous_layout
+    is_kda = getattr(cache_params, "is_kda", type(cache_params).__name__ == "KimiLinearCacheParams")
+    if (any(math.prod(shape) for shape in conv_shapes)
+            and not torch.version.hip
+            and not is_kda):
+        # CUDA causal_conv1d uses uint32 offsets; KDA's Triton update uses int64.
+        uint32_max = (1 << 32) - 1
+        last_slot = num_slots - 1
+        layer_conv_stride = cell_size // conv_dtype.itemsize
+        contig_conv_stride = num_mamba_layers * layer_conv_stride
+        if last_slot * layer_conv_stride > uint32_max:
+            max_slots = uint32_max // layer_conv_stride
+            raise KVCachedConfigError(
+                f"Mamba group {group_id}: slot {last_slot} exceeds uint32 "
+                f"conv-state indexing even in per-layer layout; set "
+                f"--max-mamba-cache-size <= {max_slots}."
+            )
+        if not per_layer and last_slot * contig_conv_stride > uint32_max:
+            logger.info(
+                "Mamba group %d: switching to per-layer layout because slot %d * "
+                "stride %d exceeds uint32 conv-state limit",
+                group_id, last_slot, contig_conv_stride,
+            )
+            per_layer = True
+
     if cell_size != raw_cell_size:
         overhead = (cell_size - raw_cell_size) * num_mamba_layers * num_slots
         logger.info(
             f"[kvcached] Elastic mamba cell padded: "
             f"raw={raw_cell_size}B -> {cell_size}B "
-            f"(divisor of PAGE_SIZE={PAGE_SIZE}B). Virtual overhead: "
+            f"(divisor of PAGE_SIZE={page_size}B). Virtual overhead: "
             f"{overhead / (1024**3):.2f} GB. Raise KVCACHED_PAGE_SIZE_MB "
             "for finer divisors if needed.")
 
-    # create_kv_tensors expects per-layer size aligned to PAGE_SIZE.
+    # create_kv_tensors expects per-layer size aligned to page_size.
     per_layer_bytes = num_slots * cell_size
-    per_layer_bytes_aligned = _align_up(per_layer_bytes, PAGE_SIZE)
+    per_layer_bytes_aligned = _align_up(per_layer_bytes, page_size)
 
     # Non-contiguous layout requires unified_pool=True so the per-layer
     # FTensor map path skips the K/V split (which assumes a 2-buffer layout
@@ -349,7 +646,8 @@ def alloc_mamba_states(
     raw_tensors = create_kv_tensors(
         per_layer_bytes_aligned, torch.int8.itemsize, device,
         num_mamba_layers, num_kv_buffers=1, group_id=group_id,
-        unified_pool=not _contiguous_layout,
+        unified_pool=per_layer, per_layer=per_layer,
+        page_size=page_size,
     )
 
     layout_info: Dict[str, Any] = {
@@ -358,10 +656,10 @@ def alloc_mamba_states(
         "num_mamba_layers": num_mamba_layers,
         "conv_offsets": conv_offsets,
         "temporal_offset": temporal_offset,
-        "is_contiguous": _contiguous_layout,
+        "is_contiguous": not per_layer,
     }
 
-    if _contiguous_layout:
+    if not per_layer:
         # Contiguous layout hands back a single flat int8 FTensor covering
         # all mamba layers: bytes laid out as [slot][layer][cell].
         flat_int8 = raw_tensors[0]
@@ -453,23 +751,51 @@ def get_kv_cache_manager(
     num_kv_buffers: int = 2,
     group_id: int = 0,
     pool_name: Optional[str] = None,
+    logical_num_blocks: Optional[int] = None,
+    max_block_id: Optional[int] = None,
+    permanent_block_ids: tuple[int, ...] = (),
+    enable_page_prealloc: Optional[bool] = None,
+    defer_prealloc_until_bound: bool = False,
+    defer_initial_preallocation: bool = False,
+    per_layer: bool = False,
 ) -> KVCacheManager:
     if not _kvcached_initialized:
         raise RuntimeError("kvcached is not initialized. Please call init_kvcached() first.")
 
+    # Each SGLang TP worker owns and drives its local pool. Keep the real TP
+    # world size in init_kvcached() for rank-aware IPC listener setup, but do
+    # not broadcast this worker's local map/unmap operations to its peers.
     manager = KVCacheManager(
         num_blocks,
         block_size,
         cell_size,
         num_layers,
-        world_size=_world_size,
+        world_size=1,
         pp_rank=_pp_rank,
-        async_sched=_async_sched,
+        async_sched=_async_sched and not _defer_physical_release,
         reserve_null_block=reserve_null_block,
         num_kv_buffers=num_kv_buffers,
         group_id=group_id,
         pool_name=pool_name,
+        logical_num_blocks=logical_num_blocks,
+        max_block_id=max_block_id,
+        permanent_block_ids=permanent_block_ids,
+        **({"enable_page_prealloc": enable_page_prealloc} if enable_page_prealloc is not None else {}),
+        **({"defer_prealloc_until_bound": True} if defer_prealloc_until_bound else {}),
+        defer_initial_preallocation=defer_initial_preallocation,
+        # SWA and Mamba pools differ in size from the full-attention pool:
+        # each needs its own limit and usage, i.e. its own segment.
+        own_segment=True,
+        contiguous_layout=_contiguous_layout and not per_layer,
+        page_size=get_page_size_for_block(block_size * cell_size, PAGE_SIZE),
+        defer_physical_release=_defer_physical_release,
     )
+    if _defer_physical_release:
+        # During construction there is no PP output ring. Once the loop starts,
+        # its stream fence replaces this initialization-only device barrier.
+        manager.physical_release_barrier = _pipeline_release_barrier or (
+            lambda: torch.cuda.synchronize(_kvcached_device)
+        )
     register_kv_cache_pool(
         manager,
         integration="sglang",

@@ -4,7 +4,7 @@
   <br>
   <br>
   <p>
-    <a href="https://www.python.org/"><img alt="Python" src="https://img.shields.io/badge/Python-3.9%E2%80%933.13-blue"></a>
+    <a href="https://www.python.org/"><img alt="Python" src="https://img.shields.io/badge/Python-3.10%E2%80%933.14-blue"></a>
     <img alt="Engines" src="https://img.shields.io/badge/Engines-SGLang%20%7C%20vLLM-blueviolet">
     <a href="https://yifanqiao.notion.site/Solve-the-GPU-Cost-Crisis-with-kvcached-289da9d1f4d68034b17bf2774201b141"><img alt="Blog" src="https://img.shields.io/badge/Blog-Read-FF5722?logo=rss&logoColor=white&labelColor=555555"></a>
     <a href="https://arxiv.org/abs/2508.08448"><img alt="arXiv: GPU OS vision" src="https://img.shields.io/badge/arXiv-GPU%20OS%20vision-b31b1b?logo=arxiv&logoColor=white&labelColor=555555"></a>
@@ -36,12 +36,17 @@ kvcached achieves this by decoupling GPU virtual addressing from physical memory
 
 - **Elastic KV cache**: allocate and reclaim KV memory dynamically to match live load.
 - **GPU virtual memory**: decouple logical KV from physical GPU memory via runtime mapping.
-- **Memory control CLI**: enforce memory limits with kvcached CLI.
+- **Memory control**: enforce memory limits with the kvcached CLI or the
+  [revisioned production-control API](examples/02_memory_control#embedding-revisioned-limits-in-a-production-controller).
 - **Frontend router and sleep mode**: route requests to the target models and put models to sleep when idle.
 - **Support mainstream serving engines**: integrate with SGLang and vLLM.
 - **Prefix caching**: support automatic prefix caching (APC) with a configurable memory bound. See [the example doc](examples/09_prefix_caching) for details.
 
 ## 📢 Updates
+
+- **[2026-12]** kvcached **v0.1.7** supports **vLLM v0.35.0** and **SGLang v1.0.0**, adds **DeepSeek-V3.2/V4** and **GLM DSA** support, **CPU KV offloading** (SGLang HiCache and vLLM native offloading), **priority-based memory scheduling** (priority/min/headroom controls and watermark reclaim), **orchestration control & observability interfaces** (`kvctl` per-GPU budgets/retention and SGLang Prometheus metrics), and **GPU correctness & performance CI**.
+
+- **[2026-10]** kvcached **v0.1.6** supports **vLLM v0.30** (including Model Runner V2) and **SGLang v0.5.20**, hybrid linear-attention models (Qwen3.5, Qwen3.8), Gemma 4, and AMD GPUs (ROCm).
 
 - **[2026-04]** kvcached is **featured by Red Hat** for running LLMs dynamically in production under limited resources! Red Hat's [Sardeenz](https://github.com/rh-aiservices-bu/sardeenz) builds on kvcached to provide dynamic multi-model serving with Kubernetes and OpenShift support. See the [blog post](https://www.redhat.com/en/blog/running-llms-dynamically-production-limited-resources-hard-we-think-theres-room-another-approach) for more details.
   [[▶ View Demo]](https://app.arcade.software/share/xZoDfo1vyDbZrbZTK2gv?ref=share-link)
@@ -56,10 +61,11 @@ GPT-OSS support in SGLang updated to **v0.5.9**.
 
 | Engine | Versions | Attention types | Example models |
 |--------|----------|-----------------|----------------|
-| SGLang | ≥ v0.4.9 (tested up to v0.5.15) | MHA / GQA / MLA / sliding window / hybrid | DeepSeek-V3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Gemma-4-E2B-it, Gemma-4-12B-it |
-| vLLM | ≥ v0.8.4 (tested up to v0.24.0) | MHA / GQA / MLA / sliding window / hybrid | DeepSeek-V3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Gemma-4-E2B-it, Gemma-4-12B-it |
+| SGLang | ≥ v0.5.13 (tested up to v1.0.0) | MHA / GQA / MLA / DSA / sliding window / hybrid | DeepSeek-V3, DeepSeek-V4-Flash, GLM-5.3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it |
+| vLLM | ≥ v0.20.0 (tested up to v0.35.0) | MHA / GQA / MLA / DSA / sliding window / hybrid | DeepSeek-V3, GLM-5.3, Qwen3-8B, GPT-OSS-20B, Qwen3.5-9B, Qwen3.8-27B, Gemma-4-E2B-it, Gemma-4-12B-it |
 
-See [#425](https://github.com/ovg-project/kvcached/issues/425) for per-model results on each engine and KV layout.
+vLLM 0.31–0.33 require Model Runner V2. From 0.34, vLLM ships only that runner. Leave `--enable-extensible-kv-cache` unset when using kvcached so it can manage the physical KV pages. Native CPU KV offloading with kvcached is supported on vLLM 0.29–0.30, and SGLang HiCache integration is supported on SGLang 0.5.18–0.5.20.
+See [#425](https://github.com/ovg-project/kvcached/issues/425) for the per-model support matrix and [#549](https://github.com/ovg-project/kvcached/issues/549) for weekly GPU correctness and performance CI results.
 
 ## Example use cases
 
@@ -127,8 +133,9 @@ Details can be found in [benchmarks/bench_latency_benefit](https://github.com/ov
 
 ### Prerequisites
 
-- Python (tested with 3.9 - 3.13)
-- SGLang (tested with v0.5.15) or vLLM (tested with v0.19.0)
+- Python (tested with 3.10 - 3.14)
+- PyTorch >= 2.10 (kvcached builds against the PyTorch stable ABI)
+- SGLang (tested with v1.0.0) or vLLM (tested with v0.35.0, which requires Python 3.11+)
 
 kvcached can be installed as a plugin with existing SGLang or vLLM environment.
 
@@ -144,7 +151,6 @@ pip install kvcached --no-build-isolation
 # under the project root folder
 
 pip install -e . --no-build-isolation --no-cache-dir
-python tools/dev_copy_pth.py
 ```
 
 ### Using Docker
@@ -152,8 +158,8 @@ python tools/dev_copy_pth.py
 kvcached installed with original engine dockers.
 
 ```bash
-docker pull ghcr.io/ovg-project/kvcached-sglang:latest   # kvcached-v0.1.5-sglang-v0.5.10
-docker pull ghcr.io/ovg-project/kvcached-vllm:latest     # kvcached-v0.1.5-vllm-v0.19.0
+docker pull ghcr.io/ovg-project/kvcached-sglang:latest   # kvcached-v0.1.7-sglang-v1.0.0
+docker pull ghcr.io/ovg-project/kvcached-vllm:latest     # kvcached-v0.1.7-vllm-v0.35.0
 ```
 
 We prepare an all-in-one docker for developers:
@@ -162,7 +168,7 @@ We prepare an all-in-one docker for developers:
 docker pull ghcr.io/ovg-project/kvcached-dev:latest
 ```
 
-More instructions can be found [here](https://github.com/ovg-project/kvcached/blob/main/docker/README.md). GB200 dockers are on the way.
+More instructions can be found [here](https://github.com/ovg-project/kvcached/blob/main/docker/README.md).
 
 ## Documentation
 

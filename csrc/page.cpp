@@ -2,25 +2,106 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "page.hpp"
+
+#include <stdexcept>
+#include <string>
+
 #include "constants.hpp"
 #include "gpu_utils.hpp"
+#include "transaction_error.hpp"
 
 namespace kvcached {
+
+namespace {
+
+template <typename Status>
+std::runtime_error gpu_error(Status status, const char *operation) {
+  return std::runtime_error(std::string(operation) + " failed in " +
+                            gpu_vmm::backend_name() + ": " +
+                            gpu_vmm::error_string(status));
+}
+
+} // namespace
 
 GPUPage::GPUPage(page_id_t page_id, int dev_idx, size_t page_size)
     : page_id_(page_id), dev_idx_(dev_idx),
       page_size_(page_size > 0 ? page_size : kPageSize), handle_() {
   auto prop = gpu_vmm::make_pinned_device_allocation_prop(dev_idx_);
-  CHECK_GPU(gpu_vmm::mem_create(&handle_, page_size_, &prop));
+  auto status = gpu_vmm::mem_create(&handle_, page_size_, &prop);
+  if (!gpu_vmm::is_success(status)) {
+    auto error = gpu_error(status, "physical page allocation");
+    if (gpu_vmm::is_out_of_memory(status))
+      throw PhysicalPageOutOfMemory(error.what());
+    throw error;
+  }
 }
 
-GPUPage::~GPUPage() { CHECK_GPU(gpu_vmm::mem_release(handle_)); }
+GPUPage::~GPUPage() {
+  try {
+    release();
+  } catch (const std::exception &error) {
+    LOGGER(ERROR, "GPU page teardown: %s", error.what());
+  }
+}
+
+void GPUPage::release() {
+  if (budget_receipt_ && budget_receipt_->resident())
+    BudgetReceipt::set_resident({budget_receipt_.get()}, false);
+  if (!released_) {
+    auto status = gpu_vmm::mem_release(handle_);
+    if (!gpu_vmm::is_success(status)) {
+      throw StateConsistencyError(
+          gpu_error(status, "physical page release").what());
+    }
+    released_ = true;
+  }
+  // A handle can be released while its VMM mapping still retains memory.
+  // Failed teardown must therefore remain charged until unmap is confirmed.
+  if (budget_receipt_ && mappings_ == 0)
+    budget_receipt_->release();
+}
+
+void GPUPage::attach_budget(std::unique_ptr<BudgetReceipt> receipt) {
+  if (budget_receipt_)
+    throw std::logic_error("GPU page already has a budget receipt");
+  budget_receipt_ = std::move(receipt);
+}
+
+void GPUPage::record_unmap() {
+  if (mappings_)
+    --mappings_;
+}
 
 bool GPUPage::map(generic_ptr_t vaddr, bool set_access) {
   auto access_desc = gpu_vmm::make_device_rw_access_desc(dev_idx_);
-  CHECK_GPU(gpu_vmm::mem_map(vaddr, page_size_, 0, handle_));
-  if (set_access)
-    CHECK_GPU(gpu_vmm::set_access(vaddr, page_size_, &access_desc, 1));
+  auto map_status = gpu_vmm::mem_map(vaddr, page_size_, 0, handle_);
+  if (!gpu_vmm::is_success(map_status)) {
+    auto error = gpu_error(map_status, "physical page map");
+    if (gpu_vmm::is_out_of_memory(map_status))
+      throw PhysicalPageOutOfMemory(error.what());
+    throw error;
+  }
+  ++mappings_;
+  if (set_access) {
+    auto access_status =
+        gpu_vmm::set_access(vaddr, page_size_, &access_desc, 1);
+    if (!gpu_vmm::is_success(access_status)) {
+      auto unmap_status = gpu_vmm::mem_unmap(vaddr, page_size_);
+      std::string message =
+          std::string("physical page access setup failed in ") +
+          gpu_vmm::backend_name() + ": " + gpu_vmm::error_string(access_status);
+      if (!gpu_vmm::is_success(unmap_status)) {
+        message =
+            "state_inconsistency: " + message + "; rollback unmap failed: ";
+        message += gpu_vmm::error_string(unmap_status);
+        throw StateConsistencyError(message);
+      }
+      record_unmap();
+      if (gpu_vmm::is_out_of_memory(access_status))
+        throw PhysicalPageOutOfMemory(message);
+      throw std::runtime_error(message);
+    }
+  }
   return true;
 }
 
