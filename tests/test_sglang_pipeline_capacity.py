@@ -548,17 +548,23 @@ def test_rank_zero_lowers_s_once_well_above_the_need(monkeypatch, hybrid):
     assert _live(manager) == 2 + capacity.slots.slack(2)
 
 
-def test_need_counts_the_slots_waiting_and_arriving_requests_take(monkeypatch, hybrid):
+@pytest.mark.parametrize("dynamic_limit", [False, True])
+def test_need_counts_the_slots_waiting_and_arriving_requests_take(monkeypatch, hybrid, dynamic_limit):
     _clip(monkeypatch)
     fresh = _req(PAGE, PAGE)
     fresh.kv = types.SimpleNamespace(holds_mamba=False, track=None)
     resumed = _req(PAGE, PAGE)  # a retracted request keeps its working slot
     resumed.kv = types.SimpleNamespace(holds_mamba=True, track=None)
     scheduler = _need_scheduler([], [fresh, resumed], max_running=3)
+    if dynamic_limit:
+        # SGLang 1.0.1 can lower the running limit below the configured maximum.
+        scheduler.max_running_requests = 4
+        scheduler.get_max_running_requests = lambda: 3
     capacity, _, _ = hybrid(scheduler=scheduler)
     arriving = types.SimpleNamespace(input_ids=[0] * PAGE,
                                      sampling_params=types.SimpleNamespace(max_new_tokens=PAGE))
-    _, slots = capacity._need([arriving, arriving])  # the second has no request slot
+    pages, slots = capacity._need([arriving, arriving])  # the second has no request slot
+    assert pages == 3 * 3  # input, output and one extra page per admitted request
     assert slots == (1 + TRACKING) + TRACKING + (1 + TRACKING)
 
 
@@ -577,11 +583,16 @@ def test_need_counts_the_slot_admission_keeps_spare(monkeypatch, hybrid, cache, 
     assert capacity._need([])[1] == 0
 
 
-@pytest.fixture
-def prefill_budget(monkeypatch):
+@pytest.fixture(params=["1.0.0", "1.0.1"])
+def prefill_budget(monkeypatch, request):
+    native_accounting = request.param == "1.0.1"
+
     class PrefillBudget:
         def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens=0):
             self.allocator, self.tree_cache = allocator, tree_cache
+            if native_accounting:
+                self.has_state_slots = False  # No pinned device slots.
+                self.pending_state_slots = 0
 
         def check_prefill(self, **kwargs):
             return True, kwargs.get("chunk_limit")
@@ -590,11 +601,15 @@ def prefill_budget(monkeypatch):
             return True
 
         def reserve(self, extend_input_len, max_new_tokens, *, state_slots=0, **kwargs):
-            pass
+            if native_accounting:
+                self.pending_state_slots += state_slots
 
     module = types.ModuleType("sglang.srt.mem_cache.prefill_budget")
     module.PrefillBudget = PrefillBudget  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    native_allocator._slot_budget_cls.cache_clear()
+    yield
+    native_allocator._slot_budget_cls.cache_clear()
 
 
 class _Cache:
@@ -612,8 +627,8 @@ class _Cache:
 
 
 def test_admission_prices_mamba_slots_against_s(prefill_budget, hybrid):
-    # SGLang's own budget never gates state slots; a request admitted past
-    # S would fail alloc_req_slots, which a pipeline cannot roll back.
+    # A request admitted past S would fail alloc_req_slots, which a pipeline
+    # cannot roll back.
     capacity, slots, _ = hybrid(pp_rank=1)
     capacity.grow([0, 4], seq=1)
     capacity.apply(CapacityMarker((0, 4), 1))
@@ -624,6 +639,7 @@ def test_admission_prices_mamba_slots_against_s(prefill_budget, hybrid):
     assert budget.state_slots_fit(4)
     assert not budget.state_slots_fit(5)
     budget.reserve(PAGE, PAGE, state_slots=3)
+    assert budget.pending_state_slots == 3
     assert budget.check_prefill(state_slots=1, chunk_limit=None) == (True, None)
     assert budget.check_prefill(state_slots=2, chunk_limit=None) == (False, None)
     assert not budget.state_slots_exhausted()
