@@ -11,6 +11,12 @@ from kvcached.integration.vllm import offload_pins
 from kvcached.utils import KVCachedConfigError
 
 _MHA_MODULE = "kvcached.integration.vllm.mha_connector"
+_BACKING_VERSIONS = ("0.34.0", "0.35.0", "0.36.0")
+
+
+def supports_backing_version(version: str | None) -> bool:
+    # The experimental entry also needs the RFC worker and scheduler hooks.
+    return version is not None and Version(version).public in _BACKING_VERSIONS
 
 
 def compose_offload(config: Any, finalize: Any) -> Any:
@@ -54,7 +60,7 @@ def check_offloading_config(config: Any, version: str | None) -> None:
     # backing child may provide a memory pool; no arbitrary transfer peers.
     p = config.parallel_config
     if (name != "MultiConnector" or module is not None
-            or not version or Version(version).public not in ("0.34.0", "0.35.0")
+            or not version or not supports_backing_version(version)
             or p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1):
         raise KVCachedConfigError("Expected MHAConnector alone or with native CPU offload on TP1/PP1")
     children = transfer.kv_connector_extra_config.get("connectors", [])
@@ -81,9 +87,10 @@ def install_offload_copy_pins(engine_core: Any, manager: Any) -> bool:
     from kvcached.integration.vllm.mha_connector import MHAConnector
 
     connector = engine_core.scheduler.connector
+    native = getattr(engine_core.scheduler, "kv_cache_manager", None)
     if engine_core.vllm_config.kv_transfer_config.kv_connector == "MHAConnector":
-        if type(connector) is not MHAConnector:
-            raise KVCachedConfigError("Expected the MHA backing connector")
+        if type(connector) is not MHAConnector or not connector.has_backing(native, manager):
+            raise KVCachedConfigError("Expected a bound MHA backing provider on the native scheduler")
         return False
 
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
@@ -96,5 +103,7 @@ def install_offload_copy_pins(engine_core: Any, manager: Any) -> bool:
     children = connector.sub_connectors
     if [type(c) for c in children] != [MHAConnector, OffloadingConnector]:
         raise KVCachedConfigError("Cannot identify the CPU offloading child")
+    if not children[0].has_backing(native, manager):
+        raise KVCachedConfigError("Expected a bound MHA backing provider on the native scheduler")
     # MultiConnector unwraps its metadata separately for each child.
     return offload_pins._pin_connector(engine_core, manager, children[1])

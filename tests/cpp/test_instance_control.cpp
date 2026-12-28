@@ -328,6 +328,28 @@ int main(int argc, char **argv) {
   const auto path = std::string(directory) + "/ledger";
   {
     auto budget = GpuBudget::connect(path, [] { return 1000; });
+    auto slot = budget->register_pool("fixed", 0);
+    budget->configure_control_pool(slot, 120, 12, false, 1);
+    budget->ready_control_pool(slot, true);
+    const auto before = budget->control_state(slot);
+    assert(before.fixed_capacity && !before.can_shrink);
+    assert(!budget->set_control_can_shrink(slot, true));
+    assert(budget->publish_control("fixed", 12, before.generation).status ==
+           "unsupported");
+    assert(!budget->control_state(slot).published);
+    const auto accepted =
+        budget->publish_control("fixed", 120, before.generation);
+    assert(accepted.status == "accepted");
+    assert(budget->set_instance_limit(slot, 60, accepted.revision + 1) ==
+           "unsupported");
+    const auto after = budget->control_state(slot);
+    assert(after.revision == accepted.revision &&
+           after.requested_bytes == 120 && after.pool_target_bytes == 120);
+    auto grant = budget->grant(slot, 120);
+    assert(grant);
+  }
+  {
+    auto budget = GpuBudget::connect(path, [] { return 1000; });
     auto slot = budget->register_pool("retention", 0);
     const auto generation = budget->query_control("retention").generation;
     budget->configure_control_pool(slot, 120, 12, false, 1);

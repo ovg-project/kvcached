@@ -101,7 +101,8 @@ public:
   InstanceControl configure_instance_control(bool can_shrink,
                                              uint64_t expected_participants,
                                              uint64_t startup_pages,
-                                             uint64_t minimum_pages = 0);
+                                             uint64_t minimum_pages = 0,
+                                             bool fixed_capacity = false);
   InstanceControl instance_control_state();
   bool acknowledge_instance_control(uint64_t revision);
   bool set_instance_control_can_shrink(bool can_shrink);

@@ -124,7 +124,7 @@ def test_native_packed_scales_preserve_layer_offsets(interfaces, monkeypatch, co
                                      "cuda:0", LAYERS, kv_layout=layout)
     runners = []
     for layer, view in enumerate(views):
-        runner = SimpleNamespace(_k_scale_cache=None, _v_scale_cache=None)
+        runner = SimpleNamespace(_k_scale_cache=None, _v_scale_cache=None, _set_kv_ptr_range=False)
         backend.TritonAttentionImpl._ensure_scale_caches(runner, view)
         runner._k_scale_cache.fill_(layer + 1)
         runner._v_scale_cache.fill_(layer + 11)

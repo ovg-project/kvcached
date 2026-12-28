@@ -446,9 +446,9 @@ WORKLOAD = (
     "64 output tokens, one request at a time",
     "gen_conc: the same 9 prompts, all at once",
     "the prefix cache is reset",
-    "apc_0, apc_1, apc_2: 4 questions about one shared 1300-word document, greedy, "
-    "32 output tokens, one request at a time",
-    "apc_conc: the same 4 questions, all at once",
+    "apc_0, apc_1, apc_2: 4 prompts sharing a 1300-word document (excerpt continuations "
+    "for vLLM Qwen3.5-9B TP2, questions otherwise), greedy, 32 output tokens, one at a time",
+    "apc_conc: the same 4 prompts, all at once",
     "the server is stopped with SIGINT to its process group (E2E_STOP_SIGNAL), "
     "SIGKILL after 90 s",
 )
@@ -469,6 +469,13 @@ CHECKS = {
 }
 
 
+def apc_prompts_for(case: Case) -> list[str]:
+    # Native vLLM Qwen3.5-9B TP2 can disagree with itself on half the
+    # questions. Give both sides the same extractive task.
+    copy_spans = (case.engine, case.model, case.tp) == ("vllm", "qwen35_9b", 2)
+    return cl.apc_prompts(copy_spans=copy_spans)
+
+
 def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: float,
                     extra_args: tuple[str, ...] = ()) -> CaseResult:
     res = CaseResult(case.name)
@@ -482,9 +489,10 @@ def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: 
         res.phases["gen_seq"] = client.run_phase("gen_seq", cl.gen_prompts(), 64, 1)
         res.phases["gen_conc"] = client.run_phase("gen_conc", cl.gen_prompts(), 64, 9)
         res.add("prefix_cache_reset", client.reset_prefix_cache())
+        prompts = apc_prompts_for(case)
         for rnd in range(3):
-            res.phases[f"apc_{rnd}"] = client.run_phase(f"apc_{rnd}", cl.apc_prompts(), 32, 1)
-        res.phases["apc_conc"] = client.run_phase("apc_conc", cl.apc_prompts(), 32, 4)
+            res.phases[f"apc_{rnd}"] = client.run_phase(f"apc_{rnd}", prompts, 32, 1)
+        res.phases["apc_conc"] = client.run_phase("apc_conc", prompts, 32, 4)
         for name, phase in res.phases.items():
             res.add(f"{name}_ok", phase.all_ok,
                     "; ".join(f"{r.status} {r.error}" for r in phase.results if not r.ok)[:500])

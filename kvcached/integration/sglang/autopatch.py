@@ -19,6 +19,8 @@ from kvcached.integration.sglang.dsv4_pool_stats import (
 )
 from kvcached.integration.sglang.hicache import (
     HICACHE_RANGE,
+    HIRADIX_RANGE,
+    LEGACY_HOST_COPY_RANGE,
     HiCacheKVHostPoolPatch,
     HiCacheLegacyMLARefusalPatch,
     HiCacheMambaHostPoolPatch,
@@ -138,15 +140,15 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (SWARadixCacheLimitPatch(), ">=0.5.13,<0.5.21.dev0"),
             (MambaRadixCacheLimitPatch(), ">=0.5.13,<0.5.21.dev0"),
             # Async copies can keep device KV locked past a retention update.
-            (HiRadixCacheRetentionPatch(), HICACHE_RANGE),
+            (HiRadixCacheRetentionPatch(), HIRADIX_RANGE),
             (UnifiedHiCacheRetentionPatch(), HICACHE_RANGE),
             # HiCache host copies that assume dense device layers.
-            (HiCacheKVHostPoolPatch(), HICACHE_RANGE),
-            (HiCacheMLAHostPoolPatch(), HICACHE_RANGE),
+            (HiCacheKVHostPoolPatch(), LEGACY_HOST_COPY_RANGE),
+            (HiCacheMLAHostPoolPatch(), LEGACY_HOST_COPY_RANGE),
             # MLA host pools moved to pool_host.mla in 0.5.16.
             (HiCacheLegacyMLARefusalPatch(), ">=0.5.13,<0.5.16"),
             (HiCacheMLARefusalPatch(), ">=0.5.16,<0.5.18"),
-            (HiCacheMambaHostPoolPatch(), HICACHE_RANGE),
+            (HiCacheMambaHostPoolPatch(), LEGACY_HOST_COPY_RANGE),
             (HiCacheSizeSplitPatch(), HICACHE_RANGE),
         ]
     )

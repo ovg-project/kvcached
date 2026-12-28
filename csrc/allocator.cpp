@@ -499,7 +499,7 @@ std::string FTensorAllocator::set_instance_budget_limit(uint64_t bytes,
 
 InstanceControl FTensorAllocator::configure_instance_control(
     bool can_shrink, uint64_t expected_participants, uint64_t startup_pages,
-    uint64_t minimum_pages) {
+    uint64_t minimum_pages, bool fixed_capacity) {
   std::lock_guard<std::mutex> lock(mtx_);
   if (num_layers_ <= 0 || physical_bytes_per_offset_ == 0)
     throw std::runtime_error(
@@ -517,8 +517,9 @@ InstanceControl FTensorAllocator::configure_instance_control(
         checked_transaction_bytes(startup_pages, physical_bytes_per_offset_),
         physical_bytes_per_offset_, can_shrink, expected_participants,
         minimum_pages);
-    budget_->ready_control_pool(budget_slot_);
+    budget_->ready_control_pool(budget_slot_, fixed_capacity);
   } else if (state.can_shrink != can_shrink ||
+             state.fixed_capacity != fixed_capacity ||
              state.minimum_bytes !=
                  checked_transaction_bytes(minimum_pages,
                                            physical_bytes_per_offset_) ||

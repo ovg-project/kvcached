@@ -458,6 +458,7 @@ py::dict control_dict(const InstanceControl &state) {
   result["page_bundle_bytes"] = state.page_bundle_bytes;
   result["minimum_bytes"] = state.minimum_bytes;
   result["can_shrink"] = state.can_shrink;
+  result["fixed_capacity"] = state.fixed_capacity;
   result["ready"] = state.ready;
   result["registered_participants"] = state.registered_participants;
   result["expected_participants"] = state.expected_participants;
@@ -485,7 +486,7 @@ py::dict control_dict(const InstanceControl &state) {
 py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
                                 uint64_t expected_participants,
                                 uint64_t startup_pages, bool reserve_null,
-                                uint64_t minimum_pages) {
+                                uint64_t minimum_pages, bool fixed_capacity) {
   InstanceControl state;
   std::string path, name;
   {
@@ -493,7 +494,8 @@ py::dict local_instance_control(int64_t group_id, std::optional<bool> configure,
     auto allocator = FTensorAllocator::global_allocator(group_id);
     state = configure ? allocator->configure_instance_control(
                             *configure, expected_participants, startup_pages,
-                            std::max<uint64_t>(reserve_null, minimum_pages))
+                            std::max<uint64_t>(reserve_null, minimum_pages),
+                            fixed_capacity)
                       : allocator->instance_control_state();
     path = allocator->instance_control_path();
     name = FTensorAllocator::instance_control_name();
@@ -652,7 +654,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("local_instance_control", &kvcached::local_instance_control,
         py::arg("group_id") = 0, py::arg("configure") = py::none(),
         py::arg("expected_participants") = 0, py::arg("startup_pages") = 0,
-        py::arg("reserve_null") = false, py::arg("minimum_pages") = 0);
+        py::arg("reserve_null") = false, py::arg("minimum_pages") = 0,
+        py::arg("fixed_capacity") = false);
   m.def("query_instance_control", &kvcached::query_instance_control,
         py::arg("path"), py::arg("instance"), py::arg("slot") = SIZE_MAX);
   m.def("observe_instance_control", &kvcached::observe_instance_control,
@@ -778,6 +781,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("alloc_page", &kvcached::page_allocator_alloc_page,
            py::call_guard<py::gil_scoped_release>())
+      .def("alloc_pages", &kvcached::PageAllocator::alloc_pages,
+           py::arg("num_pages"), py::call_guard<py::gil_scoped_release>())
       .def("try_alloc_page_at", &kvcached::PageAllocator::try_alloc_page_at,
            py::call_guard<py::gil_scoped_release>())
       .def("free_page", &kvcached::page_allocator_free_page,

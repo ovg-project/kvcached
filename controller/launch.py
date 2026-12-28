@@ -16,6 +16,7 @@ from utils import (
     ensure_tmux_session,
     extract_global_kvcached_env,
     extract_kv_instances,
+    extract_kv_policy,
     launch_in_tmux,
 )
 
@@ -137,6 +138,7 @@ def _parse_cfg(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         parsed.append(inst_cfg)
 
     extract_kv_instances(cfg)
+    extract_kv_policy(cfg)
     return parsed
 
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang platform plugin for kvcached on SGLang 1.0.0.
+"""SGLang platform plugin for kvcached on SGLang 1.x.
 
 SGLang builds its paged allocator through ``current_platform``'s
 ``get_paged_allocator_cls()``. This plugin returns the CUDA or ROCm platform
@@ -17,15 +17,17 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 from typing import Any, Optional
 
 from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.srt.platforms.rocm import RocmSRTPlatform
 
 from kvcached.integration.patch_base import enable_kvcached
+from kvcached.integration.sglang import SGLANG_1X_RANGE
 from kvcached.integration.version_utils import VersionManager, VersionRange
 
-NATIVE_ALLOCATOR_RANGE = "stable,>=1.0.0,<1.0.1"
+NATIVE_ALLOCATOR_RANGE = SGLANG_1X_RANGE
 
 
 def activate() -> Optional[str]:
@@ -47,7 +49,9 @@ def _default_gpu_platform() -> Optional[str]:
     Follows the order SGLang checks when no plugin activates: its CPU engine
     and SAIL come before CUDA, and ROCm is a CUDA-available torch with HIP.
     """
-    if os.getenv("SGLANG_USE_CPU_ENGINE", "0") == "1":
+    from sglang.srt.platforms import _is_cpu_available
+
+    if _is_cpu_available():
         return None
     import torch
 
@@ -68,10 +72,13 @@ def native_paged_allocator_cls() -> type:
     from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
     from kvcached.integration.sglang.native_allocator import (
+        NativeBackedPagedAllocatorMixin,
         build_native_paged_allocator_cls,
         native_backing_eligible,
     )
     from kvcached.integration.sglang.rank_groups import pipeline_stages
+
+    pipeline = pipeline_stages() > 1
 
     def fallback() -> type:
         # ElasticAllocatorPatch rebinds the package name to the elastic
@@ -81,16 +88,40 @@ def native_paged_allocator_cls() -> type:
     def eligible(size: int, kvcache: Any) -> bool:
         import sglang.srt.mem_cache.memory_pool as memory_pool_mod
 
-        return native_backing_eligible(
-            size, kvcache, getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
-            pipeline_stages())
+        from kvcached.integration.sglang.scheduler.pipeline import pipeline_capacity_blocker
 
-    return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible)
+        attention_pools = tuple(
+            cls for cls in (getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
+                            getattr(memory_pool_mod, "ElasticMLATokenToKVPool", None))
+            if cls is not None)
+        return native_backing_eligible(
+            size, kvcache, attention_pools,
+            getattr(memory_pool_mod, "ElasticHybridLinearKVPool", None),
+            pipeline_blocker=pipeline_capacity_blocker() if pipeline else None)
+
+    mixin: type = NativeBackedPagedAllocatorMixin
+    if pipeline:
+        from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+
+        mixin = PipelineNativeAllocatorMixin
+    return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible, mixin)
 
 
 class _NativePagedAllocatorHook:
     def get_paged_allocator_cls(self) -> Optional[type]:
         return native_paged_allocator_cls()
+
+
+def serves_native_allocator() -> bool:
+    """Whether SGLang resolved kvcached's platform in this process.
+
+    The same on every rank of a launch: it depends only on the environment
+    and the SGLang version, not on the pools a rank builds. Reads the
+    resolved platform without resolving it; SGLang has resolved it by the
+    time it builds a KV allocator.
+    """
+    platforms = sys.modules.get("sglang.srt.platforms")
+    return isinstance(getattr(platforms, "_current_platform", None), _NativePagedAllocatorHook)
 
 
 class _PlatformWithoutPagedHook:

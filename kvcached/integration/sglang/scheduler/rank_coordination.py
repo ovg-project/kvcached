@@ -17,6 +17,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, cast
 
+from .admission import admission_module, order_waiting
 from .prefill_transaction import (
     PrefillAllocationMiss,
     PrefillAllocationTransaction,
@@ -589,7 +590,15 @@ def patch_rank_coordination(scheduler_module) -> bool:
     try:
         from sglang.srt.constrained.grammar_manager import GrammarManager
         from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder, SchedulePolicy
+
+        policy = admission_module()
+        PrefillAdder, AddReqResult = policy.PrefillAdder, policy.AddReqResult
+        if hasattr(policy, "SchedulePolicy"):
+            planner = policy.SchedulePolicy
+        else:
+            from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+
+            planner = SchedulePlanner
     except ImportError as exc:
         return _skip_rank_coordination(f"scheduler import failed: {exc}")
 
@@ -603,7 +612,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                      "get_num_allocatable_reqs", "run_batch")),
         (PrefillAdder, ("add_one_req", "_select_prefill_admission",
                        "_commit_prefill_admission", "add_chunked_req")),
-        (SchedulePolicy, ("calc_priority",)),
+        (planner, ("calc_priority",)),
         (GrammarManager, ("get_ready_grammar_requests",)),
         (ScheduleBatch, ("check_decode_mem", "prepare_for_extend", "prepare_for_decode")),
     )
@@ -626,7 +635,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
     original_select = PrefillAdder._select_prefill_admission
     original_commit = PrefillAdder._commit_prefill_admission
     original_chunk = PrefillAdder.add_chunked_req
-    original_sort = SchedulePolicy.calc_priority
+    original_sort = planner.calc_priority
     original_grammar = GrammarManager.get_ready_grammar_requests
     original_check = ScheduleBatch.check_decode_mem
     original_slots = Scheduler.get_num_allocatable_reqs
@@ -804,11 +813,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
                         else None,
                     },
                 )
-                ordered = self.policy.calc_priority(
-                    self.waiting_queue,
-                    running_batch,
-                    **{"processed_tokens": self.processed_tokens_counter},
-                )
+                ordered = order_waiting(self, running_batch)
                 if hasattr(self.waiting_queue, "reorder"):
                     self.waiting_queue.reorder(ordered)
                 runtime.priority_sorted = True
@@ -1011,7 +1016,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
         try:
             try:
                 if not separate_budget and hasattr(self, "_mamba_gap_budget_for_req"):
-                    from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+                    CLIP_MAX_NEW_TOKENS = policy.CLIP_MAX_NEW_TOKENS
 
                     runtime.outer_required = (
                         len(req.full_untruncated_fill_ids)
@@ -1121,10 +1126,10 @@ def patch_rank_coordination(scheduler_module) -> bool:
         return result
 
     @functools.wraps(original_chunk)
-    def chunk(self, req):
+    def chunk(self, req, *args, **kwargs):
         runtime = _ACTIVE.get()
         if runtime is None:
-            return original_chunk(self, req)
+            return original_chunk(self, req, *args, **kwargs)
         runtime.agree(
             "chunk_input",
             {
@@ -1145,7 +1150,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
             self.chunked_req_limit = row["tokens"] if limit is None else min(limit, row["tokens"])
         result, error = (None, None)
         try:
-            result = original_chunk(self, req)
+            result = original_chunk(self, req, *args, **kwargs)
         except RankConsensusError:
             raise
         except Exception as exc:
@@ -1288,7 +1293,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
     PrefillAdder.add_chunked_req = chunk
     PrefillAdder._select_prefill_admission = select
     PrefillAdder._commit_prefill_admission = commit
-    SchedulePolicy.calc_priority = sort
+    planner.calc_priority = sort
     GrammarManager.get_ready_grammar_requests = grammar
     ScheduleBatch.check_decode_mem = check
     ScheduleBatch.prepare_for_extend = wrap_prepare(

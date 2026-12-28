@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,17 @@ from typing import Any, Dict, Optional
 import yaml
 from aiohttp import web
 from kv_control import KVControlClient, parse_kv_action
+from kv_policy import KVControlPolicy, KVInstanceTarget, KVPolicyConfig
 from router import LLMRouter, RouteError
 from sleep_manager import SleepConfig, SleepManager
 from traffic_monitor import TrafficMonitor
-from utils import extract_kv_instances, extract_models_mapping, resolve_kv_ledger_dir, set_ulimit
+from utils import (
+    extract_kv_instances,
+    extract_kv_policy,
+    extract_models_mapping,
+    resolve_kv_ledger_dir,
+    set_ulimit,
+)
 
 from kvcached.utils import get_kvcached_logger
 
@@ -208,7 +216,9 @@ class MultiLLMFrontend:
                  model_config_json: Dict[str, Any],
                  sleep_config: SleepConfig,
                  kv_instances: Optional[Dict[str, str]] = None,
-                 kv_client: Optional[KVControlClient] = None):
+                 kv_client: Optional[KVControlClient] = None,
+                 kv_targets: Optional[Dict[str, KVInstanceTarget]] = None,
+                 kv_policy_config: Optional[KVPolicyConfig] = None):
         # Share the sleep policy's threshold with the traffic monitor.
         self.traffic_monitor = TrafficMonitor(
             idle_threshold_seconds=sleep_config.idle_threshold_seconds)
@@ -219,6 +229,15 @@ class MultiLLMFrontend:
                                 traffic_monitor=self.traffic_monitor)
         self.kv_instances: Dict[str, str] = dict(kv_instances or {})
         self.kv_client = kv_client or KVControlClient()
+        self.kv_policy_config = kv_policy_config or KVPolicyConfig()
+        self.kv_policy: Optional[KVControlPolicy] = None
+        if self.kv_policy_config.enabled and kv_targets:
+            self.kv_policy = KVControlPolicy(
+                client=self.kv_client,
+                traffic_monitor=self.traffic_monitor,
+                sleep_manager=self.sleep_manager,
+                targets=kv_targets,
+                config=self.kv_policy_config)
         self.port = port
         self.app = web.Application()
         self.configure_endpoints()
@@ -838,22 +857,60 @@ class MultiLLMFrontend:
             return _json_error(400, "BadRequestError",
                                "Request body must be a JSON object")
 
-        try:
-            fields = parse_kv_action(body)
-            result = await asyncio.to_thread(
-                lambda: self.kv_client.apply(ipc_name, **fields))
-        except (ValueError, TypeError, OverflowError) as error:
-            return _json_error(400, "BadRequestError", str(error))
-
-        if not result.get("available") or result.get("status") == "unavailable":
-            reason = result.get("reason") or "instance is unavailable in kvcached ledger"
+        body_copy = dict(body)
+        policy = body_copy.pop("policy", None)
+        if policy is not None and policy != "auto":
             return _json_error(
-                503, "ServiceUnavailableError",
-                f"kvcached control API unavailable: {reason}")
+                400, "BadRequestError",
+                "'policy' must be 'auto'")
+        if policy == "auto" and body_copy:
+            return _json_error(
+                400, "BadRequestError",
+                "'policy': 'auto' cannot be combined with control fields")
+
+        kv_policy = getattr(self, "kv_policy", None)
+        if policy == "auto":
+            if kv_policy is None:
+                return _json_error(
+                    400, "BadRequestError",
+                    "kvcached_policy is not enabled")
+            if model_name not in kv_policy.targets:
+                return _json_error(
+                    400, "BadRequestError",
+                    f"Model '{model_name}' is not managed by kvcached_policy")
+            async with kv_policy.lock_for(model_name):
+                kv_policy.resume(model_name)
+            return web.json_response({
+                "model_name": model_name,
+                "ipc_name": ipc_name,
+                "policy": kv_policy.state(model_name),
+            })
+
+        async with (kv_policy.lock_for(model_name) if kv_policy is not None
+                    else contextlib.nullcontext()):
+            try:
+                fields = parse_kv_action(body_copy)
+                result = await asyncio.to_thread(
+                    lambda: self.kv_client.apply(ipc_name, **fields))
+            except (ValueError, TypeError, OverflowError) as error:
+                return _json_error(400, "BadRequestError", str(error))
+
+            if not result.get("available") or result.get("status") == "unavailable":
+                reason = result.get("reason") or "instance is unavailable in kvcached ledger"
+                return _json_error(
+                    503, "ServiceUnavailableError",
+                    f"kvcached control API unavailable: {reason}")
+
+            if kv_policy is not None and (
+                    result.get("accepted") or result.get("status") == "partial"
+            ):
+                kv_policy.release(model_name, "manual /kv/action override")
 
         status_code = 200 if result.get("accepted") else 409
-        return web.json_response({"model_name": model_name, **result},
-                                 status=status_code)
+        payload: Dict[str, Any] = {"model_name": model_name, **result}
+        if kv_policy is not None:
+            payload["policy"] = kv_policy.state(model_name)
+        return web.json_response(payload, status=status_code)
 
     async def start(self):
         """Start the router server"""
@@ -862,6 +919,8 @@ class MultiLLMFrontend:
         # Start traffic monitor and sleep manager
         await self.traffic_monitor.start()
         await self.sleep_manager.start()
+        if self.kv_policy is not None:
+            await self.kv_policy.start()
 
         # Start LLM servers based on the configuration
         # await self.router.start_llm_servers()
@@ -878,6 +937,8 @@ class MultiLLMFrontend:
         except KeyboardInterrupt:
             logger.info("Shutting down router server...")
         finally:
+            if self.kv_policy is not None:
+                await self.kv_policy.stop()
             await self.traffic_monitor.stop()
             await self.sleep_manager.stop()
             await self.router.close()
@@ -919,6 +980,7 @@ async def main():
     # Build SleepConfig from YAML
     sleep_config = _extract_sleep_config(raw_cfg)
     kv_instances = extract_kv_instances(raw_cfg)
+    kv_policy_config, kv_targets = extract_kv_policy(raw_cfg)
     ledger_dir = resolve_kv_ledger_dir(raw_cfg)
     if ledger_dir is not None:
         os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"] = ledger_dir
@@ -928,6 +990,8 @@ async def main():
         model_config_json=models_config,
         sleep_config=sleep_config,
         kv_instances=kv_instances,
+        kv_targets=kv_targets,
+        kv_policy_config=kv_policy_config,
     )
     await server.start()
 

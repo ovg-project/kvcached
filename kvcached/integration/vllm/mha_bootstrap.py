@@ -5,7 +5,6 @@
 import os
 from importlib.metadata import version
 
-from packaging.version import Version
 from wrapt.importer import when_imported
 
 
@@ -25,8 +24,8 @@ def install(module):
 
     if not enable_kvcached() or os.getenv("KVCACHED_AUTOPATCH", "").lower() in ("true", "1"):
         raise RuntimeError("Enable KVCached and disable the default autopatch for this connector")
-    if Version(version("vllm")).public not in ("0.34.0", "0.35.0"):
-        raise ValueError("This integration requires vLLM 0.34.0 or 0.35.0")
+    if not mha_offload.supports_backing_version(version("vllm")):
+        raise ValueError("This prototype requires patched vLLM 0.34.0, 0.35.0 or 0.36.0")
     manager = PatchManager("vllm")
     config_patch = ExtensibleKVConfigPatch()
     config_patch.compose_offload = mha_offload.compose_offload

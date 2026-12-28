@@ -158,6 +158,67 @@ def test_engine_core_records_tp_world_size_before_original_init(
     original_init.assert_called_once()
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("moe,ep", [(False, False), (True, False), (True, True)])
+def test_dp_replica_binds_before_executor_start(monkeypatch, vllm_modules, tp, moe, ep):
+    from kvcached import tp_ipc_util, utils
+
+    interfaces, patches = vllm_modules
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setenv("KVCACHED_PP_SIZE", "1")
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "engine")
+    monkeypatch.setattr(utils, "DEFAULT_IPC_NAME", "engine")
+    monkeypatch.setattr(tp_ipc_util, "SOCKET_DIR", utils.get_tp_socket_dir())
+    ns = types.SimpleNamespace
+    platform = ns(logical_device_id_to_visible_device_id=lambda i: i + 2)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", ns(current_platform=platform))
+    initialize = mock.Mock()
+    monkeypatch.setattr(interfaces, "init_kvcached", initialize)
+    parent = ns(data_parallel_rank=0, data_parallel_size_local=2,
+                tensor_parallel_size=tp, pipeline_parallel_size=1)
+    directories = patches._worker_socket_dirs(parent)
+    owned = patches._owned_worker_paths(parent, directories)
+    assert len(set(owned)) == 2 * tp
+    seen: list[str] = []
+
+    class EngineCore:
+        def __init__(self, config):
+            index = config.parallel_config.data_parallel_index
+            name = "engine_dp1" if index else "engine"
+            assert utils.DEFAULT_IPC_NAME == utils._obtain_default_ipc_name() == name
+            assert initialize.call_args.kwargs["world_size"] == tp
+            if index:
+                assert initialize.call_args.kwargs["device"] == f"cuda:{tp + 2}"
+            seen.extend(tp_ipc_util.get_worker_socket_path(rank) for rank in range(tp))
+
+    patch = patches.EngineCorePatch()
+    patch.detected_version = "0.35.0"
+    assert patch.patch_engine_init(ns(EngineCore=EngineCore))
+    for rank in range(2):
+        config = ns(tensor_parallel_size=tp, pipeline_parallel_size=1,
+                    data_parallel_size=2 if moe else 1,
+                    data_parallel_rank=rank if moe else 0, data_parallel_index=rank,
+                    get_local_gpu_index=lambda i, dp=rank: dp * tp + i,
+                    enable_expert_parallel=ep)
+        EngineCore(ns(parallel_config=config))
+    assert seen == owned
+    assert initialize.call_count == 2
+
+
+def test_dp_long_instance_names_survive_spawn(monkeypatch, vllm_modules):
+    from kvcached import utils
+
+    _, patches = vllm_modules
+    names = set()
+    for base in ("a" * 63 + "b", "a" * 63 + "c"):
+        for index in (1, 2):
+            name = patches._replica_name(base, index)
+            monkeypatch.setenv("KVCACHED_IPC_NAME", name)
+            assert utils._obtain_default_ipc_name() == name
+            names.add(name)
+    assert len(names) == 4
+
+
 def test_engine_core_propagates_kvcached_initialization_failure(
     monkeypatch, vllm_modules
 ):
@@ -203,6 +264,11 @@ class FakeElasticBlockPool:
     ("0.35.0", 2, 2, "full", True),
     ("0.35.0", 2, 2, "missing", False),
     ("0.35.0", 2, 2, "special", False),
+    ("0.36.0", 2, 2, "full", True),
+    ("0.36.0", 2, 2, "special", False),
+    ("0.36.0", 2, 2, "state", True),
+    ("0.36.0", 2, 2, "different_order", False),
+    ("0.36.0", 2, 2, "different_tokens", False),
     ("0.34.0", 1, 2, "different_tokens", False),
     ("0.34.0", 1, 1, "state", True),
     ("0.34.0", 2, 2, "window", True),
@@ -232,14 +298,15 @@ def test_native_pool_requires_all_worker_plans(monkeypatch, vllm_modules, versio
     monkeypatch.setattr(adapter, "native_block_plan", lambda groups: (
         tuple((classes[g.kind], g.size) for g in groups) if all(g.kind in classes for g in groups) else ()
     ))
-    monkeypatch.setattr(adapter, "cache_geometry", lambda cfg: cfg.geometry)
+    monkeypatch.setattr(adapter, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(adapter, "cache_geometry", lambda cfg: getattr(cfg, "_kvcached_geometry", None) or cfg.geometry)
 
     def worker(pools):
         groups = [ns(kind="full", size=16, prefix_cacheable=True)]
         if peer in ("window", "state", "different_order", "different_size", "custom"):
             groups.append(ns(kind="window" if peer == "window" else "state", size=16, prefix_cacheable=True))
         for group in groups:
-            if version == "0.35.0":
+            if version.startswith(("0.35.", "0.36.")):
                 group.manager_config = object()
             else:
                 group.kv_cache_spec = object()
@@ -267,14 +334,23 @@ def test_native_pool_requires_all_worker_plans(monkeypatch, vllm_modules, versio
     if peer == "collapsed":
         plans[0].kv_cache_groups[0].kind = "other"
     engine = ns(EngineCore=type("EngineCore", (), {}), generate_scheduler_kv_cache_config=scheduler_config)
+    if version.startswith("0.36."):
+        engine = ns(EngineCore=engine.EngineCore, plan_kv_cache=lambda *_: (
+            ns(kv_cache_groups=plans[0].kv_cache_groups, num_blocks=16, kv_cache_tensors=[]), plans))
     engine_patch = patches.EngineCorePatch()
     engine_patch.detected_version = version
     assert engine_patch.patch_engine_init(engine)
+
+    def schedule():
+        if version.startswith("0.36."):
+            return engine.plan_kv_cache(ns(), [], [], [])[0]
+        return engine.generate_scheduler_kv_cache_config(plans)
+
     if peer == "different_tokens":
         with pytest.raises(patches.KVCachedConfigError, match="different physical pages"):
-            engine.generate_scheduler_kv_cache_config(plans)
+            schedule()
         return
-    config = engine.generate_scheduler_kv_cache_config(plans)
+    config = schedule()
 
     class Coordinator:
         def __init__(self):

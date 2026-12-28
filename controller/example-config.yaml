@@ -24,6 +24,11 @@ sleep_manager: # sleep configuration
   idle_empty_cache_enabled: false    # Return an idle vLLM model's PyTorch cache to the GPU
   idle_empty_cache_seconds: 30       # Idle time before that, once per idle period
 
+kvcached_policy: # optional: traffic-driven per-instance kvcached controls
+  enabled: false                     # opt-in; set true to publish configured bounds
+  check_interval_seconds: 30         # how often each instance is reconciled
+  request_rate_window_seconds: 60    # traffic window that counts as active
+
 instances: # instances configuration
   - name: instance1
     model: meta-llama/Llama-3.2-1B
@@ -43,6 +48,12 @@ instances: # instances configuration
       - "--enable-sleep-mode"
     kvcached_control: # optional: register an explicit ledger IPC name for /kv/status
       ipc_name: instance1
+      max: 12G
+      min: 1G
+      priority: 10
+      headroom: 1G
+      prefix_cache_retention: 2000000
+      idle_prefix_cache_retention: 0
   - name: instance2
     model: Qwen/Qwen3-0.6B
     engine: sglang

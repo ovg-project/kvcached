@@ -21,7 +21,7 @@ def test_manager_keeps_both_pages_until_last_cross_page_block_is_freed(monkeypat
     page = 2 * mib
     block = 3 * page // 4
     name = f"cross-page-{os.getpid()}"
-    monkeypatch.setattr(kcm, "DEFAULT_IPC_NAME", name)
+    monkeypatch.setattr(kcm.utils, "DEFAULT_IPC_NAME", name)
     monkeypatch.setattr(kcm, "CONTIGUOUS_LAYOUT", True)
     vmm_ops.init_kvcached("cuda:0", page, True, name)
     try:

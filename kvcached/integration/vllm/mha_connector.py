@@ -6,13 +6,13 @@ import time
 from contextlib import AbstractContextManager
 from importlib.metadata import version
 
-from packaging.version import Version
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
 )
 
 from kvcached.integration.vllm import interfaces as kvi
+from kvcached.integration.vllm.mha_offload import supports_backing_version
 from kvcached.integration.vllm.model_runner_v2 import (
     CONTIGUOUS_LAYOUT,
     _allocate_packed_buffer,
@@ -119,8 +119,8 @@ class MHAConnector(KVConnectorBase_V1):
         super().__init__(vllm_config, role, kv_cache_config)
         p = vllm_config.parallel_config
         groups = kv_cache_config.kv_cache_groups
-        if Version(version("vllm")).public not in ("0.34.0", "0.35.0"):
-            raise ValueError("This integration requires vLLM 0.34.0 or 0.35.0")
+        if not supports_backing_version(version("vllm")):
+            raise ValueError("This prototype requires patched vLLM 0.34.0, 0.35.0 or 0.36.0")
         # native_block_plan requires at least one full-attention group. With a
         # single group this excludes MLA, sliding windows and recurrent state.
         if (
@@ -155,7 +155,16 @@ class MHAConnector(KVConnectorBase_V1):
         if kv_cache_manager.reserve_backing is not None:
             raise RuntimeError("vLLM already has a backing provider")
         pool = kv_cache_manager.block_pool
-        geometry = cache_geometry(self._kv_cache_config)
+        config = self._kv_cache_config
+        # The 0.36 scheduler has no tensor descriptors. Only the unified
+        # planner can certify that this worker backs the same native IDs.
+        if not config.kv_cache_tensors and (
+            getattr(config, "_kvcached_native_workers", 0) != 1
+            or getattr(config, "_kvcached_geometry", None) is None
+            or config.num_blocks != pool.num_gpu_blocks
+        ):
+            raise ValueError("Expected a matching single-worker KV plan")
+        geometry = cache_geometry(config)
         blocks_per_page, remainder = divmod(geometry.physical_page_size, geometry.page_bytes)
         if remainder:
             raise ValueError("Packed KV block bytes must divide the physical page size")
@@ -172,11 +181,24 @@ class MHAConnector(KVConnectorBase_V1):
         manager.invalidate_physical_capacity()
         if manager.available_size() < count - 1:
             raise RuntimeError("The MHA connector needs capacity for the full native block pool")
+        # The native free queue continues to hand out every ID. Until it
+        # reports safe release, a smaller cap must never reach the ledger.
+        manager.fixed_capacity = True
         super().bind_kv_cache_manager(kv_cache_manager)
-        kv_cache_manager.reserve_backing = PhysicalBacking(manager).reserve
+        self._backing = PhysicalBacking(manager)
+        kv_cache_manager.reserve_backing = self._backing.reserve
         # Keep the existing EngineCore control and GPU release fence.
         pool.kv_cache_manager = manager
         self._next_sample = 0.0
+
+    def has_backing(self, native, manager):
+        # Some builds have a worker allocator but never bind the scheduler.
+        backing = getattr(self, "_backing", None)
+        return (
+            manager is not None and backing is not None
+            and self._kv_cache_manager is native and backing.manager is manager
+            and getattr(native, "reserve_backing", None) == backing.reserve
+        )
 
     def get_kv_connector_stats(self):
         # Only the scheduler owns the logical block table and its backing.

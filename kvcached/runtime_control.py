@@ -20,9 +20,14 @@ class RuntimeControl:
 
         self.manager = manager
         self.worker_ipc = worker_ipc
+        fixed = getattr(manager, "fixed_capacity", False) is True
+        if fixed:
+            can_shrink = False
         self.can_shrink = can_shrink
         pins = getattr(manager, "permanent_block_ids", ())
         floor = {"minimum_pages": len(pins) + 1} if pins else {}
+        if fixed:
+            floor["fixed_capacity"] = True
         if worker_ipc:
             sources = control_workers(manager.world_size, manager.pp_rank,
                                       manager.group_id, configure=can_shrink,
@@ -36,6 +41,8 @@ class RuntimeControl:
                                                   getattr(manager, "null_block", None) is not None, **floor)]
         if not sources or any(not source["ready"] for source in sources):
             raise RuntimeError("KV runtime control requires every worker pool ready")
+        if fixed and not all(source.get("fixed_capacity") for source in sources):
+            raise RuntimeError("Worker did not register fixed-capacity KV backing")
         self.sources = tuple(sources)
         self.current: tuple[dict, ...] = ()
         self.last_poll = 0.0

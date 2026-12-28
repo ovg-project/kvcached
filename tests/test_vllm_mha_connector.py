@@ -37,7 +37,7 @@ def adapter(monkeypatch):
     return module
 
 
-@pytest.mark.parametrize("version", ["0.33.0", "0.34.0rc1", "0.36.0"])
+@pytest.mark.parametrize("version", ["0.33.0", "0.34.0rc1", "0.36.0rc1", "0.36.1"])
 def test_untested_versions_cannot_use_the_experimental_entry(adapter, monkeypatch, version):
     monkeypatch.setattr(adapter, "version", lambda _: version)
     monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
@@ -45,6 +45,56 @@ def test_untested_versions_cannot_use_the_experimental_entry(adapter, monkeypatc
     config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1))
     with pytest.raises(ValueError, match="vLLM"):
         adapter.MHAConnector(config, None, SimpleNamespace(kv_cache_groups=[object()]))
+
+
+def test_unified_plan_binds_only_matching_worker_geometry(adapter, monkeypatch):
+    from kvcached.integration.vllm import mha_offload
+    from kvcached.utils import KVCachedConfigError
+
+    monkeypatch.setattr(adapter, "version", lambda _: "0.36.0+cu132")
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.setattr(adapter, "native_block_plan", lambda _: ((object, 16),))
+    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1))
+    plan = SimpleNamespace(kv_cache_groups=[object()], kv_cache_tensors=[], num_blocks=65)
+    connector = adapter.MHAConnector(config, None, plan)
+    pool = SimpleNamespace(num_gpu_blocks=65, null_block=SimpleNamespace(block_id=0))
+    native = SimpleNamespace(block_pool=pool)
+    create = Mock()
+    monkeypatch.setitem(sys.modules, "kvcached.integration.vllm.mha_connector", adapter)
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(connector=connector, kv_cache_manager=native),
+        vllm_config=SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_connector="MHAConnector")),
+    )
+    with pytest.raises(KVCachedConfigError, match="bound MHA"):
+        mha_offload.install_offload_copy_pins(engine, None)
+    monkeypatch.setattr(adapter, "create_cache_manager", create)
+    with pytest.raises(RuntimeError, match="reserve_backing"):
+        connector.bind_kv_cache_manager(native)
+    native.reserve_backing = None
+    geometry = SimpleNamespace(physical_page_size=2**21, page_bytes=32 * 1024)
+    for count, workers, layout in [(65, 1, None), (65, 0, geometry), (65, 2, geometry), (64, 1, geometry)]:
+        plan.num_blocks = count
+        plan._kvcached_native_workers = workers
+        plan._kvcached_geometry = layout
+        with pytest.raises(ValueError, match="matching single-worker"):
+            connector.bind_kv_cache_manager(native)
+        assert native.reserve_backing is None
+        create.assert_not_called()
+
+    plan.num_blocks = 65
+    create.return_value.null_block = [0]
+    create.return_value.available_size.return_value = 64
+    connector.bind_kv_cache_manager(native)
+    create.assert_called_once_with(128, geometry)
+    assert pool.num_gpu_blocks == 65
+    assert pool.kv_cache_manager.fixed_capacity is True
+    assert callable(native.reserve_backing)
+    assert not mha_offload.install_offload_copy_pins(engine, pool.kv_cache_manager)
+    with pytest.raises(KVCachedConfigError, match="bound MHA"):
+        mha_offload.install_offload_copy_pins(engine, object())
+    native.reserve_backing = adapter.PhysicalBacking(pool.kv_cache_manager).reserve
+    with pytest.raises(KVCachedConfigError, match="bound MHA"):
+        mha_offload.install_offload_copy_pins(engine, pool.kv_cache_manager)
 
 
 def test_miss_and_abort_preserve_resident_blocks(adapter):
@@ -145,7 +195,7 @@ def test_native_ids_require_whole_blocks_and_a_backed_tail(adapter, monkeypatch)
     create = Mock()
     monkeypatch.setattr(adapter, "create_cache_manager", create)
     connector = object.__new__(adapter.MHAConnector)
-    connector._kv_cache_config = object()
+    connector._kv_cache_config = SimpleNamespace(kv_cache_tensors=[object()])
     pool = SimpleNamespace(num_gpu_blocks=65, null_block=SimpleNamespace(block_id=0))
     native = SimpleNamespace(block_pool=pool, reserve_backing=None)
     with pytest.raises(ValueError, match="divide"):

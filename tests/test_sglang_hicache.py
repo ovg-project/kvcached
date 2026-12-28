@@ -419,7 +419,9 @@ def test_zero_layer_pool_needs_no_capacity_scaling():
     assert hicache.device_pool_bytes(pool) == 0
 
 
-@pytest.mark.parametrize("version", ["0.5.18", "0.5.19", "0.5.20"])
+@pytest.mark.parametrize("version", [
+    "0.5.18", "0.5.19", "0.5.20", "0.5.21", "0.5.22", "0.5.23", "1.0.0",
+])
 def test_host_size_split_patch_preserves_budget_and_native_fallback(monkeypatch, version):
     calls = []
     module: Any = types.ModuleType(hicache.HiCacheSizeSplitPatch.target_module)
@@ -450,3 +452,10 @@ def test_host_size_split_patch_preserves_budget_and_native_fallback(monkeypatch,
     monkeypatch.setattr(hicache, "enable_kvcached", lambda: False)
     assert module._split_hicache_size(12, pools) == (3.0, 9.0)
     assert calls == [(12, pools)]
+
+
+def test_native_host_capacity_takes_precedence_over_virtual_size():
+    pool = types.SimpleNamespace(host_capacity_bytes=(35, 17), get_kv_size_bytes=lambda: (500, 500))
+    assert hicache.device_pool_bytes(pool) == 52
+    pool.host_capacity_bytes = 0
+    assert hicache.device_pool_bytes(pool) == 0
