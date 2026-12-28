@@ -529,9 +529,48 @@ def test_swa_decode_gate_returns_both_sides_when_one_is_short(monkeypatch):
 
 def test_swa_decode_gate_returns_both_sides_when_a_peer_misses(monkeypatch):
     composite = SWAComposite()
-    monkeypatch.setattr(native_allocator, "_sglang_group_capacity_miss", lambda local: True)
+    votes = []
+
+    def group_miss(local):
+        votes.append((local, composite.full.live.copy(), composite.swa.live.copy()))
+        return len(votes) == 2  # A peer fails to supply pages.
+
+    monkeypatch.setattr(native_allocator, "_sglang_group_capacity_miss", group_miss)
     assert not composite.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    assert votes == [(False, set(), set()), (False, {1, 2}, {1, 2})]
     assert composite.full.live == composite.swa.live == set()
+
+
+@pytest.mark.parametrize("side", ["full", "swa"])
+def test_swa_tp_priority_on_one_rank_preserves_both_prefixes(monkeypatch, side):
+    from test_sglang_capacity_miss import FakeGloo, _install_queue_groups, _run_ranks
+
+    from kvcached.integration.sglang import patches
+
+    gloo = FakeGloo(2)
+    _install_queue_groups(monkeypatch, gloo, world_size=2)
+    ranks = [SWAComposite(), SWAComposite()]
+    manager = getattr(ranks[0], side)
+    manager.occupied_pages = lambda: 1
+
+    def decode(rank):
+        if rank == 0:
+            patches._SGLANG_DEMAND.preempt = (manager, 0)
+        prefix = ["cached"]
+
+        def native_gate(allocator, *, tree_cache, **kwargs):
+            tree_cache.clear()
+            return True
+
+        allocator = ranks[rank]
+        children = native_allocator.swa_native_children(allocator)
+        fits = native_allocator.check_swa_decode_capacity(
+            allocator, children, native_gate, num_tokens=PAGE, tree_cache=prefix,
+            requests=[object(), object()])
+        return fits, prefix
+
+    assert _run_ranks([lambda: decode(0), lambda: decode(1)]) == [(False, ["cached"])] * 2
+    assert gloo.rounds == [[0, 1]]
 
 
 def test_swa_decode_gate_reads_a_non_native_sides_priority(monkeypatch):

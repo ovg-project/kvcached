@@ -270,9 +270,9 @@ def _sglang_return_journaled_blocks(journal: List[Tuple[Any, Optional[List[int]]
 def _sglang_group_capacity_miss(local_miss: bool) -> bool:
     """Agree with the ranks sharing the waiting queue whether a step misses.
 
-    Every rank calls this once per prefill batch attempt and once per decode
-    gate, unconditionally, so the ranks issue the same number of collectives
-    and only the flag is rank-local. A MAX all-reduce over the CPU group of
+    Every rank must issue the same collectives in the same order. Native
+    SWA votes before eviction and, if all ranks proceed, again after page
+    supply. Only the flag is rank-local. A MAX all-reduce over the CPU group of
     each queue group turns a miss on any rank into the verdict of all, the
     way ``_reduce_sglang_world_min_bytes`` shares one capacity at profile
     time. Without a peer the local verdict stands and nothing is reduced.

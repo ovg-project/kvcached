@@ -325,7 +325,8 @@ def check_swa_decode_capacity(allocator: Any, children: List[NativeBackedPagedAl
         if manager is not None and _sglang_priority_decode_miss(manager, requests):
             local_miss = True
             break
-    if not local_miss:
+    # Agree before eviction: returning supplied pages cannot restore a prefix.
+    if not _sglang_group_capacity_miss(local_miss):
         # SGLang's gate evicts from both sides and compares the smaller
         # available_size(), which counts what kvcached can still supply.
         fits = native_gate(allocator, num_tokens=num_tokens, tree_cache=tree_cache,
@@ -334,8 +335,8 @@ def check_swa_decode_capacity(allocator: Any, children: List[NativeBackedPagedAl
         local_miss = not fits or not all(child._ensure_native_pages(need) for child in children)
         if local_miss:
             _sglang_note_unfit(need)
-    if not _sglang_group_capacity_miss(local_miss):
-        return True
+        if not _sglang_group_capacity_miss(local_miss):
+            return True
     # Both children, as each single allocator does on a miss: a supply kept
     # on one side would count in the next available_size() on this rank only.
     for child in children:
