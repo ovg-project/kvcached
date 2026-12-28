@@ -446,6 +446,16 @@ def build_pipeline_mamba_slots(elastic: Any, table: Any) -> Any:
     return cls(elastic, table)
 
 
+def mamba_copy_spare(cache: Any) -> int:
+    """The Mamba slot admission keeps free over a radix cache that holds
+    Mamba state: the next request's prefix match takes its copy-on-write
+    slot before admission prices it, and SGLang asserts if none is free
+    after one eviction. A cache that holds no Mamba state makes no copy."""
+    return int(cache is not None and not getattr(cache, "disable", False)
+               and cache.supports_mamba()
+               and not getattr(cache, "request_mamba_only", False))
+
+
 @functools.lru_cache(maxsize=None)
 def _slot_budget_cls() -> type:
     """SGLang's prefill budget, also pricing Mamba slots against ``S``.
@@ -472,18 +482,9 @@ def _slot_budget_cls() -> type:
         def state_slots_fit(self, state_slots: int) -> bool:
             if state_slots <= 0:
                 return True
+            spare = mamba_copy_spare(self.tree_cache)
             # What ensure_mamba_capacity can free before alloc_req_slots.
-            cache = self.tree_cache
-            evictable = spare = 0
-            if (cache is not None and not getattr(cache, "disable", False)
-                    and cache.supports_mamba()
-                    and not getattr(cache, "request_mamba_only", False)):
-                evictable = int(cache.mamba_evictable_size())
-                # Keep one slot spare: the next request's prefix match takes
-                # its copy-on-write slot before admission prices it, and
-                # SGLang asserts if none is free after one eviction. A cache
-                # that holds no Mamba state makes no copy.
-                spare = 1
+            evictable = int(self.tree_cache.mamba_evictable_size()) if spare else 0
             need = self.pending_state_slots + state_slots + spare - evictable
             return bool(self.slots.slots_fit(need))
 

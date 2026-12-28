@@ -271,11 +271,13 @@ class PipelineCapacity:
         A running request reserves its remaining output times SGLang's
         ``new_token_ratio``; a waiting or arriving one its whole input and
         output, as ``PrefillAdder`` charges it. Only a waiting or arriving
-        request still takes Mamba slots; the slack covers the copies the
-        prefix cache makes.
+        request still takes Mamba slots, plus the spare admission keeps
+        over a radix cache: without it, ``S`` could sit exactly at the
+        need and never grow while admission waits for one more slot.
         """
         from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
 
+        from kvcached.integration.sglang.native_allocator import mamba_copy_spare
         from kvcached.integration.sglang.patches import _sglang_request_need_tokens
 
         scheduler, page = self.scheduler, self.page_size
@@ -315,6 +317,8 @@ class PipelineCapacity:
             pages += -(-tokens // page) + 1
             if slot_allocator is not None:
                 slots += slot_allocator.request_slots(sub)
+        if slots:
+            slots += mamba_copy_spare(getattr(scheduler, "tree_cache", None))
         return [pages, slots][:len(self.counts)]
 
 

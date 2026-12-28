@@ -562,6 +562,21 @@ def test_need_counts_the_slots_waiting_and_arriving_requests_take(monkeypatch, h
     assert slots == (1 + TRACKING) + TRACKING + (1 + TRACKING)
 
 
+@pytest.mark.parametrize("cache,spare", [(None, 0), ("radix", 1), ("disabled", 0)])
+def test_need_counts_the_slot_admission_keeps_spare(monkeypatch, hybrid, cache, spare):
+    _clip(monkeypatch)
+    fresh = _req(PAGE, PAGE)
+    fresh.kv = types.SimpleNamespace(holds_mamba=False, track=None)
+    scheduler = _need_scheduler([], [fresh])
+    if cache is not None:
+        scheduler.tree_cache = _Cache(evictable=0, disable=cache == "disabled")
+    capacity, _, _ = hybrid(scheduler=scheduler)
+    assert capacity._need([])[1] == 1 + TRACKING + spare
+    # No request to admit, no spare to keep.
+    scheduler.waiting_queue.clear()
+    assert capacity._need([])[1] == 0
+
+
 @pytest.fixture
 def prefill_budget(monkeypatch):
     class PrefillBudget:
@@ -677,3 +692,34 @@ def test_admission_counts_the_slots_set_aside_for_the_waiting_queue(prefill_budg
         slots.alloc(1)
     assert len(slots.alloc(3)) == 3
     slots.alloc_group_end()
+
+
+def test_a_waiting_request_grows_s_past_an_exact_fit(monkeypatch, prefill_budget, hybrid):
+    # A stage that gave exactly the request's slots leaves admission one
+    # short of its spare. Once that stage has slots again, the next round
+    # must grow S with no new request to prompt it.
+    _clip(monkeypatch)
+    fresh = _req(PAGE, PAGE)
+    fresh.kv = types.SimpleNamespace(holds_mamba=False, track=None)
+    scheduler = _need_scheduler([], [fresh])
+    scheduler.tree_cache = _Cache(evictable=0)
+    capacity, _, _ = hybrid(scheduler=scheduler)
+    tp_ipc_util = _import_tp_ipc_util(monkeypatch)
+    monkeypatch.setitem(sys.modules, "torch", torch)  # the import stubbed it out
+    supply = [1 + TRACKING]
+
+    def request_workers(targets, message):
+        return [{"status": "success", "held": [500, supply[0]]}]
+
+    monkeypatch.setattr(tp_ipc_util, "request_workers", request_workers)
+    capacity.apply(capacity.decide([]))
+    budget = capacity.allocator.create_prefill_budget(scheduler.tree_cache)
+    assert not budget.state_slots_fit(1 + TRACKING)
+
+    supply[0] = 32
+    capacity.short_until = 0.0  # the backoff ran out
+    marker = capacity.decide([])
+    assert marker is not None
+    capacity.apply(marker)
+    budget = capacity.allocator.create_prefill_budget(scheduler.tree_cache)
+    assert budget.state_slots_fit(1 + TRACKING)
