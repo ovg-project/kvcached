@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, Mock
 import aiohttp
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestServer
-from test_controller_errors import _frontend, _post, _router, frontend_module
+from aiohttp.test_utils import TestClient, TestServer
+from test_controller_errors import _frontend, _post, frontend_module
 
 from kvcached.integration.sglang.instance_id import INSTANCE_HEADER, _route_path, patch_http_server
 
@@ -57,9 +57,12 @@ async def test_instance_header_is_stable_until_restart(native_id, root_path):
         return {"type": "http", "method": method, "root_path": root_path,
                 "path": root_path + path, "headers": headers}
 
-    async def request(path, headers=(), status=200):
+    async def request(path, headers=(), status=200, response_headers=()):
         async def app(scope, receive, send):
-            await send({"type": "http.response.start", "status": status, "headers": []})
+            message = {"type": "http.response.start", "status": status}
+            if response_headers is not None:
+                message["headers"] = response_headers
+            await send(message)
 
         send = AsyncMock()
         await middleware(app)(scope(path, headers), None, send)
@@ -74,6 +77,8 @@ async def test_instance_header_is_stable_until_restart(native_id, root_path):
         assert await request(path) == released
     assert await request("/health", status=503) is None
     assert await request("/custom", [(header, released)]) == released
+    assert await request("/custom", [(INSTANCE_HEADER.encode(), released)],
+                         response_headers=None) == released
     assert await request("/v1/completions") is None
     manager.server_status = "unhealthy"
     assert await request("/model_info") == released
@@ -90,12 +95,13 @@ async def test_instance_header_is_stable_until_restart(native_id, root_path):
     for path in ("/model_info", "/health", "/health_generate", "/ready", "/custom",
                  "/release_memory_occupation", "/resume_memory_occupation",
                  "/update_weights_from_disk"):
-        app = AsyncMock()
-        server.Response = Mock(return_value=AsyncMock())
-        await middleware(app)(scope(path, [(header, b"old")]), None, AsyncMock())
-        server.Response.assert_called_once_with(status_code=409)
-        server.Response.return_value.assert_awaited_once()
-        app.assert_not_awaited()
+        for name in (header, INSTANCE_HEADER.encode()):
+            app = AsyncMock()
+            server.Response = Mock(return_value=AsyncMock())
+            await middleware(app)(scope(path, [(name, b"old")]), None, AsyncMock())
+            server.Response.assert_called_once_with(status_code=409)
+            server.Response.return_value.assert_awaited_once()
+            app.assert_not_awaited()
 
 
 @pytest.mark.parametrize("root_path", ["/llm", "/llm/", "/", "/a/b"])
@@ -169,7 +175,7 @@ async def test_restart_behind_uvicorn_root_path(monkeypatch, root_path):
 
 
 @pytest.fixture
-async def engine():
+async def engine(monkeypatch):
     backend = SimpleNamespace(instance="original", status=200, calls=[], blocked=None,
                               block_path="/model_info", health_status=200, health_id=None)
 
@@ -192,15 +198,17 @@ async def engine():
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", dispatch)
     async with TestServer(app) as server:
-        router = _router(server.port, ["m"])
-        backend.router = router
-        backend.manager = router.sleep_manager
-        backend.manager.config.min_sleep_duration = 0
-        backend.manager.add_sglang_model("m", server.host, str(server.port))
+        models = {"m": {"host": server.host, "port": server.port}}
+        monkeypatch.setattr(frontend_module, "set_ulimit", lambda: None)
+        config = frontend_module.SleepConfig(min_sleep_duration=0, sglang_models_config=models)
+        frontend = frontend_module.MultiLLMFrontend(0, models, config)
+        backend.app = frontend.app
+        backend.router = frontend.router
+        backend.manager = frontend.sleep_manager
         try:
             yield backend
         finally:
-            await router.close()
+            await frontend.router.close()
 
 
 @pytest.mark.parametrize("replacement", [True, False])
@@ -274,6 +282,8 @@ async def test_cancelled_instance_check_releases_request(engine):
         assert engine.manager.is_model_sleeping("m")
     finally:
         engine.unblock.set()
+    engine.instance = "replacement"
+    assert all((await engine.router.health_check("m")).values())
 
 
 @pytest.mark.parametrize("instance", [None, "original"])
@@ -352,43 +362,204 @@ async def test_configured_health_check_must_confirm_the_same_replacement(engine,
     assert engine.calls == ["/release_memory_occupation"] + ["/model_info", "/custom"] * 2
 
 
-async def test_health_returns_not_ready_during_release(engine):
+async def _health(client, name):
+    async with client.get(f"/health/{name}") as response:
+        assert response.status == 200
+        return (await response.json())["health"]
+
+
+async def _assert_no_health_probes(engine, client):
+    calls = engine.calls.copy()
+    single, aggregate = await asyncio.wait_for(
+        asyncio.gather(_health(client, "m"), _health(client, "all")), timeout=1)
+    url = engine.router.get_model_endpoint("m")
+    assert single[url] is False
+    assert aggregate["m"][url] is False
+    assert engine.calls == calls
+
+
+@pytest.mark.parametrize("state,count", [
+    ("awake", 7), ("asleep", 7), ("replaced", 4), ("warming", 4),
+])
+async def test_concurrent_health_checks_share_one_probe(engine, monkeypatch, state, count):
+    manager = engine.manager
+    if state != "awake":
+        assert await manager.put_model_to_sleep("m")
+    if state in ("replaced", "warming"):
+        engine.instance = "replacement"
+        engine.health_status = 503 if state == "warming" else 200
+    engine.block_path = "/model_info" if state == "asleep" else "/health"
     engine.blocked = asyncio.Event()
     engine.unblock = asyncio.Event()
-    engine.block_path = "/release_memory_occupation"
-    release = asyncio.create_task(engine.manager.put_model_to_sleep("m"))
-    try:
-        await asyncio.wait_for(engine.blocked.wait(), timeout=5)
-        single, aggregate = await asyncio.wait_for(asyncio.gather(
-            engine.router.health_check("m"), engine.router.health_check("all")
-        ), timeout=1)
+    entered = asyncio.Event()
+    arrived = 0
+    check = manager.check_model_health
+
+    async def track(model, check_awake):
+        nonlocal arrived
+        arrived += 1
+        if arrived == count:
+            entered.set()
+        return await check(model, check_awake)
+
+    monkeypatch.setattr(manager, "check_model_health", track)
+    async with TestClient(TestServer(engine.app)) as client:
+        names = ["m" if i % 2 else "all" for i in range(count)]
+        checks = asyncio.gather(*(_health(client, name) for name in names))
+        wake = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+            if state != "awake":
+                wake = asyncio.create_task(manager.wakeup_model("m"))
+                await _assert_no_health_probes(engine, client)
+                assert not wake.done()
+        finally:
+            engine.unblock.set()
+            results = await checks
+        if wake is not None:
+            assert await wake is (state != "warming")
         url = engine.router.get_model_endpoint("m")
-        assert single[url] is False
-        assert aggregate["m"][url] is False
-        assert not release.done()
-        assert engine.calls == ["/release_memory_occupation"]
-    finally:
-        engine.unblock.set()
-        await release
-    assert engine.manager.is_model_sleeping("m")
+        healthy = state in ("awake", "replaced")
+        for name, result in zip(names, results):
+            assert (result["m"] if name == "all" else result)[url] is healthy
+    assert manager.is_model_sleeping("m") is (state == "warming")
+    if state == "awake":
+        assert engine.calls == ["/health"]
+    elif state == "asleep":
+        assert engine.calls == ["/release_memory_occupation", "/model_info",
+                                "/resume_memory_occupation", "/update_weights_from_disk"]
+    else:
+        assert engine.calls == ["/release_memory_occupation", "/model_info", "/health"]
 
 
-async def test_release_waits_for_an_inflight_health_probe(engine):
+async def test_health_rechecks_transition_after_waiting_for_lock(engine):
+    manager = engine.manager
+    assert await manager.put_model_to_sleep("m")
+    async with manager._model_locks["m"]:
+        probe = asyncio.create_task(engine.router.health_check("m"))
+        await asyncio.sleep(0)  # Schedule the shared probe before the wake.
+        wake = asyncio.create_task(manager.wakeup_model("m"))
+        await asyncio.sleep(0)
+    assert not any((await probe).values())
+    assert await wake
+    assert engine.calls == ["/release_memory_occupation", "/model_info",
+                            "/resume_memory_occupation", "/update_weights_from_disk"]
+
+
+async def test_cancelled_health_waiter_keeps_probe_ahead_of_release(engine):
+    engine.block_path = "/health"
     engine.blocked = asyncio.Event()
     engine.unblock = asyncio.Event()
-    engine.block_path = "/health"
-    health = asyncio.create_task(engine.router.health_check("m"))
+    first = asyncio.create_task(engine.router.health_check("m"))
     await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+    second = asyncio.create_task(engine.router.health_check("all"))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
     release = asyncio.create_task(engine.manager.put_model_to_sleep("m"))
     try:
-        done, _ = await asyncio.wait([release], timeout=0.05)
-        assert not done
+        async with TestClient(TestServer(engine.app)) as client:
+            await _assert_no_health_probes(engine, client)
+        assert not release.done()
         assert engine.calls == ["/health"]
     finally:
         engine.unblock.set()
-        await asyncio.gather(health, release)
-    assert engine.manager.is_model_sleeping("m")
+        result, completed = await asyncio.gather(second, release)
+    assert completed and all(result["m"].values())
     assert engine.calls == ["/health", "/release_memory_occupation"]
+
+
+async def _assert_health_skips_transition(engine, operation):
+    engine.blocked = asyncio.Event()
+    engine.unblock = asyncio.Event()
+    pending = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+        async with TestClient(TestServer(engine.app)) as client:
+            await _assert_no_health_probes(engine, client)
+        assert not pending.done()
+    finally:
+        engine.unblock.set()
+        completed = await pending
+    assert completed
+
+
+async def test_health_returns_not_ready_during_release(engine):
+    engine.block_path = "/release_memory_occupation"
+    await _assert_health_skips_transition(engine, engine.manager.put_model_to_sleep("m"))
+    assert engine.calls == ["/release_memory_occupation"]
+    assert engine.manager.is_model_sleeping("m")
+
+
+@pytest.mark.parametrize("stage", [
+    "/model_info", "/resume_memory_occupation", "/update_weights_from_disk", "/health",
+])
+async def test_health_returns_not_ready_during_wakeup(engine, stage):
+    assert await engine.manager.put_model_to_sleep("m")
+    if stage == "/health":
+        engine.instance = "replacement"
+    engine.block_path = stage
+    await _assert_health_skips_transition(engine, engine.manager.wakeup_model("m"))
+    assert not engine.manager.is_model_sleeping("m")
+    assert all((await engine.router.health_check("m")).values())
+
+
+async def test_health_skips_replacement_check_during_repeated_sleep(engine):
+    assert await engine.manager.put_model_to_sleep("m")
+    engine.instance = "replacement"
+    engine.block_path = "/model_info"
+    await _assert_health_skips_transition(
+        engine, engine.manager.put_model_to_sleep("m", manual=True))
+    assert engine.calls == ["/release_memory_occupation", "/model_info", "/health",
+                            "/release_memory_occupation"]
+    assert engine.manager.is_model_sleeping("m")
+
+
+@pytest.mark.parametrize("stage", [
+    "/release_memory_occupation", "/resume_memory_occupation", "/update_weights_from_disk",
+])
+async def test_health_skips_transition_queued_behind_probe(engine, stage):
+    manager = engine.manager
+    releasing = stage == "/release_memory_occupation"
+    if not releasing:
+        assert await manager.put_model_to_sleep("m")
+    transition = manager.put_model_to_sleep if releasing else manager.wakeup_model
+    engine.block_path = "/health" if releasing else "/model_info"
+    engine.blocked = asyncio.Event()
+    engine.unblock = finish_probe = asyncio.Event()
+    async with TestClient(TestServer(engine.app)) as client:
+        first = asyncio.create_task(_health(client, "m"))
+        await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+        calls = engine.calls.copy()
+        pending = asyncio.create_task(transition("m"))
+        other = asyncio.create_task(transition("m"))
+        try:
+            await asyncio.sleep(0)  # Both transitions queue behind the first probe.
+            other.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await other
+            await _assert_no_health_probes(engine, client)
+            assert not first.done() and not pending.done()
+            assert engine.calls == calls
+
+            engine.block_path = stage
+            engine.blocked.clear()
+            engine.unblock = asyncio.Event()
+            finish_probe.set()
+            assert (await first)[engine.router.get_model_endpoint("m")] is releasing
+            await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+            await _assert_no_health_probes(engine, client)
+            assert not pending.done()
+        finally:
+            finish_probe.set()
+            engine.unblock.set()
+            _, completed = await asyncio.gather(first, pending)
+        assert completed
+        assert manager.is_model_sleeping("m") is releasing
+        assert "m" not in manager._sleep_transitions
+        assert "m" not in manager._wakeup_transitions
 
 
 async def test_unhealthy_original_can_still_resume(engine):

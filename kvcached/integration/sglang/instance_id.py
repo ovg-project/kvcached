@@ -42,13 +42,16 @@ def patch_http_server(server: ModuleType) -> None:
         async def middleware(scope, receive, send):
             path = _route_path(scope)
             restore = path in ("/resume_memory_occupation", "/update_weights_from_disk")
+            known = restore or path in ("/release_memory_occupation", "/model_info",
+                                         "/health", "/health_generate", "/ready")
+            if not known and scope.get("method") != "GET":
+                return await app(scope, receive, send)
+            expected = next((value for name, value in scope.get("headers", ())
+                             if name.lower() == _HEADER), None)
             # A custom health path is identified by the controller's expected ID.
-            if not restore and path not in ("/release_memory_occupation", "/model_info",
-                                            "/health", "/health_generate", "/ready"):
-                if scope.get("method") != "GET" or _HEADER not in dict(scope["headers"]):
-                    return await app(scope, receive, send)
+            if not known and expected is None:
+                return await app(scope, receive, send)
 
-            expected = dict(scope["headers"]).get(_HEADER)
             state = server.get_global_state()
             instance = state.scheduler_info["kvcached_instance_id"].encode()
             # The process can change again before a health check or restore.
@@ -67,7 +70,9 @@ def patch_http_server(server: ModuleType) -> None:
 
             async def send_with_id(message):
                 if message["type"] == "http.response.start" and message["status"] == 200:
-                    message["headers"].append((_HEADER, instance))
+                    headers = list(message.get("headers") or ())
+                    headers.append((_HEADER, instance))
+                    message = {**message, "headers": headers}
                 await send(message)
 
             return await app(scope, receive, send_with_id)
