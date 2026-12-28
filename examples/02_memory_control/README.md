@@ -15,9 +15,10 @@ Once inside the CLI, type `help` to view all supported commands:
 ```
 kvcached> help
 Available commands:
-  list [ipc ...]               List IPC segments and usage
+  list [--details] [--all] [ipc ...]  List IPC segments or show per-GPU details
   limit <ipc> <size>           Set absolute limit (e.g. 512M, 2G)
   limit-percent <ipc> <pct>    Set limit as percentage of total GPU RAM
+  prefix-retention <ipc> <tokens>  Set idle prefix retention (-1 for unlimited)
   watch [-n sec] [ipc ...]     Continuously display usage table
   kvtop [ipc ...] [--refresh r]  Launch curses kvtop UI (q to quit)
   !<shell cmd>                 Run command in system shell
@@ -33,6 +34,42 @@ until the instance fits, including while it is idle. Pages that running
 requests use are never revoked; they are released as those requests finish.
 SGLang with tensor or pipeline parallelism is not covered: its ranks would
 evict at different steps, so cached prefixes still hold a lower limit back.
+
+## Inspect per-GPU budget progress
+
+```text
+$ kvctl list --details model-a
+IPC                      GPU                 Requested Effective Target         Used  Convergence
+model-a                  0000:65:00.0          6.00 GB          6.00 GB      3.00 GB  converged
+model-a                  0000:66:00.0          6.00 GB          6.00 GB      7.00 GB  pending
+```
+
+With tensor parallelism, each GPU has a separate row under the instance's IPC
+name. `kvctl limit model-a 6G` applies the limit to each GPU. The instance
+converges when all participants are present and all GPU budgets have converged.
+`--details` reports missing participants even when the GPUs it can see have
+converged. `Effective Target` is the page-aligned budget target, and `Used` is
+the KV memory currently charged to the budget. A failed resize includes its
+failure reason when available.
+
+## Adjust idle prefix retention at runtime
+
+For an initialized instance with [prefix caching](../09_prefix_caching/README.md)
+enabled, set its idle prefix retention cap in tokens:
+
+```bash
+kvctl prefix-retention model-b 4096
+```
+
+Use `0` to evict prefixes as they become reclaimable, or `-1` for unlimited
+retention. The total KV memory limit is configured separately. For SGLang,
+runtime retention updates require `pp_size=1`. With pipeline parallelism, the
+engine keeps the previous retention policy even if publication is accepted.
+
+The command prints JSON with the publication result and per-GPU statuses.
+`accepted` means the policy was published. The engine applies it asynchronously
+and releases GPU memory as physical pages are reclaimed. The command exits with
+status 1 when publication is incomplete or unsuccessful.
 
 ## Embedding revisioned limits in a production controller
 

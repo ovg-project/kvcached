@@ -3,6 +3,7 @@
 """Exercise SGLang's process-wide autopatches in an isolated interpreter."""
 
 import os
+import sys
 from array import array
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -329,7 +330,7 @@ def check_scheduler_capacity(config, args, pool, allocator):
         assert not allocator.backing.live
 
 
-def check_pool():
+def check_pool(model_type):
     args = ServerArgs(model_path="unused-fixed-budget-native-factory")
     args.cuda_graph_config = CudaGraphConfig(prefill=PhaseConfig(backend="disabled"))
     args.page_size = 64
@@ -340,9 +341,14 @@ def check_pool():
         set_global_server_args_for_scheduler(args)
     # Model profiling and weights are outside this fixed-capacity boundary.
     config = object.__new__(KVCacheConfigurator)
-    hf = SimpleNamespace(model_type="glm_moe_dsa", architectures=["GlmMoeDsaForCausalLM"],
-                         index_topk=2048, index_head_dim=128,
-                         indexer_types=["full", "full", "full", "shared"])
+    hf = SimpleNamespace(model_type=model_type, index_topk=2048, index_head_dim=128)
+    if model_type == "deepseek_v32":
+        hf.architectures = ["DeepseekV32ForCausalLM"]
+        index_layers = 4
+    else:
+        hf.architectures = ["GlmMoeDsaForCausalLM"]
+        hf.indexer_types = ["full", "full", "full", "shared"]
+        index_layers = 3
     config.model_config = SimpleNamespace(hf_config=hf, hf_text_config=hf,
                                           kv_lora_rank=512, qk_rope_head_dim=64, vocab_size=98304,
                                           is_multimodal=False)
@@ -368,11 +374,10 @@ def check_pool():
             pool = config._build_dsa_kv_pool(max_total_num_tokens=size, max_running_requests=4)
             backing = pool._kvcached_dsa_mla_backing
             assert type(pool) is DSATokenToKVPool
-            assert [not buf.shape[0] for buf in pool.index_key_cache.buffer] == [
-                False, False, False, True]
             index = pool._kvcached_dsa_index_backing
-            assert index is not None and len(index.buffers) == 3
-            assert all(buf.shape in ((513, 8448), (0, 8448)) for buf in pool.index_key_cache.buffer)
+            assert index is not None and len(index.buffers) == index_layers
+            assert [tuple(buf.shape) for buf in pool.index_key_cache.buffer] == [
+                (513 if layer < index_layers else 0, 8448) for layer in range(4)]
             logical_bytes = sum(buf.numel() for buf in pool.index_key_cache.buffer)
             bundle = index.manager._memory_limit_page_bundle_bytes()
             assert index.manager.occupied_pages() == 1 and bundle < logical_bytes
@@ -409,11 +414,12 @@ def check_pool():
             buf[boundary, 64 * 128:] = scales.view(torch.uint8).view(2, -1)
             assert torch.equal(pool.get_index_k_continuous(1, 128, boundary), keys)
             assert torch.equal(pool.get_index_k_scale_continuous(1, 128, boundary), scales.view(torch.uint8))
-            pool.index_key_cache.buffer[1][index_rows] = 83
+            last_index = pool.index_key_cache.buffer[index_layers - 1]
+            last_index[index_rows] = 83
             saved = pool.get_cpu_copy(more)
-            pool.index_key_cache.buffer[1][index_rows] = 7
+            last_index[index_rows] = 7
             pool.load_cpu_copy(saved, more)
-            assert torch.all(pool.index_key_cache.buffer[1][index_rows] == 83).item()
+            assert torch.all(last_index[index_rows] == 83).item()
             alloc.free(more)
             assert backing.live == index.live == {1}
             assert torch.all(pool.index_key_cache.buffer[0][1] == 91).item()
@@ -434,7 +440,7 @@ def check_pool():
             try:
                 assert short._kvcached_dsa_index_backing is None
                 assert [tuple(buf.shape) for buf in short.index_key_cache.buffer] == [
-                    (17, 8448), (17, 8448), (17, 8448), (0, 8448)]
+                    (17 if layer < index_layers else 0, 8448) for layer in range(4)]
                 assert not torch.count_nonzero(short.get_index_k_with_scale_buffer(0)).item()
             finally:
                 assert short._kvcached_dsa_mla_backing.manager.shutdown()
@@ -458,4 +464,4 @@ def check_pool():
 
 
 if __name__ == "__main__":
-    check_pool()
+    check_pool(sys.argv[1] if len(sys.argv) > 1 else "glm_moe_dsa")

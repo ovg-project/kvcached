@@ -14,8 +14,9 @@ import pytest
 from test_vmm_transaction import _compiled_vmm_ops
 
 
-@pytest.mark.parametrize("reserve", [0, 10], ids=["unmap", "retain"])
-def test_resident_dsa_native_builder(reserve):
+@pytest.mark.parametrize("model_type,reserve", [("glm_moe_dsa", 0), ("glm_moe_dsa", 10), ("deepseek_v32", 0)],
+                         ids=["unmap", "retain", "deepseek-v32"])
+def test_resident_dsa_native_builder(model_type, reserve):
     _compiled_vmm_ops()
     import torch
 
@@ -27,7 +28,7 @@ def test_resident_dsa_native_builder(reserve):
                KVCACHED_MAX_RESERVED_PAGES=str(reserve),
                KVCACHED_PAGE_PREALLOC_ENABLED="false", KVCACHED_IPC_NAME=f"dsa_native_{os.getpid()}")
     env.pop("KVCACHED_CONTIGUOUS_LAYOUT", None)
-    subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_dsa_pool.py")],
+    subprocess.run([sys.executable, str(Path(__file__).parent / "native/sglang_dsa_pool.py"), model_type],
                    env=env, check=True, timeout=120)
 
 

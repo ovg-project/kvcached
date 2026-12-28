@@ -177,7 +177,7 @@ def test_engine_apply_keeps_lifetime_and_shutdown_patches(monkeypatch, failed_pa
         hook.assert_called_once_with(engine_mod)
 
 
-def _patch_engine(monkeypatch, original_step, original_reset=None):
+def _patch_engine(monkeypatch, original_step, original_reset=None, *, sentinel=None):
     patches = _load_patches(monkeypatch)
     engine_mod = types.ModuleType("vllm.v1.engine.core")
 
@@ -187,6 +187,8 @@ def _patch_engine(monkeypatch, original_step, original_reset=None):
     if original_reset is not None:
         setattr(EngineCore, "reset_prefix_cache", original_reset)
     setattr(engine_mod, "EngineCore", EngineCore)
+    if sentinel is not None:
+        setattr(engine_mod, "EngineCoreSentinel", sentinel)
     assert patches.EngineCorePatch().patch_async_batch_lifetime(engine_mod)
     return EngineCore
 
@@ -437,6 +439,56 @@ def test_failed_step_does_not_submit_release_barrier(monkeypatch):
         engine.step_with_batch_queue()
     assert manager.released == []
     assert manager.marker == 1
+
+
+@pytest.mark.parametrize("resume", ["idle", "reuse", "copy", "barrier_error"])
+def test_fault_recovery_drains_only_safe_pages_on_idle(monkeypatch, resume):
+    from test_kvcache_manager_retired_pages import FakePage, _manager
+
+    manager = _manager()
+    manager.full_pages[7] = FakePage()
+    barrier = mock.Mock()
+    manager.physical_release_barrier = barrier
+
+    class Sentinel:
+        def __init__(self, engine):
+            self.engine = engine
+
+        def on_fault(self, exc):
+            # Aborting a request retires its page outside the failed step.
+            manager.free([100])
+
+    def failed_step(self):
+        raise RuntimeError("worker failed")
+
+    EngineCore = _patch_engine(monkeypatch, failed_step, sentinel=Sentinel)
+    engine = _engine(EngineCore, manager, deque([object()]))
+    engine._idle_state_callbacks = []
+    engine._kvcached_control_managers = (manager,)
+    with pytest.raises(RuntimeError, match="worker failed") as error:
+        engine.step_with_batch_queue()
+    Sentinel(engine).on_fault(error.value)
+    assert manager._retired_pages == [(1, [7])]
+    barrier.assert_not_called()
+
+    # Recovery drains old batches before the engine can wait for new input.
+    engine.batch_queue.clear()
+    if resume == "reuse":
+        monkeypatch.setattr(manager, "available_size", lambda: manager.num_avail_blocks)
+        assert manager.alloc(1) == [100]
+    elif resume == "copy":
+        manager._copy_pins = {7: 1}
+    elif resume == "barrier_error":
+        barrier.side_effect = RuntimeError("missing worker")
+        with pytest.raises(RuntimeError, match="missing worker"):
+            engine._idle_state_callbacks.pop()(engine)
+        assert manager._retired_pages == [(1, [7])]
+        assert not manager.page_allocator.freed_pages
+        return
+
+    engine._idle_state_callbacks.pop()(engine)
+    assert manager.page_allocator.freed_pages == ([7] if resume == "idle" else [])
+    assert barrier.call_count == int(resume == "idle")
 
 
 def test_retirement_drain_happens_after_deferred_sampling_submission(monkeypatch):

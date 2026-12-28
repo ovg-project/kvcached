@@ -32,6 +32,10 @@ inline const char *error_string(status_t status) {
   return hipGetErrorString(status);
 }
 
+inline bool is_out_of_memory(status_t status) {
+  return status == hipErrorOutOfMemory;
+}
+
 inline bool is_success(status_t status) { return status == hipSuccess; }
 
 inline void check(status_t status, const char *tok, const char *file,
@@ -150,6 +154,10 @@ inline const char *error_string(drv_status_t status) {
 
 inline const char *error_string(rt_status_t status) {
   return cudaGetErrorString(status);
+}
+
+inline bool is_out_of_memory(drv_status_t status) {
+  return status == CUDA_ERROR_OUT_OF_MEMORY;
 }
 
 inline bool is_success(drv_status_t status) { return status == CUDA_SUCCESS; }

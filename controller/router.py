@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -11,7 +12,17 @@ from traffic_monitor import TrafficMonitor
 
 from kvcached.utils import get_kvcached_logger
 
+if sys.version_info >= (3, 11):
+    from asyncio import timeout as request_timeout
+else:
+    # aiohttp depends on async-timeout on Python 3.10.
+    from async_timeout import timeout as request_timeout
+
 logger = get_kvcached_logger()
+
+# Bound the whole request for non-streaming calls. For streams, bound the
+# time to response headers and each subsequent gap between reads.
+REQUEST_TIMEOUT_SECONDS = 300
 
 
 @dataclass
@@ -275,29 +286,33 @@ class LLMRouter:
         try:
             url = f"{endpoint.base_url}{endpoint_path}"
 
-            # Add timeout configuration
-            timeout = aiohttp.ClientTimeout(total=300)  # 5 minutes
-
             # Check if this is a streaming request
             is_streaming = request_data.get('stream', False)
 
             if is_streaming:
-                # For streaming requests, return the response object directly
-                response = await self.session.post(url,
-                                                   json=request_data,
-                                                   timeout=timeout)
-                if response.status == 200:
-                    logger.info(
-                        f"Successfully routed streaming request for model {model_name} to {endpoint.base_url}"
-                    )
-                    # The body is still being generated; the relay ends it.
-                    return StreamedResponse(
-                        response,
-                        lambda **kwargs: self.traffic_monitor.record_request_end(
-                            request_stats, **kwargs))
+                # sock_read starts after the upload. Keep the deadline through
+                # the upload and any buffered error, then let the relay read
+                # a successful stream with only the idle timeout.
+                timeout = aiohttp.ClientTimeout(
+                    connect=REQUEST_TIMEOUT_SECONDS,
+                    sock_read=REQUEST_TIMEOUT_SECONDS)
+                async with request_timeout(REQUEST_TIMEOUT_SECONDS):
+                    response = await self.session.post(
+                        url, json=request_data, timeout=timeout)
+                    if response.status == 200:
+                        logger.info(
+                            f"Successfully routed streaming request for model {model_name} to {endpoint.base_url}"
+                        )
+                        # The body is still being generated; the relay ends it.
+                        return StreamedResponse(
+                            response,
+                            lambda **kwargs: self.traffic_monitor.record_request_end(
+                                request_stats, **kwargs))
 
-                body, content_type = await self._read_error_body(response)
-                await response.release()
+                    try:
+                        body, content_type = await self._read_error_body(response)
+                    finally:
+                        await response.release()
                 logger.error(
                     f"Streaming request failed with status {response.status}: {body}"
                 )
@@ -308,6 +323,7 @@ class LLMRouter:
                 raise UpstreamError(response.status, body, content_type)
 
             # For non-streaming requests, handle as before
+            timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
             async with self.session.post(url,
                                          json=request_data,
                                          timeout=timeout) as response:
@@ -329,6 +345,10 @@ class LLMRouter:
                     error_message=f"HTTP {response.status}: {body}")
                 raise UpstreamError(response.status, body, content_type)
 
+        except asyncio.CancelledError:
+            self.traffic_monitor.record_request_end(
+                request_stats, success=False, error_message="Request cancelled")
+            raise
         except asyncio.TimeoutError as exc:
             logger.error(
                 f"Request timeout for model {model_name} at {endpoint.base_url}"
@@ -374,14 +394,15 @@ class LLMRouter:
                 }
             }, "application/json"
 
-    async def health_check(self, model_name: str) -> Dict[str, bool]:
-        """Check health of all endpoints for a model"""
+    async def health_check(
+            self, model_name: str
+    ) -> Union[Dict[str, bool], Dict[str, Dict[str, bool]]]:
+        """Return endpoint health for one model or a mapping by model."""
         if model_name == "all":
-            health_status = {}
-            for model_name in self.models:
-                health_status[model_name] = await self.health_check(model_name)
-            return health_status
+            return {name: await self._model_health(name) for name in self.models}
+        return await self._model_health(model_name)
 
+    async def _model_health(self, model_name: str) -> Dict[str, bool]:
         if model_name not in self.models:
             return {}
 
@@ -392,6 +413,11 @@ class LLMRouter:
             raise Exception("Session not initialized")
 
         endpoint = model_config.endpoint
+        if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):
+            # An unprobed endpoint is not ready. /sleep/status distinguishes
+            # confirmed sleep from a transition that might still fail.
+            return {endpoint.base_url: False}
+
         try:
             url = f"{endpoint.base_url}{endpoint.health_check_path}"
             timeout = aiohttp.ClientTimeout(total=5)

@@ -39,7 +39,6 @@ def bare_pool():
     pool._evictable_blocks = OrderedDict()
     pool.kv_cache_manager = types.SimpleNamespace(free=Mock())
     pool._free_block_ids = pool.kv_cache_manager.free
-    pool._block_id_to_key = {}
     return pool
 
 
@@ -58,26 +57,21 @@ def test_no_apc_retained_copy_waits_for_last_reference():
     pool.kv_cache_manager.free.assert_called_once_with([1])
 
 
-def test_elastic_eviction_removes_native_aliases_before_releasing_marker():
+def test_eviction_delegates_hash_and_alias_removal_to_the_native_owner():
     pool = bare_pool()
-    block = pool.blocks[1]
-    pool._block_id_to_key[1] = b"primary"
-    remove = Mock(return_value=[b"primary", b"alias"])
-    pool._native_block_pool = types.SimpleNamespace(_remove_cached_block_hashes=remove)
+    evict = Mock(return_value=True)
+    pool._native_block_pool = types.SimpleNamespace(_maybe_evict_cached_block=evict)
 
-    assert pool._remove_cached_block(b"primary", 1) is block
-    remove.assert_called_once_with(pool, block)
-    assert 1 not in pool._block_id_to_key
+    assert pool._evict_prefix(1)
+    evict.assert_called_once_with(pool, pool.blocks[1])
 
 
 def test_reset_refuses_a_pending_copy_without_mutating_cache():
     pool = bare_pool()
     pool.enable_prefix_cache = True
     pool.blocks[1].block_hash = b"primary"
-    pool._block_id_to_key[1] = b"primary"
     pool._evict_blocks_from_pool = Mock()
 
     assert pool.reset_prefix_cache() is False
     pool._evict_blocks_from_pool.assert_not_called()
     assert pool.blocks[1].block_hash == b"primary"
-    assert pool._block_id_to_key == {1: b"primary"}

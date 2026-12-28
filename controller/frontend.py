@@ -2,16 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml
 from aiohttp import web
+from kv_control import KVControlClient, parse_kv_action
+from kv_policy import KVControlPolicy, KVInstanceTarget, KVPolicyConfig
 from router import LLMRouter, RouteError
 from sleep_manager import SleepConfig, SleepManager
 from traffic_monitor import TrafficMonitor
-from utils import extract_models_mapping, set_ulimit
+from utils import (
+    extract_kv_instances,
+    extract_kv_policy,
+    extract_models_mapping,
+    resolve_kv_ledger_dir,
+    set_ulimit,
+)
 
 from kvcached.utils import get_kvcached_logger
 
@@ -24,7 +34,8 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
     sleep_cfg_dict: Dict[str, Any] = raw_cfg.get("sleep_manager", {}) or {}
 
     # Extract model configurations for sleep manager from parsed instances
-    vllm_config, sglang_config = {}, {}
+    vllm_config: Dict[str, Dict[str, str]] = {}
+    sglang_config: Dict[str, Dict[str, Any]] = {}
     endpoints = extract_models_mapping(
         raw_cfg)  # {model: {'endpoint': {...}}}
     for model_name, entry in endpoints.items():
@@ -35,8 +46,13 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
         engine_name = endpoint_info.get("engine") or ""
         engine_name = engine_name.lower()
 
-        target = vllm_config if engine_name == "vllm" else sglang_config
-        target[model_name] = {"host": host, "port": port}
+        if engine_name == "vllm":
+            vllm_config[model_name] = {"host": host, "port": port}
+        else:
+            sglang_config[model_name] = {
+                "host": host, "port": port,
+                "weights_cpu_backup": entry.get("weights_cpu_backup", False),
+            }
 
     # Merge extracted model configs, guaranteeing dict type
     sleep_cfg_dict.update(
@@ -61,15 +77,22 @@ def _extract_sleep_config(raw_cfg: Dict[str, Any]) -> SleepConfig:
         vllm_sleep_mode=sleep_cfg_dict.get("vllm_sleep_mode", SleepConfig.vllm_sleep_mode),
         vllm_sleep_timeout_seconds=sleep_cfg_dict.get(
             "vllm_sleep_timeout_seconds", SleepConfig.vllm_sleep_timeout_seconds),
+        idle_empty_cache_enabled=sleep_cfg_dict.get(
+            "idle_empty_cache_enabled", SleepConfig.idle_empty_cache_enabled),
+        idle_empty_cache_seconds=sleep_cfg_dict.get(
+            "idle_empty_cache_seconds", SleepConfig.idle_empty_cache_seconds),
         vllm_models_config=sleep_cfg_dict.get("vllm_models_config", {}),
         sglang_models_config=sleep_cfg_dict.get("sglang_models_config", {}),
     )
 
     logger.info(
-        "Created SleepConfig from YAML: auto_sleep=%s, idle_threshold=%ss, wakeup_on_request=%s",
+        "Created SleepConfig from YAML: auto_sleep=%s, idle_threshold=%ss, wakeup_on_request=%s, "
+        "idle_empty_cache=%s (%ss)",
         config.auto_sleep_enabled,
         config.idle_threshold_seconds,
         config.wakeup_on_request,
+        config.idle_empty_cache_enabled,
+        config.idle_empty_cache_seconds,
     )
 
     return config
@@ -188,8 +211,14 @@ def _abort_downstream_stream(request: web.Request) -> None:
 
 class MultiLLMFrontend:
 
-    def __init__(self, port: int, model_config_json: Dict[str, Any],
-                 sleep_config: SleepConfig):
+    def __init__(self,
+                 port: int,
+                 model_config_json: Dict[str, Any],
+                 sleep_config: SleepConfig,
+                 kv_instances: Optional[Dict[str, str]] = None,
+                 kv_client: Optional[KVControlClient] = None,
+                 kv_targets: Optional[Dict[str, KVInstanceTarget]] = None,
+                 kv_policy_config: Optional[KVPolicyConfig] = None):
         # Share the sleep policy's threshold with the traffic monitor.
         self.traffic_monitor = TrafficMonitor(
             idle_threshold_seconds=sleep_config.idle_threshold_seconds)
@@ -198,6 +227,17 @@ class MultiLLMFrontend:
         self.router = LLMRouter(models_config=model_config_json,
                                 sleep_manager=self.sleep_manager,
                                 traffic_monitor=self.traffic_monitor)
+        self.kv_instances: Dict[str, str] = dict(kv_instances or {})
+        self.kv_client = kv_client or KVControlClient()
+        self.kv_policy_config = kv_policy_config or KVPolicyConfig()
+        self.kv_policy: Optional[KVControlPolicy] = None
+        if self.kv_policy_config.enabled and kv_targets:
+            self.kv_policy = KVControlPolicy(
+                client=self.kv_client,
+                traffic_monitor=self.traffic_monitor,
+                sleep_manager=self.sleep_manager,
+                targets=kv_targets,
+                config=self.kv_policy_config)
         self.port = port
         self.app = web.Application()
         self.configure_endpoints()
@@ -233,6 +273,13 @@ class MultiLLMFrontend:
                                  self.handle_model_sleep)
         self.app.router.add_post('/action/wakeup/{model_name}',
                                  self.handle_model_wakeup)
+
+        # kvcached ledger status and control endpoints
+        self.app.router.add_get('/kv/status', self.handle_kv_status)
+        self.app.router.add_get('/kv/status/{model_name}',
+                                self.handle_model_kv_status)
+        self.app.router.add_post('/kv/action/{model_name}',
+                                 self.handle_kv_action)
 
     async def handle_completion(self, request: web.Request) -> web.StreamResponse:
         """Handle completion requests"""
@@ -765,6 +812,106 @@ class MultiLLMFrontend:
                                 status=500,
                                 content_type='application/json')
 
+    async def handle_kv_status(self, request: web.Request) -> web.Response:
+        """Return kvcached ledger status for all configured instances."""
+        models = list(self.kv_instances)
+        statuses = await asyncio.gather(*(
+            asyncio.to_thread(self.kv_client.status, self.kv_instances[m])
+            for m in models
+        ))
+        available = (all(s.get("available", False) for s in statuses)
+                     if statuses
+                     else await asyncio.to_thread(lambda: self.kv_client.available))
+        return web.json_response({
+            "available": available,
+            "instances": dict(zip(models, statuses)),
+        })
+
+    async def handle_model_kv_status(self,
+                                     request: web.Request) -> web.Response:
+        """Return kvcached ledger status for a single configured model."""
+        model_name = request.match_info['model_name']
+        ipc_name = self.kv_instances.get(model_name)
+        if ipc_name is None:
+            return _json_error(
+                404, "NotFoundError",
+                f"Model '{model_name}' has no kvcached ledger configuration")
+        status = await asyncio.to_thread(self.kv_client.status, ipc_name)
+        return web.json_response({"model_name": model_name, **status})
+
+    async def handle_kv_action(self, request: web.Request) -> web.Response:
+        """Update runtime kvcached controls for a configured model."""
+        model_name = request.match_info['model_name']
+        ipc_name = self.kv_instances.get(model_name)
+        if ipc_name is None:
+            return _json_error(
+                404, "NotFoundError",
+                f"Model '{model_name}' has no kvcached ledger configuration")
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _json_error(400, "BadRequestError",
+                               "Request body must be valid JSON")
+        if not isinstance(body, dict):
+            return _json_error(400, "BadRequestError",
+                               "Request body must be a JSON object")
+
+        body_copy = dict(body)
+        policy = body_copy.pop("policy", None)
+        if policy is not None and policy != "auto":
+            return _json_error(
+                400, "BadRequestError",
+                "'policy' must be 'auto'")
+        if policy == "auto" and body_copy:
+            return _json_error(
+                400, "BadRequestError",
+                "'policy': 'auto' cannot be combined with control fields")
+
+        kv_policy = getattr(self, "kv_policy", None)
+        if policy == "auto":
+            if kv_policy is None:
+                return _json_error(
+                    400, "BadRequestError",
+                    "kvcached_policy is not enabled")
+            if model_name not in kv_policy.targets:
+                return _json_error(
+                    400, "BadRequestError",
+                    f"Model '{model_name}' is not managed by kvcached_policy")
+            async with kv_policy.lock_for(model_name):
+                kv_policy.resume(model_name)
+            return web.json_response({
+                "model_name": model_name,
+                "ipc_name": ipc_name,
+                "policy": kv_policy.state(model_name),
+            })
+
+        async with (kv_policy.lock_for(model_name) if kv_policy is not None
+                    else contextlib.nullcontext()):
+            try:
+                fields = parse_kv_action(body_copy)
+                result = await asyncio.to_thread(
+                    lambda: self.kv_client.apply(ipc_name, **fields))
+            except (ValueError, TypeError, OverflowError) as error:
+                return _json_error(400, "BadRequestError", str(error))
+
+            if not result.get("available") or result.get("status") == "unavailable":
+                reason = result.get("reason") or "instance is unavailable in kvcached ledger"
+                return _json_error(
+                    503, "ServiceUnavailableError",
+                    f"kvcached control API unavailable: {reason}")
+
+            if kv_policy is not None and (
+                    result.get("accepted") or result.get("status") == "partial"
+            ):
+                kv_policy.release(model_name, "manual /kv/action override")
+
+        status_code = 200 if result.get("accepted") else 409
+        payload: Dict[str, Any] = {"model_name": model_name, **result}
+        if kv_policy is not None:
+            payload["policy"] = kv_policy.state(model_name)
+        return web.json_response(payload, status=status_code)
+
     async def start(self):
         """Start the router server"""
         logger.info(f"Starting router server on port {self.port}")
@@ -772,6 +919,8 @@ class MultiLLMFrontend:
         # Start traffic monitor and sleep manager
         await self.traffic_monitor.start()
         await self.sleep_manager.start()
+        if self.kv_policy is not None:
+            await self.kv_policy.start()
 
         # Start LLM servers based on the configuration
         # await self.router.start_llm_servers()
@@ -788,6 +937,8 @@ class MultiLLMFrontend:
         except KeyboardInterrupt:
             logger.info("Shutting down router server...")
         finally:
+            if self.kv_policy is not None:
+                await self.kv_policy.stop()
             await self.traffic_monitor.stop()
             await self.sleep_manager.stop()
             await self.router.close()
@@ -828,11 +979,19 @@ async def main():
 
     # Build SleepConfig from YAML
     sleep_config = _extract_sleep_config(raw_cfg)
+    kv_instances = extract_kv_instances(raw_cfg)
+    kv_policy_config, kv_targets = extract_kv_policy(raw_cfg)
+    ledger_dir = resolve_kv_ledger_dir(raw_cfg)
+    if ledger_dir is not None:
+        os.environ["KVCACHED_PHYSICAL_GROWTH_LOCK_DIR"] = ledger_dir
 
     server = MultiLLMFrontend(
         port=args.port,
         model_config_json=models_config,
         sleep_config=sleep_config,
+        kv_instances=kv_instances,
+        kv_targets=kv_targets,
+        kv_policy_config=kv_policy_config,
     )
     await server.start()
 

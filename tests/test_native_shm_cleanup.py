@@ -188,7 +188,7 @@ def test_shutdown_waits_for_native_pool_initialization(monkeypatch):
 
     name = f"kvcached-init-cleanup-{os.getpid()}-{uuid.uuid4().hex}"
     path = Path("/dev/shm") / name
-    monkeypatch.setattr(module, "DEFAULT_IPC_NAME", name)
+    monkeypatch.setattr(module.utils, "DEFAULT_IPC_NAME", name)
     monkeypatch.setattr(interfaces, "should_use_worker_ipc", lambda: False)
     entered = threading.Event()
     release = threading.Event()

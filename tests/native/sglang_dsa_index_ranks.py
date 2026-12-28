@@ -4,6 +4,7 @@
 """Two Gloo scheduler ranks sharing one CUDA device, each with its own VMM pools."""
 
 import os
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,6 +37,8 @@ def run_rank(rank, rendezvous):
     pool = SimpleNamespace(layer_num=3, skip_topk_layers=[False, True, False],
                            page_size=64, index_head_dim=128, quant_block_size=128,
                            device="cuda:0", index_k_with_scale_buffer_dtype=torch.uint8,
+                           index_kpool=1, index_bytes_per_token=132, index_page_size=64,
+                           memory_saver_adapter=SimpleNamespace(region=nullcontext),
                            custom_mem_pool=None)
     interfaces.init_kvcached(device=pool.device)
     mla = index = None

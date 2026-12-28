@@ -53,8 +53,14 @@ def gen_prompts() -> list[str]:
     return list(BASE_PROMPTS) + [long_prompt(n, 1000 + n) for n in (300, 900, 1800)]
 
 
-def apc_prompts() -> list[str]:
+def apc_prompts(*, copy_spans: bool = False) -> list[str]:
     prefix = long_document(1300, 4242) + "\n\n"
+    if copy_spans:
+        # The cues and their continuations are in the first cached block.
+        # Include only the cue in the suffix so decoding still needs the prefix.
+        words = prefix.split()
+        return [prefix + "Continue this excerpt from the document verbatim:\n"
+                + " ".join(words[i:i + 8]) for i in (32, 256, 480, 704)]
     return [prefix + q for q in APC_QUESTIONS]
 
 

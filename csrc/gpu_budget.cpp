@@ -22,7 +22,8 @@
 
 namespace kvcached {
 namespace {
-constexpr uint64_t kMagic = 0x4b56425544473132ULL;
+constexpr uint64_t kMagic = 0x4b56425544473134ULL;
+constexpr uint64_t kSampleIntervalNs = 1000000000ULL;
 constexpr size_t kInstances = 128;
 constexpr size_t kPools = 1024;
 constexpr size_t kName = 192;
@@ -154,7 +155,11 @@ struct GpuBudget::Shared {
   Observed<uint64_t> magic;
   Observed<uint64_t> sequence;
   Observed<uint64_t> budget;
+  // Waiters need a read that started after their request. Periodic sampling
+  // is throttled from publication, even when the driver or the lock is slow.
+  Observed<uint64_t> last_sample_started_ns;
   Observed<uint64_t> last_sample_ns;
+  Observed<uint64_t> retired_bytes;
   Observed<uint64_t> next_generation;
   struct Instance {
     Observed<char> name[kName];
@@ -193,6 +198,8 @@ struct GpuBudget::Shared {
     Observed<uint64_t> instance;
     Observed<int64_t> group;
     alignas(8) Observed<uint64_t> charged;
+    Observed<uint64_t> resident;
+    Observed<uint64_t> withdrawals;
     Observed<uint64_t> capacity;
     Observed<uint64_t> page_bundle;
     Observed<uint64_t> minimum;
@@ -210,44 +217,13 @@ struct GpuBudget::Shared {
   } pools[kPools];
 };
 
-// Optional extension to the live v2 ledger. Old binaries can keep using the
-// same accounting segment. An unrecognized owner is quoted at its full charge.
-struct GpuBudget::GrantLedger {
-  uint64_t issued;
-  struct {
-    uint64_t owner;
-    uint64_t pending;
-  } pools[kPools];
-};
-
-void GpuBudget::attach_grant_ledger() {
-  struct stat ledger{};
-  if (fstat(fd_, &ledger) < 0)
-    return;
-  // Preserve the backing identity even if an administrator replaces a live
-  // ledger pathname. A grant from the old inode must only touch its own view.
-  const auto name = path_ + ".grants-" + std::to_string(ledger.st_dev) + "-" +
-                    std::to_string(ledger.st_ino);
-  int fd = open(name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
-  if (fd < 0)
-    return;
-  struct stat info{};
-  if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
-      (info.st_size == static_cast<off_t>(sizeof(GrantLedger)) ||
-       (info.st_size == 0 && ftruncate(fd, sizeof(GrantLedger)) == 0))) {
-    void *p = mmap(nullptr, sizeof(GrantLedger), PROT_READ | PROT_WRITE,
-                   MAP_SHARED, fd, 0);
-    if (p != MAP_FAILED)
-      grants_ = static_cast<GrantLedger *>(p);
-  }
-  close(fd);
-}
-
 struct GpuBudget::Locked {
   GpuBudget &budget;
   std::unique_lock<std::mutex> local;
   bool publishing = false;
-  explicit Locked(GpuBudget &value) : budget(value), local(value.mutex_) {
+  enum class Inode { named, held };
+  explicit Locked(GpuBudget &value, Inode inode = Inode::named)
+      : budget(value), local(value.mutex_) {
     value.check_owner();
     const auto started = monotonic_ns();
     ++value.sync_acquisitions_;
@@ -267,10 +243,11 @@ struct GpuBudget::Locked {
     if (result < 0)
       throw system_error("lock KV budget");
     struct stat held{}, current{};
-    if (fstat(value.fd_, &held) < 0 ||
-        lstat(value.path_.c_str(), &current) < 0 ||
-        held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
-        !S_ISREG(current.st_mode)) {
+    if (inode == Inode::named &&
+        (fstat(value.fd_, &held) < 0 ||
+         lstat(value.path_.c_str(), &current) < 0 ||
+         held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
+         !S_ISREG(current.st_mode))) {
       flock(value.fd_, LOCK_UN);
       throw std::runtime_error("KV budget segment was replaced");
     }
@@ -279,6 +256,9 @@ struct GpuBudget::Locked {
       // writer.
       value.shared_->sequence = (value.shared_->sequence + 1) | 1;
       publishing = true;
+#ifdef KVCACHED_BUDGET_TESTING
+      value.accounting_test_hook(80);
+#endif
     }
   }
   ~Locked() {
@@ -390,10 +370,12 @@ GpuBudget::GpuBudget(const std::string &path, const Sampler &sampler)
         publish(shared_->magic, 0);
     }
     if (first) {
-      const auto initial_budget = sampled_capacity(0, sampler());
+      const auto sample_started = monotonic_ns();
+      const auto initial_budget = sampled_capacity(0, sampler().effective);
       Locked lock(*this);
       *shared_ = Shared{};
       shared_->budget = initial_budget;
+      shared_->last_sample_started_ns = sample_started;
       shared_->last_sample_ns = monotonic_ns();
       shared_->next_generation = shared_->last_sample_ns;
       publish(shared_->magic, kMagic);
@@ -404,12 +386,9 @@ GpuBudget::GpuBudget(const std::string &path, const Sampler &sampler)
       if (shared_->magic != kMagic)
         throw std::runtime_error("incompatible KV budget protocol");
     }
-    attach_grant_ledger(); // epoch initialization lease serializes creation
     if (lease(fd_, F_UNLCK, false, 2) < 0)
       throw system_error("unlock KV budget initialization");
   } catch (...) {
-    if (grants_)
-      munmap(grants_, sizeof(GrantLedger));
     if (shared_)
       munmap(shared_, sizeof(Shared));
     close(fd_);
@@ -437,8 +416,6 @@ GpuBudget::~GpuBudget() {
       std::cerr << "KV budget teardown: " << error.what() << '\n';
     }
   }
-  if (grants_)
-    munmap(grants_, sizeof(GrantLedger));
   if (shared_)
     munmap(shared_, sizeof(Shared));
   if (fd_ >= 0)
@@ -488,8 +465,10 @@ void GpuBudget::retire_dead_pools() {
       continue;
     const auto charged = pool.charged;
     const auto budget = shared_->budget;
+    publish(shared_->retired_bytes, add(shared_->retired_bytes, charged));
     publish(shared_->budget, budget > charged ? budget - charged : 0);
     accounting_test_hook(60);
+    publish(pool.resident, 0);
     publish(pool.charged, 0);
     accounting_test_hook(61);
     invalidate_pool_reclaimable_locked(pool.instance);
@@ -561,10 +540,6 @@ size_t GpuBudget::register_pool(const std::string &instance, int64_t group,
       entry = Shared::Pool{};
       entry.instance = instance_index;
       entry.group = group;
-      if (grants_) {
-        grants_->pools[i].pending = 0;
-        grants_->pools[i].owner = owner_;
-      }
       invalidate_pool_reclaimable_locked(instance_index);
       publish(entry.owner, owner_);
       return i;
@@ -1003,8 +978,7 @@ BudgetSnapshot GpuBudget::snapshot(size_t slot, const Sampler &sampler) {
   bool sample_due = false;
   if (sampler) {
     Locked lock(*this);
-    constexpr uint64_t interval_ns = 1000000000ULL;
-    sample_due = monotonic_ns() - shared_->last_sample_ns >= interval_ns;
+    sample_due = monotonic_ns() - shared_->last_sample_ns >= kSampleIntervalNs;
   }
   // Admission queries also refresh an exhausted budget: waiting for another
   // grant would otherwise prevent a scheduler from observing recovered memory.
@@ -1025,16 +999,37 @@ void GpuBudget::accounting_test_hook(int stage) {
 
 std::unique_ptr<BudgetGrant> GpuBudget::grant(size_t slot, uint64_t bytes,
                                               BudgetSnapshot *observed,
-                                              const Sampler &sampler) {
+                                              const Sampler &sampler,
+                                              bool bounded) {
   auto result = std::make_unique<BudgetGrant>(shared_from_this(), slot, 0);
+  PhysicalSample sample;
   bool attempted_sample = false;
+  if (bounded) {
+    if (!sampler)
+      throw std::invalid_argument(
+          "bounded KV admission requires a driver sampler");
+    bool due;
+    {
+      Locked lock(*this);
+      due = monotonic_ns() - shared_->last_sample_ns >= kSampleIntervalNs;
+      if (!due)
+        sample = begin_sample_locked();
+    }
+    attempted_sample = true;
+    if (!due || !calibrate(sampler, false, sample)) {
+      if (due) {
+        Locked lock(*this);
+        sample = begin_sample_locked();
+      }
+      sample.room = sampler();
+    }
+  }
   for (;;) {
     {
       Locked lock(*this);
-      constexpr uint64_t interval_ns = 1000000000ULL;
       const bool sample_due =
           sampler && !attempted_sample &&
-          monotonic_ns() - shared_->last_sample_ns >= interval_ns;
+          monotonic_ns() - shared_->last_sample_ns >= kSampleIntervalNs;
       if (!sample_due) {
         const auto state = snapshot_locked(slot);
         if (observed)
@@ -1043,6 +1038,22 @@ std::unique_ptr<BudgetGrant> GpuBudget::grant(size_t slot, uint64_t bytes,
         const auto usable = state.budget_bytes > state.watermark_bytes
                                 ? state.budget_bytes - state.watermark_bytes
                                 : 0;
+        // A caller's live sample is a ceiling on this grant only. It never
+        // increases shared capacity or refunds an outstanding peer grant.
+        if (bounded) {
+          if (state.instance_charged_bytes > state.instance_limit_bytes ||
+              bytes > state.instance_limit_bytes - state.instance_charged_bytes)
+            throw std::runtime_error(
+                "capacity_exhausted: instance KV limit would be exceeded");
+          const auto raw = std::min(sample.room.effective, sample.room.driver);
+          const auto cap = sampled_budget_locked(sample, raw);
+          if (cap < state.charged_bytes ||
+              cap - state.charged_bytes < state.watermark_bytes ||
+              bytes > cap - state.charged_bytes - state.watermark_bytes) {
+            throw std::runtime_error(
+                "capacity_exhausted: live GPU headroom would be crossed");
+          }
+        }
         if (state.charged_bytes > usable ||
             bytes > usable - state.charged_bytes ||
             state.instance_charged_bytes > state.instance_limit_bytes ||
@@ -1061,12 +1072,6 @@ std::unique_ptr<BudgetGrant> GpuBudget::grant(size_t slot, uint64_t bytes,
           grant_test_hook_();
 #endif
         result->unused_ = bytes;
-        if (grants_) {
-          grants_->issued += bytes;
-          __atomic_fetch_add(&grants_->pools[slot].pending, bytes,
-                             __ATOMIC_RELAXED);
-          result->pending_ = bytes;
-        }
         result->active_ = true;
         return result;
       }
@@ -1381,28 +1386,42 @@ InstanceControl GpuBudget::observe_control(const std::string &instance) {
   check_owner();
   InstanceControl unavailable;
   unavailable.status = unavailable.convergence = "unavailable";
-  const uint64_t before = shared_->sequence;
-  if (before & 1)
-    return unavailable;
-  // Bounded, atomic copy: never wait for a writer. The sequence rejects slot
-  // reuse or interleaved revisions; all copied words remain race-free.
-  auto snapshot = std::make_unique<Shared>(*shared_);
-  InstanceControl result = unavailable;
-  for (size_t i = 0; i < kInstances; ++i) {
-    if (snapshot->instances[i].valid &&
-        instance == snapshot->instances[i].name_string()) {
-      result = control_state_locked(i, SIZE_MAX, snapshot.get());
-      break;
+  constexpr uint64_t retry_ns = 1000000;
+  uint64_t deadline = 0;
+  while (true) {
+    const uint64_t before = shared_->sequence;
+#ifdef KVCACHED_BUDGET_TESTING
+    accounting_test_hook(81);
+#endif
+    if (!(before & 1)) {
+      // Bounded, atomic copy: never wait for a writer. The sequence rejects
+      // slot reuse or interleaved revisions; copied words remain race-free.
+      auto snapshot = std::make_unique<Shared>(*shared_);
+      InstanceControl result = unavailable;
+      for (size_t i = 0; i < kInstances; ++i) {
+        if (snapshot->instances[i].valid &&
+            instance == snapshot->instances[i].name_string()) {
+          result = control_state_locked(i, SIZE_MAX, snapshot.get());
+          break;
+        }
+      }
+      struct stat held{}, current{};
+      if (fstat(fd_, &held) < 0 || lstat(path_.c_str(), &current) < 0 ||
+          held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
+          !S_ISREG(current.st_mode))
+        return unavailable;
+      if (shared_->sequence == before)
+        return result;
     }
+    // A dead writer can stay odd; a descheduled first attempt still gets the
+    // full retry budget.
+    const auto now = monotonic_ns();
+    if (!deadline)
+      deadline = now + retry_ns;
+    else if (now >= deadline)
+      return unavailable;
+    std::this_thread::yield();
   }
-  struct stat held{}, current{};
-  if (fstat(fd_, &held) < 0 || lstat(path_.c_str(), &current) < 0 ||
-      held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
-      !S_ISREG(current.st_mode))
-    return unavailable;
-  if (shared_->sequence != before)
-    return unavailable;
-  return result;
 }
 
 InstanceControl GpuBudget::control_state(size_t slot) {
@@ -1453,31 +1472,71 @@ bool GpuBudget::fail_control(const std::string &instance, size_t slot,
   return true;
 }
 
-uint64_t GpuBudget::pending_grants_locked(bool opaque) const {
-  uint64_t total = 0;
+GpuBudget::PhysicalSample GpuBudget::begin_sample_locked() const {
+  PhysicalSample result;
+  result.retired = shared_->retired_bytes;
   for (size_t i = 0; i < kPools; ++i) {
-    const auto &pool = shared_->pools[i];
-    if (!pool.owner || !pool.charged)
-      continue;
-    // Published v2 clients have no indication that a grant materialized.
-    const bool legacy = !grants_ || pool.owner != grants_->pools[i].owner;
-    if (legacy != opaque)
-      continue;
-    const uint64_t bytes =
-        legacy ? static_cast<uint64_t>(pool.charged)
-               : __atomic_load_n(&grants_->pools[i].pending, __ATOMIC_RELAXED);
-    if (bytes && pool_alive(i, shared_))
-      total = saturating_add(total, bytes);
+    const auto &p = shared_->pools[i];
+    if (p.charged)
+      result.before.push_back(
+          {i, p.owner, p.resident, p.withdrawals, pool_alive(i, shared_)});
   }
-  return total;
+  return result;
+}
+
+uint64_t GpuBudget::sampled_budget_locked(const PhysicalSample &sample,
+                                          int64_t room,
+                                          StartupSample *startup) const {
+  const auto &before = sample.before;
+  // Only credit physical handles known resident throughout the driver sample.
+  // A replacement in the same pool cannot restore a withdrawn certificate.
+  uint64_t credit = 0, dead = 0;
+  auto old = before.begin();
+  for (size_t i = 0; i < kPools; ++i) {
+    const auto &p = shared_->pools[i];
+    while (old != before.end() && old->slot < i)
+      ++old;
+    if (!p.charged)
+      continue;
+    const bool same =
+        old != before.end() && old->slot == i && p.owner == old->owner;
+    if (!pool_alive(i, shared_)) {
+      // A dying owner may have allocated after the driver read. Only a
+      // subsequent sample can neutralize its retained charge.
+      if (same && !old->alive)
+        dead = add(dead, p.charged);
+
+    } else {
+      uint64_t continuous = 0;
+      if (same && old->alive) {
+        const auto removed = p.withdrawals - old->withdrawals;
+        if (old->bytes > removed)
+          continuous = old->bytes - removed;
+      }
+      credit = add(credit, continuous);
+      if (startup) {
+        startup->unreflected =
+            add(startup->unreflected, p.charged - continuous);
+        startup->materialized |= p.resident > continuous;
+      }
+    }
+  }
+  // A retired charge can disappear (and its slot can be reused) after the
+  // driver read. Preserve its full debit for this reading's entire lifetime.
+  const auto retired = shared_->retired_bytes - sample.retired;
+  const auto capacity = add(sampled_capacity(credit, room), dead);
+  return capacity > retired ? capacity - retired : 0;
+}
+
+bool GpuBudget::recalibrate(const Sampler &sampler, bool wait) {
+  PhysicalSample sample;
+  return calibrate(sampler, wait, sample);
 }
 
 void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes,
                                    const Sampler &sampler,
                                    const std::function<void()> &allocate) {
   CalibrationLease calibration(path_);
-  if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
-    throw system_error("lock zero-page calibration lease");
   auto reserve = [&] {
     Locked lock(*this);
     struct stat held{}, selected{};
@@ -1493,12 +1552,28 @@ void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes,
     publish(shared_->budget, previous - bytes);
     return true;
   };
-  if (!reserve()) {
+  for (unsigned attempt = 0;; ++attempt) {
+    if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
+      throw system_error("lock zero-page calibration lease");
+    if (reserve())
+      break;
     BudgetSnapshot refreshed;
-    if (!recalibrate_with_lease(calibration.fd, sampler, slot, &refreshed) ||
-        !reserve())
+    PhysicalSample sample;
+    if (recalibrate_with_lease(calibration.fd, sampler, sample, slot,
+                               &refreshed)) {
+      if (reserve())
+        break;
       throw std::runtime_error(
           "capacity_exhausted: no headroom for KV zero page");
+    }
+    // Both samples raced with new physical handles. Let other samplers
+    // progress during backoff, then check their published budget first.
+    if (attempt == 7)
+      throw std::runtime_error(
+          "Timed out waiting for a stable GPU budget for KV zero page");
+    if (lease(calibration.fd, F_UNLCK, false, 1) < 0)
+      throw system_error("unlock zero-page calibration lease");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1u << attempt));
   }
   try {
     allocate();
@@ -1511,63 +1586,86 @@ void GpuBudget::allocate_zero_page(size_t slot, uint64_t bytes,
 
 bool GpuBudget::recalibrate(const Sampler &sampler, size_t slot,
                             BudgetSnapshot *startup) {
+  PhysicalSample sample;
+  return calibrate(sampler, false, sample, slot, startup);
+}
+
+bool GpuBudget::calibrate(const Sampler &sampler, bool wait,
+                          PhysicalSample &sample, size_t slot,
+                          BudgetSnapshot *startup) {
   CalibrationLease calibration(path_);
-  return recalibrate_with_lease(calibration.fd, sampler, slot, startup);
+  const auto started = monotonic_ns();
+  if (lease(calibration.fd, F_WRLCK, false, 1) < 0) {
+    if (errno != EAGAIN && errno != EACCES)
+      throw system_error("lock calibration lease");
+    if (!wait)
+      return false;
+    accounting_test_hook(70);
+    if (lease(calibration.fd, F_WRLCK, true, 1) < 0)
+      throw system_error("wait for calibration lease");
+  }
+  return recalibrate_with_lease(calibration.fd, sampler, sample, slot, startup,
+                                wait ? started : 0);
 }
 
 bool GpuBudget::recalibrate_with_lease(int calibration_fd,
-                                       const Sampler &sampler, size_t slot,
-                                       BudgetSnapshot *startup) {
+                                       const Sampler &sampler,
+                                       PhysicalSample &sample, size_t slot,
+                                       BudgetSnapshot *startup,
+                                       uint64_t started) {
   for (unsigned attempt = 0;; ++attempt) {
-    uint64_t issued = 0;
-    uint64_t pending = 0;
     {
       Locked lock(*this);
       struct stat held{}, selected{};
       if (fstat(fd_, &held) < 0 || fstat(calibration_fd, &selected) < 0 ||
           held.st_dev != selected.st_dev || held.st_ino != selected.st_ino)
         throw std::runtime_error("KV budget calibration segment was replaced");
-      if (lease(calibration_fd, F_WRLCK, false, 1) < 0) {
-        if (errno == EAGAIN || errno == EACCES)
-          return false;
-        throw system_error("lock calibration lease");
-      }
-      if (startup && grants_) {
-        issued = grants_->issued;
-        pending = pending_grants_locked(false);
-      }
+      if (started && shared_->last_sample_started_ns > started)
+        return true;
+      sample = begin_sample_locked();
     }
-    const int64_t free_budget = sampler();
+    accounting_test_hook(71);
+    const auto sample_started = monotonic_ns();
+    sample.room = sampler();
+    accounting_test_hook(72);
     Locked lock(*this);
-    uint64_t charged = 0;
-    for (const auto &pool : shared_->pools)
-      charged = add(charged, pool.charged);
-    // A regular forecast retains the v2 estimator and never waits for grants.
-    auto capacity = sampled_capacity(charged, free_budget);
-    uint64_t unreflected = 0;
-    if (startup) {
-      if (grants_) {
-        pending = saturating_add(pending, grants_->issued - issued);
-        // The driver may already have counted pages that materialized during
-        // its call. Retry once here. If both samples race, release the lease
-        // and let the startup caller retry before it fixes the page layout.
-        if (pending > pending_grants_locked(false)) {
-          if (attempt == 0)
-            continue;
-          return false;
-        }
-      }
-      unreflected = std::min(
-          charged, saturating_add(pending, pending_grants_locked(true)));
-      capacity = capacity > unreflected ? capacity - unreflected : 0;
+    StartupSample status;
+    const auto capacity = sampled_budget_locked(sample, sample.room.effective,
+                                                startup ? &status : nullptr);
+    // Startup sizes its pool from this snapshot. If new handles may already
+    // be included in the driver read, retry once before publishing anything.
+    if (status.materialized) {
+      if (!attempt)
+        continue;
+      return false;
     }
     publish(shared_->budget, capacity);
     shared_->last_sample_ns = monotonic_ns();
+    shared_->last_sample_started_ns = sample_started;
     if (startup) {
       *startup = snapshot_locked(slot);
-      startup->unreflected_bytes = unreflected;
+      startup->unreflected_bytes = status.unreflected;
     }
     return true;
+  }
+}
+
+void GpuBudget::change_resident(size_t slot, uint64_t bytes, bool resident,
+                                bool restoring) {
+  // A new allocation must belong to the current named epoch. Cleanup and
+  // restoration of earlier certificates operate on the originally held inode.
+  Locked lock(*this, resident && !restoring ? Locked::Inode::named
+                                            : Locked::Inode::held);
+  auto &p = shared_->pools[slot];
+  if (p.owner != owner_ || p.resident > p.charged ||
+      (resident ? bytes > p.charged - p.resident : bytes > p.resident))
+    throw std::runtime_error(
+        "state_inconsistency: invalid KV residency transition");
+  if (resident)
+    publish(p.resident, p.resident + bytes);
+  else {
+    publish(p.withdrawals, add(p.withdrawals, bytes));
+    publish(p.resident, p.resident - bytes);
   }
 }
 
@@ -1590,7 +1688,7 @@ void GpuBudget::return_locked(size_t slot, uint64_t bytes) {
 void GpuBudget::flush_refunds(LocalMutation &local) {
   if (!local.bytes)
     return;
-  Locked lock(*this);
+  Locked lock(*this, Locked::Inode::held);
   accounting_test_hook(50);
   // Validate everything before publishing. A failed lock or validation keeps
   // the queued receipts owned here and retryable, with no partial refund.
@@ -1628,7 +1726,7 @@ void GpuBudget::refund(size_t slot, uint64_t bytes) {
         mutations_.erase(found);
     }
   }
-  Locked lock(*this);
+  Locked lock(*this, Locked::Inode::held);
   return_locked(slot, bytes);
 }
 
@@ -1649,7 +1747,35 @@ void GpuBudget::end_mutation() {
 BudgetReceipt::BudgetReceipt(std::shared_ptr<GpuBudget> budget, size_t slot,
                              uint64_t bytes)
     : budget_(std::move(budget)), slot_(slot), bytes_(bytes) {}
+void BudgetReceipt::set_resident(const std::vector<BudgetReceipt *> &receipts,
+                                 bool resident) {
+  update_residency(receipts, resident, false);
+}
+
+void BudgetReceipt::update_residency(
+    const std::vector<BudgetReceipt *> &receipts, bool resident,
+    bool restoring) {
+  BudgetReceipt *first = nullptr;
+  uint64_t bytes = 0;
+  for (auto *r : receipts) {
+    if (!r || r->resident_ == resident)
+      continue;
+    if (first && (r->slot_ != first->slot_ || r->budget_ != first->budget_))
+      throw std::logic_error("mixed KV budget receipt batch");
+    first = r;
+    bytes = add(bytes, r->bytes_);
+  }
+  if (!first)
+    return;
+  first->budget_->change_resident(first->slot_, bytes, resident, restoring);
+  for (auto *r : receipts)
+    if (r)
+      r->resident_ = resident;
+}
+
 void BudgetReceipt::release() {
+  if (resident_)
+    set_resident({this}, false);
   if (bytes_) {
     budget_->refund(slot_, bytes_);
     bytes_ = 0;
@@ -1673,24 +1799,12 @@ std::unique_ptr<BudgetReceipt> BudgetGrant::take(uint64_t bytes) {
   unused_ -= bytes;
   return result;
 }
-void BudgetGrant::materialized(uint64_t bytes) {
-  if (!pending_)
-    return;
-  budget_->check_owner();
-  if (bytes > pending_)
-    throw std::logic_error("invalid physical grant completion");
-  __atomic_fetch_sub(&budget_->grants_->pools[slot_].pending, bytes,
-                     __ATOMIC_RELAXED);
-  pending_ -= bytes;
-}
-
 void BudgetGrant::finish() {
   if (!active_)
     return;
   if (unused_)
     budget_->refund(slot_, unused_);
   unused_ = 0;
-  materialized(pending_);
   active_ = false;
 }
 BudgetMutation::BudgetMutation(std::shared_ptr<GpuBudget> budget)
