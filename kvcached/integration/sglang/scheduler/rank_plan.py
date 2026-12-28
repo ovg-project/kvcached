@@ -168,7 +168,7 @@ def match_preview_requests(scheduler, running_batch):
     return matched
 
 
-def _preview_budget(adder, req, pins, align, has_chunk, max_new):
+def _preview_budget(adder, req, pins, align, has_chunk, max_new, *, qsa_head=None):
     """Price a private request on the adder's native budget, without loading KV."""
     policy = admission_module()
     CLIP_MAX_NEW_TOKENS, AddReqResult = policy.CLIP_MAX_NEW_TOKENS, policy.AddReqResult
@@ -180,6 +180,8 @@ def _preview_budget(adder, req, pins, align, has_chunk, max_new):
     if charge is not None:
         total, slots = charge(req)
         if not budget.state_slots_fit(slots):
+            if qsa_head is not None:
+                qsa_head["qsa_slot_miss"] = True
             return False
         options = dict(window_host_hit_lengths=req.window_host_hit_lengths, state_slots=slots)
     else:
@@ -278,7 +280,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     if (
         getattr(scheduler, "enable_lora", False)
         or getattr(scheduler, "enable_priority_preemption", False)
-        or scheduler.tree_cache.supports_mamba()
+        or (scheduler.tree_cache.supports_mamba()
+            and getattr(scheduler.token_to_kv_pool_allocator, "_pipeline_index", None) is None)
         or getattr(scheduler, "enable_hicache_storage", False)
         or (getattr(scheduler, "min_free_slots_delayer", None) is not None)
         or (getattr(scheduler, "prefill_delayer", None) is not None)
@@ -304,7 +307,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     if slots <= 0 and chunk is None:
         return result
     backend = scheduler.tp_worker.model_runner.attn_backend
-    adder = PrefillAdder(
+    adder_type = scheduler.get_prefill_adder_class() if hasattr(scheduler, "get_prefill_adder_class") else PrefillAdder
+    adder = adder_type(
         scheduler.page_size,
         scheduler.tree_cache,
         scheduler.token_to_kv_pool_allocator,
@@ -370,8 +374,11 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
                 CLIP_MAX_NEW_TOKENS,
             )
             if hasattr(adder, "memory_budget"):
+                qsa_head = not rows and chunk is None and getattr(
+                    scheduler.token_to_kv_pool_allocator, "_pipeline_index", None) is not None
                 if not _preview_budget(
-                    adder, req, pins, scheduler.truncation_align_size, has_chunk, max_new
+                    adder, req, pins, scheduler.truncation_align_size, has_chunk, max_new,
+                    qsa_head=result if qsa_head else None,
                 ):
                     break
             else:
