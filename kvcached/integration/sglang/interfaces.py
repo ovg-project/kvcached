@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import torch
 
 from kvcached import runtime_reservations
+from kvcached.integration.sglang import memory_reports
 from kvcached.integration.sglang.rank_groups import independent_replica
 from kvcached.kv_cache_manager import KVCacheManager
 from kvcached.kv_geometry import check_page_geometry
@@ -163,6 +164,7 @@ def shutdown_kvcached() -> bool:
     global _defer_physical_release, _pipeline_release_barrier, _restore_replica
     global _startup_cleanup_pending
     if not _kvcached_initialized and not _startup_cleanup_pending:
+        memory_reports.stop_worker()
         clear_registered_kv_cache_pools(integration="sglang")
         runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
         return True
@@ -176,6 +178,7 @@ def shutdown_kvcached() -> bool:
         _restore_replica = None
     clear_registered_kv_cache_pools(integration="sglang")
     runtime_reservations.clear_runtime_owned_reservations(integration="sglang")
+    memory_reports.stop_worker()
     _kvcached_initialized = False
     _startup_cleanup_pending = False
     _contiguous_layout = CONTIGUOUS_LAYOUT
@@ -208,6 +211,7 @@ def register_runtime_owned_reservation(
     """Report live runtime-owned bytes; registration does not resize KV pools."""
     runtime_reservations.register_runtime_owned_reservation(
         device, pool_name, num_bytes, owner=owner, integration="sglang")
+    memory_reports.notify_worker()
 
 
 def get_runtime_owned_reservation_breakdown(device: str) -> Dict[str, int]:

@@ -404,14 +404,15 @@ class LLMRouter:
                 }
             }, "application/json"
 
-    async def health_check(self, model_name: str) -> Dict[str, bool]:
-        """Check health of all endpoints for a model"""
+    async def health_check(
+            self, model_name: str
+    ) -> Union[Dict[str, bool], Dict[str, Dict[str, bool]]]:
+        """Return endpoint health for one model or a mapping by model."""
         if model_name == "all":
-            health_status = {}
-            for model_name in self.models:
-                health_status[model_name] = await self.health_check(model_name)
-            return health_status
+            return {name: await self._model_health(name) for name in self.models}
+        return await self._model_health(model_name)
 
+    async def _model_health(self, model_name: str) -> Dict[str, bool]:
         if model_name not in self.models:
             return {}
 
@@ -424,6 +425,10 @@ class LLMRouter:
         endpoint = model_config.endpoint
 
         async def check_awake() -> bool:
+            # Skip ordinary probes, but let SleepManager identify a replacement
+            # before treating a sleeping SGLang endpoint as unavailable.
+            if self.sleep_manager.is_model_sleeping_or_transitioning(model_name):
+                return False
             url = f"{endpoint.base_url}{endpoint.health_check_path}"
             async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as response:
                 return response.status == 200

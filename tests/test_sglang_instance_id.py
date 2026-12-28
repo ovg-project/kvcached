@@ -252,6 +252,14 @@ async def test_health_probes_only_the_replacement(engine):
     assert engine.calls == ["/release_memory_occupation", "/model_info", "/model_info", "/health"]
 
 
+async def test_aggregate_health_skips_sleeping_sglang_without_an_id(engine):
+    engine.instance = None
+    assert await engine.manager.put_model_to_sleep("m")
+    url = engine.router.get_model_endpoint("m")
+    assert await engine.router.health_check("all") == {"m": {url: False}}
+    assert engine.calls == ["/release_memory_occupation"]
+
+
 async def test_cancelled_instance_check_releases_request(engine):
     assert await engine.manager.put_model_to_sleep("m")
     engine.blocked = asyncio.Event()

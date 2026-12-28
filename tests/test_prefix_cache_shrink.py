@@ -111,6 +111,17 @@ class ShrinkablePageAllocator:
         self.inuse.add(page_id)
         return FakePage(page_id)
 
+    def alloc_pages(self, count: int) -> List[FakePage]:
+        if count > self.get_num_free_pages():
+            raise RuntimeError("no free pages")
+        before = self.inuse.copy()
+        try:
+            return [self.alloc_page() for _ in range(count)]
+        except RuntimeError:
+            # A rejected native batch returns no pages to the manager.
+            self.inuse.intersection_update(before)
+            raise
+
     def free_pages(self, page_ids: List[int]) -> None:
         self.inuse.difference_update(page_ids)
 
