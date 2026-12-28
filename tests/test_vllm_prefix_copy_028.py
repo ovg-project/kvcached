@@ -176,7 +176,8 @@ def test_partial_aliases_are_removed_with_their_owner(pool, release):
         pool.evict_blocks({block.block_id})
     else:
         assert pool.reset_prefix_cache()
-    assert not pool._cached_blocks
+    assert pool.get_cached_block(req.block_hashes[2], [0]) is None
+    assert pool.get_cached_block(req.block_hashes[1], [0]) is None
     assert not pool.cached_block_hashes_by_block
     assert block.block_hash is None
     assert block.block_hash_num_tokens is None
@@ -238,8 +239,8 @@ def test_move_preserves_aliases_and_duplicate_owners(pool):
     pool.move_block_hashes(source, destination)
     assert source.block_hash is None
     assert destination.block_hash_num_tokens == 48
-    assert source.block_id not in pool._block_id_to_key
-    assert destination.block_id in pool._block_id_to_key
+    assert source.block_id not in pool.cached_block_hashes_by_block
+    assert destination.block_id in pool.cached_block_hashes_by_block
     pool.evict_blocks({other.block_id})
     assert pool.get_cached_block(req.block_hashes[2], [0]) == [destination]
     assert pool.get_cached_block(req.block_hashes[1], [0]) == [destination]

@@ -8,6 +8,10 @@ tests/test_ci_report.py
 tests/test_clear_null_page.py
 tests/test_control_segment.py
 tests/test_controller_errors.py
+tests/test_controller_health_sleep.py
+tests/test_controller_kv_action.py
+tests/test_controller_kv_policy.py
+tests/test_controller_kv_status.py
 tests/test_dsa_index_k_geometry.py
 tests/test_e2e_harness.py
 tests/test_exact_block_ids.py
@@ -26,6 +30,8 @@ tests/test_kvctl_parse_size.py
 tests/test_lifecycle_readiness.py
 tests/test_make_cache_key.py
 tests/test_memory_limit_control.py
+tests/test_multi_agent_example.py
+tests/test_nixl_pd_smoke_startup.py
 tests/test_observability.py
 tests/test_offload_copy_pins.py
 tests/test_owner_sigterm.py
@@ -40,6 +46,7 @@ tests/test_prefix_cache_shrink.py
 tests/test_priority_preemption.py
 tests/test_priority_reclaim.py
 tests/test_resize_reserved_order.py
+tests/test_runtime_memory_reports.py
 tests/test_runtime_reservations.py
 tests/test_sglang_allocator_patch.py
 tests/test_sglang_auto_page_size.py
@@ -64,7 +71,9 @@ tests/test_sglang_mamba_pool_compat.py
 tests/test_sglang_mamba_slot_allocator.py
 tests/test_sglang_mem_pool_seam.py
 tests/test_sglang_metrics.py
+tests/test_sglang_native_allocator.py
 tests/test_sglang_page_aware_eviction.py
+tests/test_sglang_pipeline_capacity.py
 tests/test_sglang_pipeline_gloo.py
 tests/test_sglang_pipeline_native.py
 tests/test_sglang_pipeline_storage.py
@@ -100,6 +109,7 @@ tests/test_vllm_dense_dsa.py
 tests/test_vllm_engine_core_shutdown.py
 tests/test_vllm_ftensor_capacity_guard.py
 tests/test_vllm_hybrid_block_align.py
+tests/test_vllm_kv_allocation_callback.py
 tests/test_vllm_mamba_page_binding.py
 tests/test_vllm_mamba_partial_tail.py
 tests/test_vllm_model_runner_v2_028.py

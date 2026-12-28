@@ -11,7 +11,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 from kvcached import vmm_ops
 from kvcached.errors import MapQuarantinedError, StateConsistencyError
@@ -99,6 +99,10 @@ def _worker_offsets(message: Message, group_id: int) -> list[int]:
     return [offset // source_stride * worker_stride for offset in offsets]
 
 
+class CapacityRejected(RuntimeError):
+    """Every reservation is settled and a worker reported a capacity miss."""
+
+
 @dataclass
 class _MapTransaction:
     group_id: int
@@ -106,6 +110,7 @@ class _MapTransaction:
     # A native call that throws may have already changed ownership. Never
     # advertise a reservation for retry until prepare returns successfully.
     state: str = "failed"
+    capacity_rejected: bool = False
 
 
 class _MapTransactions:
@@ -128,6 +133,7 @@ class _MapTransactions:
                 record = self.pending[tx] = _MapTransaction(group_id, offsets)
                 result = vmm_ops.prepare_map_to_kv_tensors(tx, offsets, group_id=group_id)
                 record.state = "reserved" if result["success"] else "rejected"
+                record.capacity_rejected = record.state == "rejected" and result.get("capacity_rejections", 0) > 0
             elif record.offsets != offsets:
                 raise StateConsistencyError(f"KV map {tx} changed offsets")
             if msg.get("commit"):
@@ -154,7 +160,10 @@ class _MapTransactions:
             self.completed[tx] = self.pending.pop(tx)
             if len(self.completed) > 4096:
                 self.completed.popitem(last=False)
-        return {"transaction_id": tx, "status": record.state}
+        reply: Message = {"transaction_id": tx, "status": record.state}
+        if record.capacity_rejected:
+            reply["capacity_rejected"] = True
+        return reply
 
 
 def send_msg(sock: socket.socket, msg: Message) -> None:
@@ -318,6 +327,29 @@ _listeners: Dict[Tuple[int, int], _WorkerListener] = {}
 _listeners_lock = threading.Lock()
 # Losing a listener's in-flight native reservations requires worker teardown.
 _blocked_restarts: set[tuple[str, int, int]] = set()
+
+# Integration commands served by every listener of this process.
+_extra_commands: Dict[str, Callable[[Message], Message]] = {}
+
+
+def register_listener_command(cmd: str, handler: Callable[[Message], Message]) -> None:
+    """Serve ``cmd`` on this process's listeners; ``handler`` returns the reply."""
+    _extra_commands[cmd] = handler
+
+
+def listener_running(rank: int, pp_rank: int = 0) -> bool:
+    with _listeners_lock:
+        return (rank, pp_rank) in _listeners
+
+
+def request_workers(targets: list[tuple[int, int]], message: Message) -> list[Message]:
+    """Send ``message`` to each ``(pp_rank, rank)`` listener and gather the replies."""
+    async def gather() -> list[Message]:
+        return list(await asyncio.gather(*(
+            _send_and_receive_message(rank, message, pp) for pp, rank in targets)))
+    return asyncio.run(gather())
+
+
 _atexit_registered = False
 
 
@@ -551,6 +583,8 @@ def _start_worker_listener_thread(
                 elif msg["cmd"] == "kv_tensors_created":
                     created: bool = kv_tensors_created(group_id=group_id)
                     send_msg(conn, {"status": "success", "created": created})
+                elif msg["cmd"] in _extra_commands:
+                    send_msg(conn, _extra_commands[msg["cmd"]](msg))
                 else:
                     send_msg(conn, {"status": "error", "message": "Unknown command"})
             except Exception as e:
@@ -659,6 +693,8 @@ async def _map_exchange(pp: int, rank: int, message: Message) -> str:
                 if reply.get("transaction_id") == tx and state in (
                     "reserved", "rejected", "committed", "aborted"
                 ):
+                    if state == "rejected" and reply.get("capacity_rejected") is True:
+                        return "capacity_rejected"
                     return str(state)
             detail = f"unexpected reply {reply}"
         request = {"cmd": "get_map_transaction_state", "transaction_id": tx,
@@ -700,12 +736,12 @@ async def _broadcast_map_to_kv_tensors(
     states = await phase(targets, "prepare_map_to_kv_tensors", **prepare)
     if single and states == ["committed"]:
         return
-    if any(state not in ("reserved", "rejected") for state in states):
+    if any(state not in ("reserved", "rejected", "capacity_rejected") for state in states):
         raise StateConsistencyError(f"Unexpected KV map {tx} prepare outcomes: {states}")
 
     # Only a verified prepare rejection is a scheduling miss. Abort releases
     # unmapped handles. Never compensate a peer's commit by unmapping it.
-    rejected = "rejected" in states
+    rejected = any(state != "reserved" for state in states)
     pending = [peer for peer, state in zip(targets, states) if state == "reserved"]
     command = "abort_prepared_map" if rejected else "commit_prepared_map"
     expected = "aborted" if rejected else "committed"
@@ -721,8 +757,14 @@ async def _broadcast_map_to_kv_tensors(
     if pending:
         raise StateConsistencyError(f"KV map {tx} {command} unconfirmed after retry: {pending}")
     if rejected:
-        pp, rank = targets[states.index("rejected")]
-        raise RuntimeError(f"Worker pp{pp}/rank{rank} rejected KV map {tx} during prepare")
+        # A generic prepare failure is recoverable but says nothing about
+        # capacity. Publish a typed miss only after all aborts are confirmed.
+        generic = "rejected" in states
+        pp, rank = targets[states.index("rejected" if generic else "capacity_rejected")]
+        detail = f"Worker pp{pp}/rank{rank} rejected KV map {tx} during prepare"
+        if generic:
+            raise RuntimeError(detail)
+        raise CapacityRejected(detail)
 
 
 async def _broadcast_unmap_from_kv_tensors(

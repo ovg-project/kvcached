@@ -23,6 +23,7 @@ from kvcached.control import get_prefix_cache_retention_limit
 from kvcached.integration.patch_base import BasePatch, enable_kvcached
 from kvcached.integration.sglang.hicache import HICACHE_RANGE
 from kvcached.integration.sglang.rank_groups import reduce_tensor, stage_cpu_groups
+from kvcached.integration.sglang.scheduler.pipeline import scheduler_parallel
 from kvcached.integration.sglang.scheduler.rank_plan import request_slot
 from kvcached.integration.version_utils import VersionAwarePatch, version_range
 from kvcached.utils import get_kvcached_logger
@@ -851,6 +852,10 @@ def parallel_trim_cache(scheduler: Any) -> Optional[Any]:
     controller = getattr(cache, "cache_controller", None)
     if controller is None or getattr(cache, "linker", None) is not None or not parallel_cache(cache):
         return None
+    if getattr(cache, "pp_size", 1) > 1 and getattr(cache, "host_memory_mode", None) == "buffer_only":
+        # Buffer-only ACKs are stage-local and cannot carry a pipeline-wide
+        # vote. Skip distributed trim and leave the existing callback alone.
+        return None
     if hasattr(cache, "tree_core") and not hasattr(cache.tree_core, "evictable_device_leaves"):
         # Opaque backends cannot enumerate an exact set of logical victims.
         return None
@@ -955,7 +960,7 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
     if cache.pp_size > 1:
         # DP-attention replicas can enter the vote independently, while control
         # broadcasts and MLP batch gathers synchronize the entire TP stage.
-        if scheduler.ps.attn_dp_size > 1:
+        if scheduler_parallel(scheduler).attn_dp_size > 1:
             return
         # The regular loop forwards the current requests before polling the
         # cache. The P/D loops forward more control traffic after the poll.
@@ -1141,14 +1146,16 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         build_match = decode_queue._build_decode_prefix_match
 
         @functools.wraps(build_match)
-        def decode_prefix(req: Any, result: Any) -> Any:
+        def decode_prefix(req: Any, result: Any, **kwargs: Any) -> Any:
             if not cold_request(req):
-                return build_match(req, result)
+                return build_match(req, result, **kwargs)
             from sglang.srt.disaggregation.decode import DecodePrefixMatch
 
             # A cold device match still has a root that can be probed for L3.
             # Reserve and advertise only the prefix the request will consume.
-            return DecodePrefixMatch(prefix_indices=result.device_indices, l2_host_hit_length=0,
+            prefix = getattr(scheduler.tree_cache, "prefix_device_indices", None)
+            indices = prefix(req) if prefix is not None else result.device_indices
+            return DecodePrefixMatch(prefix_indices=indices, l2_host_hit_length=0,
                                      l3_storage_hit_length=0, last_device_node=result.last_device_node)
 
         decode_queue._build_decode_prefix_match = decode_prefix
@@ -1205,7 +1212,13 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         # Dispatch finishes before the normal and overlap loops check pause.
         dispatch = scheduler.process_input_requests
         revision = prefix_cache_retention._policy.applied_revision
-        paused = scheduler._engine_paused
+
+        def is_paused() -> bool:
+            # SGLang 1.0 tracks pauses separately from inputs held for a later step.
+            state = getattr(scheduler, "pause_state", None)
+            return state.paused if state is not None else scheduler._engine_paused
+
+        paused = is_paused()
         skipped_paused = 0
 
         @functools.wraps(dispatch)
@@ -1223,10 +1236,11 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
                 set_cold_admission(group_zero and group_write_through)
                 retry_delay = skip_votes = 0
             result = dispatch(recv_reqs)
-            if changed or paused != scheduler._engine_paused or recv_reqs:
+            now_paused = is_paused()
+            if changed or paused != now_paused or recv_reqs:
                 stamp = None
                 skipped_paused = 0
-            if scheduler._engine_paused and enabled is not False:
+            if now_paused and enabled is not False:
                 # An empty paused dispatch can close sessions and complete a
                 # deferred cache flush. Both invalidate local priority/path data.
                 # Only shared inputs and the poll counter schedule collectives.
@@ -1234,7 +1248,7 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
                     skipped_paused -= 1
                 elif trim(True) is not None:
                     skipped_paused = _RECHECK_POLLS - 1
-            paused = scheduler._engine_paused
+            paused = now_paused
             return result
 
         scheduler.process_input_requests = process_requests
@@ -1348,6 +1362,17 @@ def install_parallel_hicache_retention(scheduler: Any) -> None:
         # native enforcement while a write-through group uses shared victims.
         if group_write_back and not policy_pending and not _write_through(cache):
             enforce(limit_tokens)
+
+    # SGLang 1.0 can answer the ACK poll via SHM, bypassing _all_reduce.
+    # Use its Gloo fallback when the poll must carry a retention vote. Once
+    # ranks agree on no cap, leave the native fast path alone until an update.
+    exchange = getattr(cache, "_shm_count_exchange", None)
+    if exchange is not None:
+        @functools.wraps(exchange)
+        def shm_count_exchange() -> Any:
+            return None if count_slots else exchange()
+
+        cache._shm_count_exchange = shm_count_exchange
 
     cache._enforce_prefix_cache_retention = defer_write_through
     cache._all_reduce = reduce

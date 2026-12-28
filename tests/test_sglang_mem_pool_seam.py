@@ -872,6 +872,13 @@ def _make_mla_pool(module, dtype=torch.float16, **kwargs):
     )
 
 
+@pytest.mark.parametrize("start, expected", [(None, (0, 1)), (13, (13, 14))])
+def test_mla_hicache_uses_global_layer_ids_without_separate_scales(elastic_env, start, expected):
+    pool = _make_mla_pool(_inject_mla(), start_layer=start)
+    assert pool.model_layer_ids == expected
+    assert pool.kv_scale_buffer is None
+
+
 def test_mla_pool_sets_renamed_dsa_attributes(elastic_env):
     module = _inject_mla()
 

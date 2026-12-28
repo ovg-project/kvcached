@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import sys
 import threading
 import types
@@ -739,6 +740,37 @@ def test_instance_terminal_state_priority(controls, left, right, expected):
     assert result["converged"] == (expected == "converged")
     native.states["gpu-b"]["registered_participants"] = 0
     assert control.get_instance_memory_limit("model")["status"] == "unavailable"
+
+
+def test_empty_ledger_dir_resets_to_dev_shm(monkeypatch):
+    import kvcached
+    from kvcached import control
+
+    patterns = []
+
+    def fake_glob(pattern):
+        patterns.append(pattern)
+        return []
+
+    monkeypatch.setattr(control.glob, "glob", fake_glob)
+    monkeypatch.setattr(
+        kvcached,
+        "_C",
+        types.SimpleNamespace(
+            observe_instance_control=lambda path, name: {},
+            query_instance_control=lambda path, name: {}),
+        raising=False)
+    expected = os.path.join(
+        "/dev/shm", "kvcached-physical-growth-*.lock.budget-v2")
+
+    monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", "")
+    control._get_instance_memory_limit("model", observe=True)
+    assert patterns == [expected]
+    patterns.clear()
+
+    monkeypatch.delenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR")
+    control._get_instance_memory_limit("model", observe=True)
+    assert patterns == [expected]
 
 
 def test_monitoring_and_publication_use_distinct_native_queries(controls, monkeypatch):

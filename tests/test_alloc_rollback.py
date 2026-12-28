@@ -225,6 +225,81 @@ def test_batch_only_covers_remaining_need_after_mapped_blocks():
     assert manager.num_avail_blocks == 3
 
 
+@pytest.mark.parametrize("remaining", [0, 1, 2])
+def test_rejected_foreground_batch_refreshes_worker_capacity(monkeypatch, remaining):
+    from kvcached import kv_cache_manager as module, tp_ipc_util as ipc
+
+    clock = [1.0]
+    polls = []
+    maps = []
+    room = [10]
+    page_size = 4 * 1024**2
+
+    def poll(*, force=False):
+        polls.append(force)
+        return tuple(dict(available_bytes=n * page_size, page_bundle_bytes=page_size)
+                     for n in (10, room[0]))
+
+    def broadcast(world_size, offsets, *args, **kwargs):
+        maps.append(len(offsets))
+        if len(offsets) > min(room[0], 1):
+            raise ipc.CapacityRejected("capacity")
+
+    class WorkerAllocator(FakePageAllocator):
+        def __init__(self, *args, **kwargs):
+            super().__init__(fail_after=10)
+
+        def set_use_worker_ipc(self, enabled):
+            pass
+
+        def set_broadcast_map_callback(self, callback):
+            self.map_callback = callback
+
+        def set_broadcast_unmap_callback(self, callback):
+            pass
+
+        def alloc_pages(self, num_pages):
+            try:
+                self.map_callback(2, [i * page_size for i in range(num_pages)])
+            except ipc.CapacityRejected as exc:
+                raise RuntimeError("Failed to map pages") from exc
+            return [FakePage(i) for i in range(num_pages)]
+
+        def alloc_page(self):
+            return self.alloc_pages(1)[0]
+
+    monkeypatch.setattr(module, "PageAllocator", WorkerAllocator)
+    monkeypatch.setattr(module, "InternalPage", FakePage)
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(
+        monotonic=lambda: clock[0], time_ns=module.time.time_ns))
+    monkeypatch.setattr(ipc, "broadcast_map_to_kv_tensors", broadcast)
+    monkeypatch.setattr(module.KVCacheManager, "_post_init", lambda self: self._post_init_done.set())
+    manager = module.KVCacheManager(
+        num_blocks=128, block_size=1, cell_size=page_size // BLOCKS_PER_PAGE,
+        num_layers=1, world_size=2, num_kv_buffers=1, page_size=page_size)
+    control = types.SimpleNamespace(worker_ipc=True, poll=poll, apply=lambda: None)
+    monkeypatch.setattr(manager, "_runtime_control", control, raising=False)
+    assert manager.available_size() == 10 * BLOCKS_PER_PAGE
+    room[0] = remaining
+    assert manager.alloc(2 * BLOCKS_PER_PAGE) is None
+    assert manager.available_size() == remaining * BLOCKS_PER_PAGE
+    clock[0] += 0.001
+    assert manager.alloc(2 * BLOCKS_PER_PAGE) is None
+    if remaining == 2:
+        # Even the forced poll overestimated room. Don't keep retrying
+        # this batch inside the poll interval, but one page still fits.
+        assert manager.alloc(2 * BLOCKS_PER_PAGE) is None
+    assert maps == ([2, 2] if remaining == 2 else [2])
+    assert polls == [False, True]
+
+    if not remaining:
+        room[0] = 1
+        assert manager.available_size() == 0
+        clock[0] += 0.011
+    assert manager.alloc(BLOCKS_PER_PAGE) == list(range(BLOCKS_PER_PAGE))
+    assert maps[-1] == 1
+
+
 def test_large_fresh_batch_is_consumed_without_best_fit_scans(monkeypatch):
     manager = make_manager(fail_after=100)
 

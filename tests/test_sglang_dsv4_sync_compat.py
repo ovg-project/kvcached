@@ -7,6 +7,7 @@ import ast
 import functools
 import logging
 import math
+import sys
 import types
 import unittest
 from pathlib import Path
@@ -35,7 +36,7 @@ def load_source_slices():
 
     ns = dict(
         Any=Any, Callable=Callable, Optional=Optional, cast=cast,
-        types=types, functools=functools, math=math,
+        sys=sys, types=types, functools=functools, math=math,
         VersionAwarePatch=PatchBase, BasePatch=object,
         version_range=lambda *_: lambda fn: fn,
         _sglang_capacity_miss=mock.Mock(),
