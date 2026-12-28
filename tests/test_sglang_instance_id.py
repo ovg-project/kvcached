@@ -3,6 +3,8 @@
 """An SGLang sleep belongs to the process that released the memory (#693)."""
 
 import asyncio
+import socket
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -10,13 +12,29 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from test_controller_errors import _frontend, _post, _router
+from test_controller_errors import _frontend, _post, _router, frontend_module
 
-from kvcached.integration.sglang.instance_id import INSTANCE_HEADER, patch_http_server
+from kvcached.integration.sglang.instance_id import INSTANCE_HEADER, _route_path, patch_http_server
+
+
+@pytest.mark.parametrize("root,path,expected", [
+    ("/llm", "/llm", "/"),
+    ("/llm/", "/llm/health", "/health"),
+    ("/llm/", "/llm//health", "/health"),
+    ("/llm/", "/llm///health", "//health"),
+    ("/llm", "/llm2/health", "/llm2/health"),
+    ("/llm", "/health", "/health"),
+    ("/", "/health", "/health"),
+    ("/", "//health", "/health"),
+    ("", "//health", "//health"),
+])
+def test_route_path_strips_only_a_complete_root(root, path, expected):
+    assert _route_path({"root_path": root, "path": path}) == expected
 
 
 @pytest.mark.parametrize("native_id", [None, "", "sglang-0.5.20", "sglang-1.0.0"])
-async def test_instance_header_is_stable_until_restart(native_id):
+@pytest.mark.parametrize("root_path", ["", "/llm", "/llm/", "/"])
+async def test_instance_header_is_stable_until_restart(native_id, root_path):
     manager = SimpleNamespace(server_status="starting", gracefully_exit=False)
     state = SimpleNamespace(tokenizer_manager=manager)
     server = Mock()
@@ -33,21 +51,27 @@ async def test_instance_header_is_stable_until_restart(native_id):
         state.scheduler_info = {}
         server._setup_and_run_http_server(None, manager, None, ports, [state.scheduler_info])
 
+    def scope(path, headers):
+        method = "POST" if path in ("/release_memory_occupation", "/resume_memory_occupation",
+                                    "/update_weights_from_disk") else "GET"
+        return {"type": "http", "method": method, "root_path": root_path,
+                "path": root_path + path, "headers": headers}
+
     async def request(path, headers=(), status=200):
         async def app(scope, receive, send):
             await send({"type": "http.response.start", "status": status, "headers": []})
 
         send = AsyncMock()
-        scope = {"type": "http", "method": "GET", "path": path, "headers": headers}
-        await middleware(app)(scope, None, send)
+        await middleware(app)(scope(path, headers), None, send)
         return dict(send.call_args.args[0]["headers"]).get(header)
 
     launch()
     assert await request("/model_info") is None  # Warmup can already return 200.
     manager.server_status = "up"
     released = await request("/release_memory_occupation")
-    assert released and await request("/model_info") == released
-    assert await request("/health") == released
+    assert released
+    for path in ("/model_info", "/health", "/health_generate", "/ready"):
+        assert await request(path) == released
     assert await request("/health", status=503) is None
     assert await request("/custom", [(header, released)]) == released
     assert await request("/v1/completions") is None
@@ -62,15 +86,86 @@ async def test_instance_header_is_stable_until_restart(native_id):
         launch()
         assert await request("/model_info") != released
 
-    # A second restart must not deliver a probe or either POST to the wrong scheduler.
-    for path in ("/health", "/resume_memory_occupation", "/update_weights_from_disk"):
+    # Stale probes and recovery calls must stop before reaching the handler.
+    for path in ("/model_info", "/health", "/health_generate", "/ready", "/custom",
+                 "/release_memory_occupation", "/resume_memory_occupation",
+                 "/update_weights_from_disk"):
         app = AsyncMock()
-        server.Response.return_value = AsyncMock()
-        scope = {"type": "http", "method": "GET" if path == "/health" else "POST",
-                 "path": path, "headers": [(header, b"old")]}
-        await middleware(app)(scope, None, AsyncMock())
-        server.Response.assert_called_with(status_code=409)
+        server.Response = Mock(return_value=AsyncMock())
+        await middleware(app)(scope(path, [(header, b"old")]), None, AsyncMock())
+        server.Response.assert_called_once_with(status_code=409)
+        server.Response.return_value.assert_awaited_once()
         app.assert_not_awaited()
+
+
+@pytest.mark.parametrize("root_path", ["/llm", "/llm/", "/", "/a/b"])
+async def test_restart_behind_uvicorn_root_path(monkeypatch, root_path):
+    fastapi = pytest.importorskip("fastapi")
+    uvicorn = pytest.importorskip("uvicorn")
+    from starlette.requests import Request
+
+    @asynccontextmanager
+    async def backend(sock):
+        app = fastapi.FastAPI()
+        calls = []
+        released = False
+
+        @app.post("/release_memory_occupation")
+        @app.post("/resume_memory_occupation")
+        @app.post("/update_weights_from_disk")
+        @app.get("/model_info")
+        @app.get("/health")
+        @app.post("/v1/completions")
+        async def handle(request: Request):
+            nonlocal released
+            calls.append(request.scope["path"])
+            route = request.scope["route"].path
+            if route == "/release_memory_occupation":
+                released = True
+            if route == "/resume_memory_occupation" and not released:
+                raise fastapi.HTTPException(409, "resume without release")
+            return {"choices": []}
+
+        manager = SimpleNamespace(server_status="up", gracefully_exit=False)
+        state = SimpleNamespace(tokenizer_manager=manager, scheduler_info={})
+        server = Mock(app=app, Response=fastapi.Response)
+        server.get_global_state.return_value = state
+        patch_http_server(server)
+        server._setup_and_run_http_server(None, manager, None, SimpleNamespace(),
+                                          [state.scheduler_info])
+        config = uvicorn.Config(app, root_path=root_path, log_config=None, ws="none", lifespan="off")
+        worker = uvicorn.Server(config)
+        task = asyncio.create_task(worker.serve(sockets=[sock.dup()]))
+        try:
+            yield calls
+        finally:
+            worker.should_exit = True
+            await task
+
+    # Keep the port reserved while replacing the server and all its state.
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        host, port = sock.getsockname()
+        model = {"host": host, "port": port}
+        monkeypatch.setattr(frontend_module, "set_ulimit", lambda: None)
+        frontend = frontend_module.MultiLLMFrontend(
+            0, {"m": model},
+            frontend_module.SleepConfig(min_sleep_duration=0, sglang_models_config={"m": model}),
+        )
+        try:
+            async with TestServer(frontend.app) as controller:
+                async with backend(sock) as original:
+                    status, _ = await _post(controller.port, "/action/sleep/m")
+                    assert status == 200
+                    assert original == [root_path + "/release_memory_occupation"]
+                async with backend(sock) as replacement:
+                    results = [await _post(controller.port, "/v1/completions",
+                                           {"model": "m", "prompt": "hi"}) for _ in range(2)]
+                    assert [status for status, _ in results] == [200, 200], replacement
+                    assert replacement == [root_path + path for path in (
+                        "/model_info", "/health", "/v1/completions", "/v1/completions"
+                    )]
+        finally:
+            await frontend.router.close()
 
 
 @pytest.fixture

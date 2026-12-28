@@ -10,6 +10,19 @@ INSTANCE_HEADER = "X-KVCached-Instance-ID"
 _HEADER = INSTANCE_HEADER.lower().encode()
 
 
+def _route_path(scope: dict) -> str:
+    """Uvicorn may include the ASGI root path in the request path."""
+    path = scope.get("path", "")
+    root_path = scope.get("root_path", "")
+    # Uvicorn concatenates the root and route even when both supply a slash.
+    if root_path.endswith("/") and path.startswith(root_path + "/"):
+        return path[len(root_path):]
+    prefix = root_path.rstrip("/")
+    if prefix and (path == prefix or path.startswith(prefix + "/")):
+        return path[len(prefix):] or "/"
+    return path
+
+
 def patch_http_server(server: ModuleType) -> None:
     setup = server._setup_and_run_http_server
 
@@ -27,7 +40,7 @@ def patch_http_server(server: ModuleType) -> None:
 
     def instance_headers(app):
         async def middleware(scope, receive, send):
-            path = scope.get("path")
+            path = _route_path(scope)
             restore = path in ("/resume_memory_occupation", "/update_weights_from_disk")
             # A custom health path is identified by the controller's expected ID.
             if not restore and path not in ("/release_memory_occupation", "/model_info",
