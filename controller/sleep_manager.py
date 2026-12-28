@@ -351,9 +351,11 @@ class SleepManager:
 
     async def check_model_health(self, model_name: str,
                                  check_awake: Callable[[], Awaitable[bool]]) -> bool:
-        """Serialize even an already-started SGLang health check with release."""
+        """Skip probes during release, but let an earlier probe finish first."""
         if model_name not in self.config.sglang_models_config:
             return await check_awake()
+        if model_name in self._sleep_transitions:
+            return False
         async with self._model_locks.setdefault(model_name, asyncio.Lock()):
             if model_name not in self.sleeping_models:
                 return await check_awake()

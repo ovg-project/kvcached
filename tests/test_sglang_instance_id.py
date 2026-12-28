@@ -352,28 +352,43 @@ async def test_configured_health_check_must_confirm_the_same_replacement(engine,
     assert engine.calls == ["/release_memory_occupation"] + ["/model_info", "/custom"] * 2
 
 
-@pytest.mark.parametrize("release_first", [True, False])
-async def test_health_and_release_are_serialized(engine, release_first):
+async def test_health_returns_not_ready_during_release(engine):
     engine.blocked = asyncio.Event()
     engine.unblock = asyncio.Event()
-    engine.block_path = "/release_memory_occupation" if release_first else "/health"
-    release = engine.manager.put_model_to_sleep("m")
-    health = engine.router.health_check("m")
-    first = asyncio.create_task(release if release_first else health)
-    await asyncio.wait_for(engine.blocked.wait(), timeout=5)
-    second = asyncio.create_task(health if release_first else release)
+    engine.block_path = "/release_memory_occupation"
+    release = asyncio.create_task(engine.manager.put_model_to_sleep("m"))
     try:
-        done, _ = await asyncio.wait([second], timeout=0.05)
-        assert not done
-        assert engine.calls == [engine.block_path]
+        await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+        single, aggregate = await asyncio.wait_for(asyncio.gather(
+            engine.router.health_check("m"), engine.router.health_check("all")
+        ), timeout=1)
+        url = engine.router.get_model_endpoint("m")
+        assert single[url] is False
+        assert aggregate["m"][url] is False
+        assert not release.done()
+        assert engine.calls == ["/release_memory_occupation"]
     finally:
         engine.unblock.set()
-        await asyncio.gather(first, second)
+        await release
     assert engine.manager.is_model_sleeping("m")
-    if release_first:
-        assert engine.calls == ["/release_memory_occupation", "/model_info"]
-    else:
-        assert engine.calls == ["/health", "/release_memory_occupation"]
+
+
+async def test_release_waits_for_an_inflight_health_probe(engine):
+    engine.blocked = asyncio.Event()
+    engine.unblock = asyncio.Event()
+    engine.block_path = "/health"
+    health = asyncio.create_task(engine.router.health_check("m"))
+    await asyncio.wait_for(engine.blocked.wait(), timeout=5)
+    release = asyncio.create_task(engine.manager.put_model_to_sleep("m"))
+    try:
+        done, _ = await asyncio.wait([release], timeout=0.05)
+        assert not done
+        assert engine.calls == ["/health"]
+    finally:
+        engine.unblock.set()
+        await asyncio.gather(health, release)
+    assert engine.manager.is_model_sleeping("m")
+    assert engine.calls == ["/health", "/release_memory_occupation"]
 
 
 async def test_unhealthy_original_can_still_resume(engine):
