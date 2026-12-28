@@ -124,29 +124,97 @@ def serves_native_allocator() -> bool:
     return isinstance(getattr(platforms, "_current_platform", None), _NativePagedAllocatorHook)
 
 
-class _PlatformWithoutPagedHook:
-    """The active platform, without the paged allocator hook."""
+def _swa_native_allocator_cls(module: Any) -> type:
+    """kvcached's native allocator for the sub-pools of SGLang's SWA allocator.
 
-    def __init__(self, platform: Any) -> None:
+    Covers an elastic MHA or MLA full or SWA sub-pool on one GPU or under
+    TP. Every other pool goes to ``module``'s own paged allocator name,
+    which kvcached's elastic and DSV4 patches install, unchanged: DSV4 pools
+    never reach the native allocator, and a pipeline keeps the elastic one,
+    since its capacity covers one token pool, not the pair.
+    """
+    from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+    from kvcached.integration.sglang.native_allocator import (
+        build_native_paged_allocator_cls,
+        swa_sub_pool_eligible,
+    )
+
+    def fallback() -> type:
+        return module.PagedTokenToKVPoolAllocator  # type: ignore[no-any-return]
+
+    def eligible(size: int, kvcache: Any) -> bool:
+        import sglang.srt.mem_cache.memory_pool as memory_pool_mod
+
+        from kvcached.integration.sglang.rank_groups import pipeline_stages
+
+        attention_pools = tuple(
+            cls for cls in (getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
+                            getattr(memory_pool_mod, "ElasticMLATokenToKVPool", None))
+            if cls is not None)
+        return swa_sub_pool_eligible(size, kvcache, attention_pools, pipeline_stages() > 1)
+
+    return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible)
+
+
+class _SWASubAllocatorPlatform:
+    """The active platform, with a hook that serves SWA sub-allocators."""
+
+    def __init__(self, platform: Any, allocator_cls: type) -> None:
         self._platform = platform
+        self._allocator_cls = allocator_cls
 
-    def get_paged_allocator_cls(self) -> None:
-        return None
+    def get_paged_allocator_cls(self) -> type:
+        return self._allocator_cls
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._platform, name)
 
 
-def hide_paged_allocator_hook(module: Any) -> bool:
-    """Hide the hook from ``module``'s ``current_platform``, if it serves it.
+def _wrap_swa_decode_gate(module: Any) -> None:
+    """Supply both native sub-allocators in the SWA allocator's decode gate.
 
-    SGLang's SWA allocator builds both sub-allocators from the hook, which
-    would bypass the dispatch kvcached installs on that module.
+    The SWA allocator inherits SGLang's gate and never calls its children's.
+    Wraps whatever kvcached's other patches installed, outermost, and calls
+    it unchanged when no child is native.
+    """
+    composite = getattr(module, "SWATokenToKVPoolAllocator", None)
+    if composite is None:
+        return
+    inner = composite.check_decode_capacity
+    if getattr(inner, "_kvcached_native_swa_gate", False):
+        return
+    # SGLang's own gate, beneath kvcached's wrappers of the composite.
+    native_gate = module.BaseTokenToKVPoolAllocator.check_decode_capacity
+
+    @functools.wraps(inner)
+    def check_decode_capacity(self: Any, *args: Any, **kwargs: Any) -> bool:
+        from kvcached.integration.sglang import native_allocator
+
+        children = native_allocator.swa_native_children(self)
+        if not children:
+            return inner(self, *args, **kwargs)  # type: ignore[no-any-return]
+        return native_allocator.check_swa_decode_capacity(
+            self, children, native_gate, *args, **kwargs)
+
+    check_decode_capacity._kvcached_native_swa_gate = True  # type: ignore[attr-defined]
+    composite.check_decode_capacity = check_decode_capacity
+
+
+def hide_paged_allocator_hook(module: Any) -> bool:
+    """Narrow the hook on ``module``'s ``current_platform``, if it serves it.
+
+    SGLang's SWA allocator builds both sub-allocators from the hook. The
+    standalone hook would bypass the dispatch kvcached installs on that
+    module, so this one serves only the sub-pools kvcached covers and hands
+    every other one to that dispatch. It also wraps the SWA allocator's
+    decode gate, which must supply both sides.
     """
     platform = getattr(module, "current_platform", None)
     if not isinstance(platform, _NativePagedAllocatorHook):
         return False
-    module.current_platform = _PlatformWithoutPagedHook(platform)
+    module.current_platform = _SWASubAllocatorPlatform(platform, _swa_native_allocator_cls(module))
+    _wrap_swa_decode_gate(module)
     return True
 
 
