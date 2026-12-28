@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, Mock
 import aiohttp
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestServer
+from aiohttp.test_utils import TestClient, TestServer
 
 # Add the controller directory to the path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -829,6 +829,103 @@ async def test_request_after_restart_wakes_the_sleeping_engine(fake_vllm):
     assert fake_vllm.wakes == 1
 
 
+async def test_restart_without_wait_override_keeps_guard(fake_vllm, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    old = _manager_for(fake_vllm, vllm_sleep_mode="wait")
+    fake_vllm.sleeping_while_draining = True
+    started, finish = asyncio.Event(), asyncio.Event()
+    offloaded = asyncio.Event()
+
+    async def drain():
+        fake_vllm.draining = True
+        started.set()
+        await finish.wait()
+        fake_vllm.draining = False
+        fake_vllm.asleep = True
+        offloaded.set()
+
+    monkeypatch.setattr(fake_vllm, "_drain", drain)
+    call = asyncio.create_task(old.put_model_to_sleep("m", manual=True))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        config = SleepConfig(vllm_models_config=old.get_vllm_models())
+        restarted = SleepManager(config)
+        await restarted.resync_sleep_state_if_needed("m")
+        assert not await restarted.handle_model_wakeup_on_request("m")
+        assert not await restarted.wakeup_model("m")
+        assert fake_vllm.probes == fake_vllm.wakes == 0
+    finally:
+        finish.set()
+    await asyncio.wait_for(offloaded.wait(), 2)
+    assert fake_vllm.asleep
+    state = restarted.get_sleep_transitions()["m"]
+    assert await restarted.reconcile_unknown_sleep(
+        "m", transition_id=state["transition_id"], offloaded=True)
+    assert await restarted.wakeup_model("m")
+    assert not SleepManager(config).get_sleep_transitions()
+
+
+@pytest.mark.parametrize("status", [200, 400, 500, 504])
+async def test_wait_reply_guard_survives_abort_restart(monkeypatch, tmp_path, status):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+
+    async def sleep(request):
+        return web.Response(status=status)
+
+    app = web.Application()
+    app.router.add_post("/sleep", sleep)
+    async with TestServer(app) as server:
+        manager = SleepManager(SleepConfig(vllm_sleep_mode="wait"))
+        manager.add_vllm_model("m", server.host, str(server.port))
+        assert await manager.put_model_to_sleep("m") is (status == 200)
+        restarted = SleepManager(SleepConfig(vllm_models_config=manager.get_vllm_models()))
+        if status in (500, 504):
+            assert manager.get_sleep_transitions()["m"]["state"] == "unknown"
+            assert restarted.get_sleep_transitions()["m"]["state"] == "unknown"
+            assert not await restarted.wakeup_model("m")
+        else:
+            assert not manager.get_sleep_transitions()
+            assert not restarted.get_sleep_transitions()
+
+
+async def test_restart_during_wait_drain_requires_confirmation(fake_vllm):
+    fake_vllm.draining = fake_vllm.sleeping_while_draining = True
+    manager = _manager_for(fake_vllm, vllm_sleep_mode="wait")
+    await manager.resync_sleep_state_if_needed("m")
+    assert not await manager.handle_model_wakeup_on_request("m")
+    assert not await manager.wakeup_model("m")
+    assert fake_vllm.wakes == 0
+    fake_vllm.draining = False
+    fake_vllm.asleep = True
+    transition = manager.get_sleep_transitions()["m"]
+    assert await manager.reconcile_unknown_sleep(
+        "m", transition_id=transition["transition_id"], offloaded=True)
+    assert await manager.wakeup_model("m")
+    assert fake_vllm.wakes == 1
+
+
+@pytest.mark.parametrize("payload", [{}, {"is_sleeping": "false"}])
+async def test_invalid_probe_is_not_cached_as_verified(payload):
+    async def probe(request):
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/is_sleeping", probe)
+    async with TestServer(app) as server:
+        manager = _make_manager()
+        manager.add_vllm_model("m", server.host, str(server.port))
+        await manager.resync_sleep_state_if_needed("m")
+        assert "m" not in manager._verified
+        assert not manager.is_model_sleeping_or_transitioning("m")
+        payload = {"is_sleeping": True}
+        manager._last_failed_probe["m"] -= _RESYNC_RETRY_SECONDS
+        await manager.resync_sleep_state_if_needed("m")
+        assert manager.is_model_sleeping("m")
+
+
 async def test_awake_engine_is_not_woken_needlessly(fake_vllm):
     manager = _manager_for(fake_vllm)
 
@@ -1072,34 +1169,129 @@ async def test_cancelled_probe_does_not_leave_the_request_in_flight(fake_vllm):
     assert manager.traffic_monitor.get_model_stats("m").inflight_requests == 0
 
 
-@pytest.mark.parametrize("timeout", [0.01, 2])
-async def test_disconnect_keeps_manual_sleep_guarded(timeout):
+@pytest.mark.parametrize("failure", ["stalled", "gateway_timeout"])
+async def test_unanswered_sleep_requires_confirmation(failure, monkeypatch):
+    from controller import sleep_manager
+
     release = asyncio.Event()
+
+    async def sleep(request):
+        if failure == "stalled":
+            await release.wait()
+        return web.Response(status=504)
+
+    app = web.Application()
+    app.router.add_post("/sleep", sleep)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(sleep_manager, "_SLEEP_REPLY_GRACE_SECONDS", 0.02)
+        timeout = 0.01 if failure == "stalled" else 2
+        manager = SleepManager(SleepConfig(vllm_sleep_timeout_seconds=timeout))
+        manager.add_vllm_model("m", server.host, str(server.port))
+        try:
+            assert not await manager.put_model_to_sleep("m", manual=True)
+            for _ in range(200):
+                state = manager.get_sleep_transitions()["m"]
+                if state["state"] == "unknown":
+                    break
+                await asyncio.sleep(0.01)
+            assert state["state"] == "unknown"
+            assert not await manager.wakeup_model("m")
+            assert await manager.reconcile_unknown_sleep(
+                "m", transition_id=state["transition_id"], offloaded=False)
+            assert not manager.is_model_sleeping_or_transitioning("m")
+        finally:
+            release.set()
+            await manager.stop()
+
+
+@pytest.fixture
+async def disconnected_sleep_api(timeout, monkeypatch):
+    from controller import frontend
+
+    monkeypatch.setattr(frontend, "set_ulimit", lambda: None)
+    release = asyncio.Event()
+    wakes = []
 
     async def disconnect(request):
         await release.wait()
         request.transport.close()
         return web.Response()
 
+    async def wake_up(request):
+        wakes.append(1)
+        return web.Response()
+
+    async def complete(request):
+        return web.json_response({"choices": []})
+
     app = web.Application()
     app.router.add_post("/sleep", disconnect)
+    app.router.add_post("/wake_up", wake_up)
+    app.router.add_post("/v1/completions", complete)
     async with TestServer(app) as server:
-        manager = SleepManager(SleepConfig(vllm_sleep_timeout_seconds=timeout),
-                               traffic_monitor=TrafficMonitor())
-        manager.add_vllm_model("m", server.host, str(server.port))
-        if timeout > 1:
-            release.set()
-        assert not await manager.put_model_to_sleep("m", manual=True)
+        endpoint = {"host": server.host, "port": server.port}
+        config = frontend.SleepConfig(vllm_sleep_timeout_seconds=timeout)
+        api = frontend.MultiLLMFrontend(0, {"models": {"m": {"endpoint": endpoint}}}, config)
+        api.sleep_manager.add_vllm_model("m", server.host, str(server.port))
+        async with TestClient(TestServer(api.app)) as client:
+            try:
+                yield api, client, release, wakes
+            finally:
+                release.set()
+                await api.sleep_manager.stop()
+                await api.router.close()
+
+
+@pytest.mark.parametrize("offloaded", [True, False])
+@pytest.mark.parametrize("timeout", [0.01, 2])
+async def test_disconnect_keeps_manual_sleep_guarded(
+        timeout, offloaded, disconnected_sleep_api):
+    api, client, release, wakes = disconnected_sleep_api
+
+    async def transitions():
+        response = await client.get("/sleep/status")
+        return (await response.json())["sleep_transitions"]
+
+    async def infer():
+        return (await client.post("/v1/completions", json={"model": "m"})).status
+
+    path = "/action/reconcile_sleep/m"
+    if timeout > 1:
         release.set()
-        for _ in range(200):
-            if not manager._pending_sleeps:
-                break
-            await asyncio.sleep(0.01)
-        assert not manager._pending_sleeps
-        assert not await manager.wakeup_model("m")
-        assert not await manager.handle_model_wakeup_on_request("m")
-        await manager.reconcile_unknown_sleep("m", offloaded=True)
-        assert "m" in manager.manual_sleep_models
+    assert (await client.post("/action/sleep/m")).status == 400
+    if not release.is_set():
+        assert await transitions() == {"m": {"state": "pending"}}
+        assert await infer() == 503
+        assert (await client.post("/action/wakeup/m")).status == 400
+        stale = {"transition_id": "old", "offloaded": False}
+        assert (await client.post(path, json=stale)).status == 409
+        release.set()
+
+    for _ in range(200):
+        state = (await transitions())["m"]
+        if state["state"] == "unknown":
+            break
+        await asyncio.sleep(0.01)
+    assert state["state"] == "unknown"
+    confirmation = {"transition_id": state["transition_id"], "offloaded": offloaded}
+    invalid = dict(confirmation, offloaded="false")
+    assert (await client.post(path, json=invalid)).status == 400
+    assert (await client.post("/action/wakeup/m")).status == 400
+    assert await infer() == 503
+    assert (await client.post(path, json=confirmation)).status == 200
+    assert await transitions() == {}
+    assert not wakes
+    if offloaded:
+        assert "m" in api.sleep_manager.manual_sleep_models
+        assert await infer() == 503
+        assert (await client.post("/action/wakeup/m")).status == 200
+    assert await infer() == 200
+    assert len(wakes) == int(offloaded)
+    # A delayed retry cannot clear a later lost reply.
+    api.sleep_manager.config.vllm_sleep_timeout_seconds = 2
+    assert (await client.post("/action/sleep/m")).status == 400
+    assert (await client.post(path, json=confirmation)).status == 409
+    assert await infer() == 503
 
 
 async def test_pending_manual_sleep_skips_stale_probe(fake_vllm):
@@ -1124,6 +1316,23 @@ async def test_connect_failure_does_not_leave_unknown_sleep(fake_vllm, monkeypat
     assert not manager.is_model_sleeping_or_transitioning("m")
 
 
+async def test_connect_timeout_allows_next_request(fake_vllm, monkeypatch):
+    manager = _manager_for(fake_vllm)
+    with monkeypatch.context() as patch:
+        # Let aiohttp translate the connector timeout to its own exception.
+        connect = AsyncMock(side_effect=asyncio.TimeoutError())
+        patch.setattr(aiohttp.TCPConnector, "_create_connection", connect)
+        assert not await manager.put_model_to_sleep("m", manual=True)
+        assert connect.await_count > 0
+    assert not manager.is_model_sleeping_or_transitioning("m")
+    router = _router_for(fake_vllm, manager)
+    try:
+        assert await router.route_request("m", {"model": "m"})
+        assert not fake_vllm.asleep and fake_vllm.wakes == 0
+    finally:
+        await router.close()
+
+
 async def test_cancelled_sleep_blocks_until_confirmed_offload(fake_vllm):
     fake_vllm.drain = 0.1
     manager = _manager_for(fake_vllm)
@@ -1139,5 +1348,7 @@ async def test_cancelled_sleep_blocks_until_confirmed_offload(fake_vllm):
     assert not await manager.handle_model_wakeup_on_request("m")
     await asyncio.sleep(0.2)
     assert fake_vllm.asleep
-    await manager.reconcile_unknown_sleep("m", offloaded=True)
+    transition = manager.get_sleep_transitions()["m"]
+    assert await manager.reconcile_unknown_sleep(
+        "m", transition_id=transition["transition_id"], offloaded=True)
     assert await manager.wakeup_model("m")

@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import hashlib
 import math
+import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from uuid import uuid4
 
 import aiohttp
 from traffic_monitor import TrafficMonitor
@@ -17,6 +21,14 @@ logger = get_kvcached_logger()
 # After a state probe finds the engine unreachable, requests go on without a
 # resync for this long, instead of each one waiting out a probe timeout.
 _RESYNC_RETRY_SECONDS = 5
+
+# Give a late response time to settle the transition. After this extra
+# window an unresponsive peer needs operator confirmation, never a wake.
+_SLEEP_REPLY_GRACE_SECONDS = 600
+
+# Older aiohttp releases use ServerTimeoutError for the connect deadline.
+# _post_vllm_sleep sets no read or total timeout.
+_CONNECT_TIMEOUT = getattr(aiohttp, "ConnectionTimeoutError", aiohttp.ServerTimeoutError)
 
 
 @dataclass
@@ -87,7 +99,9 @@ class SleepManager:
         # "sleeping" as soon as new work is paused, before the offload ends),
         # so the model is neither woken nor routed to until the call ends.
         self._pending_sleeps: Dict[str, asyncio.Task] = {}
-        self._unknown_sleeps: Dict[str, bool] = {}
+        # model -> (transition ID, manual). A delayed confirmation must not
+        # clear a subsequent lost reply for the same model.
+        self._unknown_sleeps: Dict[str, Tuple[str, bool]] = {}
         # Models whose sleep state was last confirmed against the engine. A
         # new controller knows nothing, and a sleep call that fails or times
         # out may still have put the engine to sleep.
@@ -105,6 +119,42 @@ class SleepManager:
         # Initialize default SGLang models config if not provided
         if self.config.sglang_models_config is None:
             self.config.sglang_models_config = {}
+        self._wait_markers: Dict[str, Path] = {}
+        for model in self.config.vllm_models_config:
+            self._restore_wait(model)
+
+    def _wait_marker(self, model: str) -> Path:
+        # Key by engine address, independent of the controller's port and
+        # current sleep mode. Never use user-provided names as path components.
+        config = self.config.vllm_models_config[model]
+        endpoint = f"{config.get('host', 'localhost')}:{config.get('port', '8000')}"
+        key = hashlib.sha256(endpoint.encode()).hexdigest()
+        root = os.environ.get("XDG_STATE_HOME")
+        state = Path(root) if root else Path.home() / ".local" / "state"
+        return state / "kvcached" / "wait" / key
+
+    def _restore_wait(self, model: str) -> None:
+        # A previous controller may have used --vllm-sleep-mode wait even
+        # when this one starts in abort mode. Restore before the first probe.
+        if model in self._wait_markers:
+            return
+        marker = self._wait_marker(model)
+        try:
+            marker.stat()
+        except FileNotFoundError:
+            return
+        self._wait_markers[model] = marker
+        # The marker carries no request details. Conservatively retain the
+        # manual hold if the operator confirms that offload completed.
+        self._guard_unknown_sleep(model, manual=True)
+
+    def _clear_wait(self, model: str) -> None:
+        marker = self._wait_markers.pop(model, None)
+        if marker is not None:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not remove wait marker for %s", model)
 
     async def start(self):
         """Start the sleep manager"""
@@ -189,6 +239,11 @@ class SleepManager:
                     host = model_config.get("host", "localhost")
                     port = model_config.get("port", "8000")
 
+                    if self.config.vllm_sleep_mode == "wait":
+                        marker = self._wait_marker(model_name)
+                        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        marker.touch(mode=0o600, exist_ok=False)
+                        self._wait_markers[model_name] = marker
                     try:
                         success = await self._call_vllm_sleep_api(host, port, level=1)
                     except asyncio.CancelledError:
@@ -212,13 +267,14 @@ class SleepManager:
                                 f"vLLM sleep call for {model_name} timed out "
                                 f"but is still running; keeping it pending")
                             return False
-                        if await self._engine_is_sleeping(model_name):
-                            self._record_sleep(model_name, manual)
-                            return True
+                        self._clear_wait(model_name)
+                        if await self.check_model_sleep_status(model_name) is True:
+                            return self._adopt_untracked_sleep(model_name, manual)
                         logger.error(
                             f"Failed to call vLLM sleep API for model {model_name}"
                         )
                         return False
+                    self._clear_wait(model_name)
                 # Use SGLang Python API to release memory occupation
                 elif model_name in self.config.sglang_models_config:
                     model_config = self.config.sglang_models_config[model_name]
@@ -251,21 +307,35 @@ class SleepManager:
         # A paused scheduler reports asleep before offload completes. Only
         # independent confirmation by the operator can resolve a lost reply.
         self._verified.discard(model_name)
-        self._unknown_sleeps[model_name] = manual
-        logger.error(f"Lost sleep response for {model_name}; wake and routing "
-                     "blocked until the engine transition is reconciled")
+        self._unknown_sleeps[model_name] = (uuid4().hex, manual)
+        logger.error(f"Unconfirmed sleep for {model_name}. Check the engine "
+                     "independently, then use the transition ID from /sleep/status "
+                     f"to confirm offloaded=true or false via /action/reconcile_sleep/{model_name}")
+
+    def get_sleep_transitions(self) -> Dict[str, Dict[str, str]]:
+        """Only a lost reply has an ID that an operator can reconcile."""
+        transitions = {
+            model: {"state": "pending"}
+            for model in self._sleep_transitions.union(self._pending_sleeps)
+        }
+        for model, (transition_id, _) in self._unknown_sleeps.items():
+            transitions[model] = {"state": "unknown", "transition_id": transition_id}
+        return transitions
 
     async def reconcile_unknown_sleep(self, model_name: str, *,
-                                      offloaded: bool) -> None:
+                                      transition_id: str, offloaded: bool) -> bool:
         """Apply an independently confirmed outcome, never an is_sleeping probe."""
         async with self._model_locks.setdefault(model_name, asyncio.Lock()):
-            if model_name not in self._unknown_sleeps:
-                return
-            manual = self._unknown_sleeps.pop(model_name)
+            current = self._unknown_sleeps.get(model_name)
+            if current is None or current[0] != transition_id:
+                return False
+            _, manual = self._unknown_sleeps.pop(model_name)
+            self._clear_wait(model_name)
             if offloaded:
                 self._record_sleep(model_name, manual)
             else:
                 self._verified.add(model_name)
+            return True
 
     def _sleep_unresolved(self, model_name: str) -> bool:
         return (model_name in self._pending_sleeps
@@ -279,6 +349,7 @@ class SleepManager:
         if task.cancelled() or task.result() is None:
             self._guard_unknown_sleep(model_name, manual)
             return
+        self._clear_wait(model_name)
         if task.result() is not True:
             self._verified.discard(model_name)
             return
@@ -393,8 +464,15 @@ class SleepManager:
         if manual:
             self.manual_sleep_models.add(model_name)
 
-    async def _engine_is_sleeping(self, model_name: str) -> bool:
-        return await self.check_model_sleep_status(model_name) is True
+    def _adopt_untracked_sleep(self, model_name: str, manual: bool) -> bool:
+        # After a controller restart a paused wait-mode scheduler is
+        # indistinguishable from a completed offload. Wait for independent
+        # confirmation before admitting either explicit or automatic wake.
+        if self.config.vllm_sleep_mode == "wait":
+            self._guard_unknown_sleep(model_name, manual)
+            return False
+        self._record_sleep(model_name, manual)
+        return True
 
     async def _resync_sleep_state(self, model_name: str) -> None:
         """Adopt the engine's sleep state. Caller holds the model lock.
@@ -414,12 +492,11 @@ class SleepManager:
             self._last_failed_probe[model_name] = time.monotonic()
             return
         self._last_failed_probe.pop(model_name, None)
-        self._verified.add(model_name)
         if status and model_name not in self.sleeping_models:
-            logger.warning(f"Model {model_name} is asleep in the engine but "
-                           f"was not tracked; adopting its state")
-            self._record_sleep(model_name, manual=False)
-        elif not status and model_name in self.sleeping_models:
+            self._adopt_untracked_sleep(model_name, manual=False)
+            return
+        self._verified.add(model_name)
+        if not status and model_name in self.sleeping_models:
             logger.warning(f"Model {model_name} is awake in the engine but "
                            f"was tracked as sleeping; dropping the entry")
             del self.sleeping_models[model_name]
@@ -681,6 +758,11 @@ class SleepManager:
             return task.result()
         key = (host, port)
         self._unfinished_sleeps[key] = task
+        # A cancelled pending task becomes unknown in _settle_pending_sleep.
+        # Start this timer only after the full configured caller timeout.
+        expiry = asyncio.get_running_loop().call_later(
+            _SLEEP_REPLY_GRACE_SECONDS, task.cancel)
+        task.add_done_callback(lambda _: expiry.cancel())
         task.add_done_callback(lambda t: self._unfinished_sleeps.pop(key, None)
                                if self._unfinished_sleeps.get(key) is t else None)
         logger.error(f"vLLM sleep API at {url} did not answer within "
@@ -692,7 +774,7 @@ class SleepManager:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
-                        url, params=params,
+                        url, params=params, allow_redirects=False,
                         # The configured controller timeout only bounds how
                         # long the caller waits. It must not cancel the HTTP
                         # request: vLLM may still be draining/offloading, and
@@ -703,12 +785,16 @@ class SleepManager:
                             f"Successfully called vLLM sleep API at {url} with level {level}"
                         )
                         return True
-                    else:
-                        logger.error(
-                            f"vLLM sleep API returned status {response.status}: {await response.text()}"
-                        )
+                    logger.error(f"vLLM sleep API returned status {response.status}")
+                    if 400 <= response.status < 500 and response.status != 408:
                         return False
-        except aiohttp.ClientConnectorError as e:
+                    # Keep the existing abort-mode health check on HTTP 500.
+                    # In wait mode even a 500 can come from a gateway while
+                    # the engine drains. Keep its marker until confirmation.
+                    if response.status == 500 and params["mode"] == "abort":
+                        return False
+                    return None
+        except (aiohttp.ClientConnectorError, _CONNECT_TIMEOUT) as e:
             logger.error(f"Could not connect to {url}: {e}")
             return False
         except Exception as e:
@@ -784,7 +870,11 @@ class SleepManager:
                                                total=timeout)) as response:
                         if response.status == 200:
                             result = await response.json()
-                            is_sleeping = result.get("is_sleeping", False)
+                            if not isinstance(result, dict) or not isinstance(
+                                    result.get("is_sleeping"), bool):
+                                logger.warning(f"Invalid sleep status from {url}")
+                                return None
+                            is_sleeping = result["is_sleeping"]
                             logger.debug(
                                 f"Model {model_name} sleep status: {is_sleeping}"
                             )
@@ -818,6 +908,7 @@ class SleepManager:
             "host": host,
             "port": port
         }
+        self._restore_wait(model_name)
         logger.info(
             f"Added vLLM model configuration: {model_name} at {host}:{port}")
 
