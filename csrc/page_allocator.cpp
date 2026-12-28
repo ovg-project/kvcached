@@ -323,6 +323,88 @@ PageAllocator::alloc_page_impl(page_id_t requested_id) {
   return std::make_shared<InternalPage>(page_id, page_size_);
 }
 
+std::vector<std::shared_ptr<InternalPage>>
+PageAllocator::alloc_pages(int64_t num_pages) {
+  throw_if_failed();
+  if (num_pages < 0)
+    throw std::invalid_argument("num_pages must be non-negative");
+  if (num_pages == 0)
+    return {};
+  if (num_pages == 1)
+    return {alloc_page()};
+
+  const auto count = static_cast<size_t>(num_pages);
+  std::unique_lock<std::mutex> lock(lock_);
+  for (;;) {
+    if (transaction_failed_.load(std::memory_order_acquire))
+      throw StateConsistencyError(transaction_error_);
+    if (num_free_pages_.load(std::memory_order_relaxed) < num_pages)
+      throw std::runtime_error("Not enough free pages left");
+    if (reserved_page_list_.size() + free_page_list_.size() >= count)
+      break;
+    // In-flight preallocation and release still count as free.
+    cond_.wait(lock);
+  }
+
+  const auto resident = std::min(count, reserved_page_list_.size());
+  const auto reserved_end = std::next(reserved_page_list_.begin(), resident);
+  const auto free_end = std::next(free_page_list_.begin(), count - resident);
+  std::vector<page_id_t> reused(reserved_page_list_.begin(), reserved_end);
+  std::vector<page_id_t> fresh(free_page_list_.begin(), free_end);
+  std::vector<std::shared_ptr<InternalPage>> pages;
+  pages.reserve(count);
+  for (const auto *ids : {&reused, &fresh})
+    for (auto id : *ids)
+      pages.push_back(std::make_shared<InternalPage>(id, page_size_));
+
+  reserved_page_list_.erase(reserved_page_list_.begin(), reserved_end);
+  free_page_list_.erase(free_page_list_.begin(), free_end);
+  for (const auto &page : pages)
+    allocatable_.at(page->page_id) = false;
+  num_free_pages_.fetch_sub(num_pages, std::memory_order_relaxed);
+
+  if (!fresh.empty()) {
+    // Reused IDs never participated in the map. Only the fresh IDs can
+    // become quarantined. Never compensate an unknown outcome with unmap.
+    auto restore = [&](PageIdQueue &queue, const std::vector<page_id_t> &ids) {
+      queue.insert(queue.begin(), ids.begin(), ids.end());
+      for (auto id : ids)
+        allocatable_.at(id) = true;
+      num_free_pages_.fetch_add(ids.size(), std::memory_order_relaxed);
+    };
+    try {
+      map_with_reserve_slots(lock, fresh, resident);
+    } catch (const MapQuarantinedError &e) {
+      restore(reserved_page_list_, reused);
+      quarantine_pages_unlocked(fresh, e.what());
+      throw;
+    } catch (const StateConsistencyError &e) {
+      restore(reserved_page_list_, reused);
+      quarantine_pages_unlocked(fresh, e.what());
+      throw;
+    } catch (const std::exception &e) {
+      // Formatting a Python callback error can take the GIL. Restore the
+      // queues first, then translate outside the lock like a single-page miss.
+      restore(reserved_page_list_, reused);
+      restore(free_page_list_, fresh);
+      // A concurrent free may have published the pending claim.
+      update_memory_usage_unlocked();
+      cond_.notify_all();
+      lock.unlock();
+      throw std::runtime_error(std::string("Failed to map pages: ") + e.what());
+    }
+  }
+  for (const auto &page : pages)
+    leased_.at(page->page_id) = true;
+  update_memory_usage_unlocked();
+  if (enable_page_prealloc_ &&
+      reserved_page_list_.size() < static_cast<size_t>(min_reserved_pages_)) {
+    prealloc_needed_ = true;
+    cond_.notify_all();
+  }
+  return pages;
+}
+
 void PageAllocator::free_page(page_id_t page_id) {
   (void)free_pages_with_receipt({page_id});
 }
@@ -354,7 +436,7 @@ PageAllocator::free_pages_with_receipt(const std::vector<page_id_t> &page_ids) {
     }
     try {
       const auto room = std::max<int64_t>(
-          0, max_reserved_pages_ -
+          0, max_reserved_pages_ - pending_reserve_slots_ -
                  static_cast<int64_t>(reserved_page_list_.size()));
       const auto reserve_end =
           page_ids.begin() +
@@ -496,6 +578,8 @@ bool PageAllocator::resize(int64_t new_mem_size) {
     for (auto id : pages_to_unmap)
       allocatable_.at(id) = true;
     update_memory_usage_unlocked();
+    // A batch may have waited for the IDs held across this unmap.
+    cond_.notify_all();
 
     if (free_page_list_.size() < static_cast<size_t>(num_to_reclaim)) {
       return false;
@@ -858,7 +942,10 @@ void PageAllocator::prealloc_worker() {
     start_time = std::chrono::steady_clock::now();
     prealloc_needed_ = false;
 
-    int64_t current_reserved = reserved_page_list_.size();
+    int64_t current_reserved =
+        reserved_page_list_.size() + pending_reserve_slots_;
+    // The preallocation target is independent of the free-time retention
+    // limit. MAX=0 can disable caching frees while MIN still requests pages.
     int64_t to_reserve = std::max(0L, min_reserved_pages_ - current_reserved);
     // Only try to reserve up to the available free pages and physical memory
     to_reserve =
@@ -891,12 +978,9 @@ void PageAllocator::prealloc_worker() {
       free_page_list_.pop_front();
     }
 
-    lock.unlock();
-
     if (!pages_to_reserve.empty()) {
       try {
-        map_pages(pages_to_reserve);
-        lock.lock();
+        map_with_reserve_slots(lock, pages_to_reserve, pages_to_reserve.size());
         reserved_page_list_.insert(reserved_page_list_.end(),
                                    pages_to_reserve.begin(),
                                    pages_to_reserve.end());
@@ -907,20 +991,17 @@ void PageAllocator::prealloc_worker() {
         LOGGER(INFO, "Preallocated %ld pages, reserved=%ld",
                pages_to_reserve.size(), reserved_page_list_.size());
       } catch (const MapQuarantinedError &e) {
-        lock.lock();
         // Pending prealloc pages are still included in the free counter.
         num_free_pages_.fetch_sub(pages_to_reserve.size(),
                                   std::memory_order_relaxed);
         quarantine_pages_unlocked(pages_to_reserve, e.what());
       } catch (const StateConsistencyError &e) {
-        lock.lock();
         num_free_pages_.fetch_sub(pages_to_reserve.size(),
                                   std::memory_order_relaxed);
         quarantine_pages_unlocked(pages_to_reserve, e.what());
         transaction_failed_.store(true, std::memory_order_release);
         break;
       } catch (const std::exception &e) {
-        lock.lock();
         free_page_list_.insert(free_page_list_.begin(),
                                pages_to_reserve.begin(),
                                pages_to_reserve.end());
@@ -938,6 +1019,24 @@ void PageAllocator::prealloc_worker() {
              duration.count(), pages_to_reserve.size());
     }
   }
+}
+
+// Do not let a concurrent free or preallocation take the slots needed
+// to restore a resident claim. Keep the transaction outside lock_.
+void PageAllocator::map_with_reserve_slots(std::unique_lock<std::mutex> &lock,
+                                           const std::vector<page_id_t> &ids,
+                                           int64_t slots) {
+  pending_reserve_slots_ += slots;
+  lock.unlock();
+  try {
+    map_pages(ids);
+  } catch (...) {
+    lock.lock();
+    pending_reserve_slots_ -= slots;
+    throw;
+  }
+  lock.lock();
+  pending_reserve_slots_ -= slots;
 }
 
 void PageAllocator::map_pages(const std::vector<page_id_t> &page_ids) {
