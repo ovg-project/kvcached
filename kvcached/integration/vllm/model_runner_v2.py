@@ -881,6 +881,7 @@ class ModelRunnerV2Patch(BasePatch):
 
         from kvcached.integration.vllm.patches import (
             _should_enable_async_sched,
+            _worker_device,
             stage_rank_and_size,
         )
 
@@ -915,7 +916,7 @@ class ModelRunnerV2Patch(BasePatch):
                     world_size=size,
                     pp_rank=get_pp_group().rank_in_group,
                     is_worker=True,
-                    device=str(self.device),
+                    device=_worker_device(self),
                     async_sched=_should_enable_async_sched(self.vllm_config),
                 )
 

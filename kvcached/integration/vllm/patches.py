@@ -41,6 +41,7 @@ from kvcached.utils import (
     KVCachedConfigError,
     KVCachePoolExhausted,
     get_kvcached_logger,
+    normalize_gpu_device,
     replica_ipc_name as _replica_name,
 )
 
@@ -465,6 +466,19 @@ def _bind_replica(parallel_config: Any) -> dict[str, str]:
         visible = current_platform.logical_device_id_to_visible_device_id(local_gpu(0))
         return {"device": f"cuda:{visible}"}
     return {}
+
+
+def _worker_device(runner: Any) -> str:
+    """Use the runner's binding, never the listener thread's current device."""
+    import torch
+
+    device = getattr(runner, "device", None)
+    if device is not None:
+        name = normalize_gpu_device(str(device))
+        parsed = torch.device(name)
+        if parsed.type == "cuda" and parsed.index is not None:
+            return name
+    raise ValueError(f"Expected an explicitly indexed worker GPU, got {device!r}")
 
 
 def stage_rank_and_size(parallel_config: Any) -> tuple[int, int]:
@@ -2530,12 +2544,13 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
             if not enable_kvcached():
                 return
 
+            device_str = _worker_device(self)
             try:
-                self._init_kvcached()
+                self._init_kvcached(device_str)
             except Exception as e:
                 logger.warning("Failed to initialize kvcached, disabling: %s", e)
 
-        def _init_kvcached(self) -> None:
+        def _init_kvcached(self, device_str: str) -> None:
             # Get TP rank/size: these are always available at model runner init time.
             try:
                 from vllm.distributed.parallel_state import (
@@ -2556,11 +2571,6 @@ class GPUModelRunnerPatch(VersionAwarePatch, BasePatch):
                 pp_rank = int(get_pp_group().rank_in_group)
             except Exception:
                 pp_rank = 0
-
-            try:
-                device_str = str(getattr(self, "device", "cuda"))
-            except Exception:
-                device_str = "cuda"
 
             from kvcached.integration.vllm import interfaces as kvi
 
