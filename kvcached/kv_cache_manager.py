@@ -135,7 +135,16 @@ def _page_capacity(page_id: int, page_size: int, block_mem_size: int,
 
 
 class BlockBacking(Protocol):
-    """Additional storage addressed by the same logical block IDs."""
+    """Additional storage addressed by the same logical block IDs.
+
+    The manager picks the IDs and maps its own pages first. ``acquire``
+    returning False is a capacity miss and must leave the backing holding
+    none of ``ids``: the manager then rolls back its own claim and may call
+    ``recover_full`` and retry. An exception from ``acquire`` or ``release``
+    leaves ownership uncertain and fails the manager. ``available_size`` is
+    counted in manager blocks. Block zero is the manager's null block; the
+    backing keeps its own padding for it.
+    """
 
     def acquire(self, ids: Iterable[int], *, placement: List[int]) -> bool: ...
     def can_acquire(self, ids: Iterable[int]) -> bool: ...

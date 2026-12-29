@@ -227,12 +227,16 @@ def test_fp4_shrink_batches_split_rows(monkeypatch, pages, initial, excess, expe
     leases = SWABacking(manager, native_pages=pages * storage.tiles_per_page, native_page_bytes=storage.tile_bytes,
                         physical_page_bytes=physical, permanent_pages=pins)
     victims = list(initial)
+    scheduler = Mock(token_to_kv_pool_allocator=None)
+    scheduler.tree_cache = SimpleNamespace(page_size=64, full_evictable_size=lambda: 64 * len(victims))
+    companion = object.__new__(qsa.QSAIndexBacking)
+    companion.leases, companion.storage = leases, storage
+    # No live tile: nothing for a shrink to evict.
+    assert companion.shrink_geometry() == ({}, storage.max_pages_per_run, -(-physical // storage.tile_bytes))
     assert leases.acquire(storage.tiles(victims))
     target = len(leases.refs) - excess
     manager.shrink_excess_pages.side_effect = lambda: max(0, len(leases.refs) - target)
-    scheduler = Mock(token_to_kv_pool_allocator=None)
-    scheduler.tree_cache = SimpleNamespace(page_size=64, full_evictable_size=lambda: 64 * len(victims))
-    reclaimer = patches._QsaIndexShrinkReclaimer(scheduler, SimpleNamespace(leases=leases, storage=storage))
+    reclaimer = patches._CompanionShrinkReclaimer(scheduler, companion)
     steps = []
     while vote := reclaimer.shrink_tokens():
         count, remainder = divmod(vote, 64)

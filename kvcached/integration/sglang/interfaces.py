@@ -3,7 +3,7 @@
 
 import math
 import os
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
 
 import torch
 
@@ -45,6 +45,45 @@ from kvcached.vmm_ops import (
 )
 
 logger = get_kvcached_logger()
+
+
+class CompanionHooks(Protocol):
+    """What the SGLang scheduler uses of a companion backing.
+
+    A companion is a ``BlockBacking`` bound to a token pool's manager: it
+    stores more data under the same page IDs (e.g. QSA's compressed index).
+    The manager drives ownership through ``BlockBacking``; the scheduler
+    reaches the companion only through these members. QSA's pipeline decode
+    reservations (``reserve_pipeline_decode`` and its pair) are QSA's own and
+    not part of this interface.
+    """
+
+    # Stream that zero-fills newly mapped pages before a forward reads them;
+    # None zero-fills on the current stream and waits for it.
+    forward_stream: Any
+
+    @property
+    def manager(self) -> KVCacheManager:
+        """The companion's own physical pool: priority reclaim and kvctl."""
+
+    def post_demand(self, need: int, *, allocated: int = 0, failed: Any = None,
+                    prefill_need: int = 0) -> None:
+        """Publish the round's physical demand for the primary and companion.
+
+        ``need`` and ``allocated`` count primary blocks; ``failed`` is the
+        first rejected prefill allocation, if any.
+        """
+
+    def fence_unpublished_writes(self) -> None:
+        """Wait for writes to pages a rolled-back batch is about to return."""
+
+    def shrink_geometry(self) -> Tuple[Dict[int, int], int, int]:
+        """Size prefix eviction while the companion's pool shrinks.
+
+        Returns the live page IDs on each mapped physical page (empty when
+        none is mapped), the most physical pages one page ID spans, and the
+        backing units one physical page holds.
+        """
 
 _kvcached_initialized: bool = False
 _startup_cleanup_pending = False
