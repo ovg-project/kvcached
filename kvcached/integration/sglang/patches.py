@@ -1680,6 +1680,13 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                             "devices (cuda/hip)"
                         )
                     self.kvcached_allocator = kvcache.kvcached_allocator
+                    # SGLang <0.5.16 reads these during idle Mamba leak diagnostics.
+                    # These lists are only populated by SGLang's native
+                    # page-management paths.  Keep the empty sentinel on the
+                    # host so CPU-only CI can construct the allocator even
+                    # when the requested runtime device is ``cuda:0``.
+                    self.free_pages = torch.empty((0,), dtype=torch.int64)
+                    self.release_pages = torch.empty((0,), dtype=torch.int64)
                     logger.info(
                         f"[kvcached] ElasticTokenToKVPoolAllocator in use: size={size} "
                         "(page_size=1 path)"

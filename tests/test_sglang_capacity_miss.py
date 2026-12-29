@@ -131,6 +131,8 @@ class FakeBaseTokenToKVPoolAllocator:
         self.dtype = dtype
         self.device = device
         self._kvcache = kvcache
+        self.free_pages = None
+        self.release_pages = None
         self.free_group = None
         self.evicted: List[Any] = []
         self.evict_shortfalls: List[int] = []
@@ -294,6 +296,22 @@ def test_token_allocator_miss_is_none_outside_and_typed_inside_the_window(
         # Inside the window a fit still allocates.
         assert allocator.alloc(1).tolist() == [1]
     assert manager.free_ids == []
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["initial", "cleared"])
+def test_token_allocator_supports_idle_mamba_page_diagnostics(cpu_tensors, clear):
+    """SGLang 0.5.15 idle Mamba diagnostics must not read None page lists."""
+    allocator, manager = _token_allocator(manager_size=8)
+    if clear:
+        assert allocator.alloc(2).tolist() == [1, 2]
+        allocator.clear()
+
+    free_full_pages = set(
+        allocator.free_pages.tolist() + allocator.release_pages.tolist()
+    )
+    assert free_full_pages == set()
+    assert allocator.available_size() == manager.available_size() == 8
+    assert allocator.alloc(2).tolist() == [1, 2]
 
 
 def test_window_journals_token_blocks_and_returns_them(cpu_tensors):
