@@ -117,7 +117,6 @@ def init_kvcached(
     device = normalize_gpu_device(device)
 
     _init_kvcached_impl(device, PAGE_SIZE, _contiguous_layout)
-    _kvcached_initialized = True
     _kvcached_device = device
     _world_size = world_size
     _pp_rank = pp_rank
@@ -142,6 +141,7 @@ def init_kvcached(
             shutdown_kvcached()
             raise
         _is_worker = True
+    _kvcached_initialized = True
 
 
 def shutdown_kvcached() -> bool:
@@ -150,7 +150,7 @@ def shutdown_kvcached() -> bool:
     global _kvcached_initialized, _kvcached_device, _async_sched, _is_worker
     global _startup_cleanup_pending
     _created_kv_tensor_capacity.clear()
-    if not _kvcached_initialized:
+    if not _kvcached_initialized and not _startup_cleanup_pending:
         clear_registered_kv_cache_pools(integration="vllm")
         runtime_reservations.clear_runtime_owned_reservations(integration="vllm")
         return True

@@ -221,11 +221,16 @@ def test_vllm_worker_cleanup_must_finish_before_retry(monkeypatch):
 
     with pytest.raises(RuntimeError, match="bind failed"):
         api.init_kvcached(is_worker=True, device="cuda:3")
+    assert not api.should_use_worker_ipc()
+    with pytest.raises(RuntimeError, match="not initialized"):
+        api.get_world_size()
     with pytest.raises(RuntimeError, match="shutdown_kvcached"):
         api.init_kvcached(is_worker=True, device="cuda:3")
     native.shutdown_kvcached.assert_not_called()
     assert listener.call_count == 1
     assert api.shutdown_kvcached()
+    native.shutdown_kvcached.assert_called_once_with()
     api.init_kvcached(is_worker=True, device="cuda:3")
     assert listener.call_count == 2
+    assert api.get_world_size() == 1
     assert api.shutdown_kvcached()
