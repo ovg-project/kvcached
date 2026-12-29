@@ -19,7 +19,7 @@ from typing import Any, List, Optional
 
 import pytest
 
-from kvcached.integration.sglang import native_allocator
+from kvcached.integration.sglang.native import allocator as native_allocator
 from kvcached.integration.sglang.patches import (
     _sglang_batch_allocation_zone,
     _sglang_return_journaled_blocks,
@@ -655,8 +655,8 @@ def platform_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "sglang.srt.platforms.cuda", cuda)
     monkeypatch.setitem(sys.modules, "sglang.srt.platforms.rocm", rocm)
     monkeypatch.setitem(sys.modules, "sglang.srt.platforms.sail", sail)
-    monkeypatch.delitem(sys.modules, "kvcached.integration.sglang.native_platform", raising=False)
-    import kvcached.integration.sglang.native_platform as module
+    monkeypatch.delitem(sys.modules, "kvcached.integration.sglang.native.platform", raising=False)
+    import kvcached.integration.sglang.native.platform as module
     from kvcached.integration.version_utils import VersionManager
     monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda name: "1.0.0")
     torch: Any = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: True),
@@ -670,7 +670,7 @@ def platform_module(monkeypatch):
 
 def test_platform_activates_only_for_kvcached_on_sglang_1_0(platform_module, monkeypatch):
     assert platform_module.activate() == (
-        "kvcached.integration.sglang.native_platform.KVCachedCudaPlatform")
+        "kvcached.integration.sglang.native.platform.KVCachedCudaPlatform")
 
     monkeypatch.setenv("ENABLE_KVCACHED", "false")
     assert platform_module.activate() is None
@@ -693,7 +693,7 @@ def test_serves_native_allocator_reads_the_resolved_platform(platform_module, re
 def test_platform_extends_rocm_on_hip(platform_module):
     sys.modules["torch"].version.hip = "6.4"
     assert platform_module.activate() == (
-        "kvcached.integration.sglang.native_platform.KVCachedRocmPlatform")
+        "kvcached.integration.sglang.native.platform.KVCachedRocmPlatform")
 
 
 def test_platform_serves_the_allocator_hook_on_both_gpus(platform_module, monkeypatch):
