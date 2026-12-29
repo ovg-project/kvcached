@@ -26,7 +26,8 @@ AtenTensorHandle ascend_from_blob(void *data, int64_t count, int dtype,
   auto options = at::TensorOptions()
                      .dtype(static_cast<at::ScalarType>(dtype))
                      .device(device);
-  auto tensor = at_npu::native::from_blob(data, {count}, {1}, options);
+  auto tensor = at_npu::native::from_blob(data, {count}, {1}, int64_t{0},
+                                          options, device);
   // Follow the AOTI C shim's ownership convention. The stable wrapper deletes
   // the Tensor object, while FTensor continues to own its external storage.
   return reinterpret_cast<AtenTensorHandle>(new at::Tensor(std::move(tensor)));

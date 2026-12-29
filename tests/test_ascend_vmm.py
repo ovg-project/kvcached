@@ -6,7 +6,7 @@
 ASCEND_RT_VISIBLE_DEVICES=0 KVCACHED_RUN_ASCEND_TESTS=1 \
     python -m pytest -qs tests/test_ascend_vmm.py
 
-For the visibility test, select at least two devices and additionally set
+For the multi-device tests, select at least two devices and additionally set
 KVCACHED_RUN_ASCEND_MULTI_DEVICE_TESTS=1. No model or inference engine is needed.
 """
 
@@ -71,6 +71,40 @@ print('PHYSICAL_KEYS=' + json.dumps(keys), flush=True)
     for index in sorted({0, 1, len(visible) - 1}):
         assert query([visible[index]]) == [keys[index]]
     assert query(visible[-2:]) == keys[-2:]
+
+
+@pytest.mark.skipif(
+    os.getenv("KVCACHED_RUN_ASCEND_MULTI_DEVICE_TESTS") != "1",
+    reason="requires a second visible NPU",
+)
+@pytest.mark.parametrize("pool,caller", [(0, 1), (1, 0)])
+def test_first_kv_tensor_uses_pool_device(isolated_device, pool, caller):
+    import torch
+    import torch_npu  # noqa: F401
+
+    from kvcached import vmm_ops as vmm
+
+    assert len(isolated_device) >= 2
+    original = torch.npu.current_device()
+    device = f"npu:{pool}"
+    vmm.init_kvcached(device, _PAGE, False)
+    try:
+        assert not vmm.kv_tensors_created()
+        pool_key = vmm.current_device_pci_bus_id()
+        # Initialization selects the pool device. Switch only after it returns.
+        torch.npu.set_device(caller)
+        caller_key = vmm.current_device_pci_bus_id()
+        assert caller_key != pool_key
+        assert torch.npu.current_device() == caller
+
+        tensor = vmm.create_kv_tensors(4 * _PAGE, 1, device, 1, 1)[0]
+
+        assert vmm.current_device_pci_bus_id() == caller_key
+        assert torch.npu.current_device() == caller
+        assert tensor.device == torch.device(device)
+    finally:
+        vmm.shutdown_kvcached()
+        torch.npu.set_device(original)
 
 
 @pytest.mark.skipif(
