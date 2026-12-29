@@ -116,6 +116,9 @@ def init_kvcached(
     if device is None:
         device = current_device_string()
     device = normalize_gpu_device(device)
+    if device == "npu":
+        # Worker promotion can happen after the caller switches devices.
+        device = f"npu:{get_device_module(device).current_device()}"
 
     _init_kvcached_impl(device, PAGE_SIZE, _contiguous_layout)
     _kvcached_device = device

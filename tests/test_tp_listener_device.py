@@ -159,6 +159,23 @@ def test_worker_listener_uses_explicit_device(monkeypatch, integration, device):
     listener.assert_called_once_with(2, 1, device_index=3)
 
 
+def test_vllm_worker_promotion_keeps_initial_npu(monkeypatch):
+    torch = _mock_torch(monkeypatch)
+    torch.version = SimpleNamespace(cuda=None, hip=None)
+    torch.npu.current_device.return_value = 0
+    native = mock.MagicMock()
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", native)
+    api = _fresh_interfaces(monkeypatch, "kvcached.integration.vllm.interfaces")
+    listener = mock.Mock()
+    monkeypatch.setattr(api, "start_worker_listener_thread", listener)
+
+    api.init_kvcached(device="npu")
+    assert native.init_kvcached.call_args.args[0] == "npu:0"
+    torch.npu.current_device.return_value = 1
+    api.init_kvcached(is_worker=True, device="npu:1")
+    listener.assert_called_once_with(0, 0, device_index=0)
+
+
 def test_vllm_reinit_listener_uses_initialized_device(monkeypatch):
     _mock_torch(monkeypatch, current_device=0)
     monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())

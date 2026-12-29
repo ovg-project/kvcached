@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("device", [None, "npu:0"])
+@pytest.mark.parametrize("device", [None, "npu", "npu:0"])
 def test_public_allocator_keeps_live_blocks(device, monkeypatch, tmp_path):
     assert all(s.isdigit() for s in os.getenv("ASCEND_RT_VISIBLE_DEVICES", "").split(","))
     monkeypatch.setenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR", str(tmp_path))

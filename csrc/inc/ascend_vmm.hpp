@@ -48,7 +48,16 @@ inline status_t initialize_runtime() {
   return status == ACL_ERROR_REPEAT_INITIALIZE ? ACL_SUCCESS : status;
 }
 
-inline status_t set_device(int device) { return aclrtSetDevice(device); }
+inline status_t set_device(int device) {
+  // Lazy allocator construction can run in an explicit context on this NPU.
+  int32_t current = -1;
+  const auto status = aclrtGetDevice(&current);
+  if (status == ACL_SUCCESS && current == device)
+    return ACL_SUCCESS;
+  if (status != ACL_SUCCESS && status != ACL_ERROR_RT_CONTEXT_NULL)
+    return status;
+  return aclrtSetDevice(device);
+}
 inline int current_device() {
   int32_t device = -1;
   check(aclrtGetDevice(&device), "aclrtGetDevice", __FILE__, __LINE__);
