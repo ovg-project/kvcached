@@ -2964,6 +2964,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     envelope_layout: bool = False,
                     enable_gdn_replayssm_spec: bool = False,
                     enable_linear_replayssm_spec: bool = False,
+                    enable_linear_lossless_verify: bool = False,
                     replayssm_request_ring: bool = False,
                     allocate_intermediate_ssm: bool = True,
                 ) -> None:
@@ -2978,6 +2979,10 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         raise NotImplementedError(
                             "ElasticMambaPool uses the kvcached mamba state "
                             "layout and does not support SGLang envelope_layout."
+                        )
+                    if enable_linear_lossless_verify:
+                        raise NotImplementedError(
+                            "ElasticMambaPool does not support SGLang lossless GDN verification buffers."
                         )
                     # SGLang 0.5.16 passes enable_gdn_replayssm_spec and
                     # 0.5.17 renamed it to enable_linear_replayssm_spec.  The
@@ -5817,8 +5822,13 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     if index is not None:
                         from kvcached.priority_reclaim import PriorityReclaimGroup
 
+                        overlap = getattr(sched_self, "enable_overlap", None)
+                        if overlap is None:
+                            from sglang.srt.runtime_context import get_schedule
+
+                            overlap = get_schedule().launches_before_result
                         index.forward_stream = (sched_self.tp_worker.model_runner.forward_stream
-                                                if sched_self.enable_overlap or pipeline
+                                                if overlap or pipeline
                                                 else sched_self.schedule_stream)
                         members = (*token_managers, index.leases.manager)
                         passive = tuple(pool for pool in sched_self._kvcached_control_managers if pool not in members)
