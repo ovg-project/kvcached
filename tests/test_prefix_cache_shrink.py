@@ -1562,6 +1562,40 @@ def test_sglang_reclaim_ends_its_free_group_when_eviction_fails(sglang_scheduler
     assert len(freed) == cache.evictions[0] > 0
 
 
+def _companion(leases):
+    """A lease-backed companion whose page IDs each take one lease page."""
+    from kvcached.integration.sglang.native.companion import LeaseCompanion
+
+    companion = object.__new__(LeaseCompanion)
+    companion.leases = leases
+    return companion
+
+
+@pytest.mark.parametrize("native,physical,widest", [(1, 64, 1), (3, 64, 2)])
+def test_lease_companion_geometry_counts_ids_per_physical_page(native, physical, widest):
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    manager = mock.Mock()
+    leases = SWABacking(manager, native_pages=256, native_page_bytes=native, physical_page_bytes=physical)
+    companion = _companion(leases)
+    assert companion.shrink_geometry() == ({}, widest, -(-physical // native))
+    # Physical page 0 is permanent padding; these IDs live past it.
+    assert leases.acquire({70, 71, 200})
+    owners, _, _ = companion.shrink_geometry()
+    assert owners == dict(leases.refs) and sum(owners.values()) >= 3
+
+
+def test_lease_companion_with_several_lease_pages_per_id_needs_its_own_geometry():
+    from kvcached.integration.sglang.native.companion import LeaseCompanion
+
+    class Tiled(LeaseCompanion):
+        tiles_per_page = 4  # type: ignore[assignment]
+
+    companion = object.__new__(Tiled)
+    with pytest.raises(NotImplementedError):
+        companion.shrink_geometry()
+
+
 def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
         sglang_scheduler, tp_lockstep, monkeypatch):
     from kvcached.integration.sglang import patches
@@ -1579,7 +1613,7 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     index.shrink_excess_pages.side_effect = lambda: int(1 in backing.refs)
     cache.cached[:] = [2, 3]
     allocator = scheduler.token_to_kv_pool_allocator
-    allocator._pipeline_index = SimpleNamespace(leases=backing, storage=SimpleNamespace(shrink_geometry=lambda leases: (leases.refs, 1)))
+    allocator._pipeline_index = _companion(backing)
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: backing.release(set(ids)))
 
@@ -1588,6 +1622,31 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     _idle_round(scheduler)
     _idle_round(scheduler)
     assert tp_lockstep.reduces == [[1, 0, 0], [1, 0, 0]]
+    assert cache.cached == []
+    assert backing.live == {4}
+    index.free.assert_called_once_with([1])
+
+
+def test_bound_companion_alone_evicts_full_prefixes_on_one_rank(sglang_scheduler, monkeypatch):
+    from kvcached.integration.sglang import patches
+    from kvcached.integration.sglang.dsv4_backing import SWABacking
+
+    scheduler = sglang_scheduler()
+    cache = scheduler.tree_cache
+    # IDs 2 and 3 share a physical companion page; ID 4 stays active on another.
+    index = mock.Mock(page_size=2, block_mem_size=2, in_shrink=True)
+    backing = SWABacking(index, native_pages=8, native_page_bytes=1, physical_page_bytes=2)
+    assert backing.acquire({2, 3, 4})
+    index.shrink_excess_pages.side_effect = lambda: int(1 in backing.refs)
+    cache.cached[:] = [2, 3]
+    monkeypatch.setattr(cache.manager, "_block_backing", _companion(backing))
+    monkeypatch.setattr(cache.manager, "free", lambda ids: backing.release(set(ids)))
+    del scheduler._kvcached_shrink_reclaimers
+
+    reclaimers = patches._register_shrink_reclaimers(scheduler)
+    assert any(r.manager is index for r in reclaimers)
+    (reclaim,), _ = index._register_shrink_reclaimer.call_args
+    reclaim()
     assert cache.cached == []
     assert backing.live == {4}
     index.free.assert_called_once_with([1])
@@ -1610,7 +1669,7 @@ def test_qsa_index_shrink_follows_native_eviction_order(
     # satisfy the quota and must not hold a dense-oldest run to one vote per ID.
     assert leases.acquire({*order, 192})
     manager.shrink_excess_pages.side_effect = lambda: max(0, len(leases.refs) - 2)
-    index = SimpleNamespace(leases=leases, storage=SimpleNamespace(shrink_geometry=lambda leases: (leases.refs, 1)))
+    index = _companion(leases)
     scheduler.token_to_kv_pool_allocator._pipeline_index = index
     del scheduler._kvcached_shrink_reclaimers
     monkeypatch.setattr(cache.manager, "free", lambda ids: leases.release(set(ids)))
@@ -1708,7 +1767,7 @@ def test_qsa_index_vote_accounts_for_shared_tiles(sglang_scheduler, tiles_per_pa
     scheduler.tree_cache.page_size = 4
     scheduler.tree_cache.full_evictable_size = lambda: evictable
     manager = SimpleNamespace(page_size=64, block_mem_size=64, shrink_excess_pages=lambda: excess)
-    leases = SimpleNamespace(manager=manager, physical_page_bytes=64, native_page_bytes=1,
-                             refs=dict.fromkeys(range(8), refs))
-    index = SimpleNamespace(storage=SimpleNamespace(shrink_geometry=lambda leases: (leases.refs, tiles_per_page)), leases=leases)
-    assert patches._QsaIndexShrinkReclaimer(scheduler, index).shrink_tokens() == expected
+    # 64 one-byte tiles per physical page.
+    index = SimpleNamespace(manager=manager,
+                            shrink_geometry=lambda: (dict.fromkeys(range(8), refs), tiles_per_page, 64))
+    assert patches._CompanionShrinkReclaimer(scheduler, index).shrink_tokens() == expected
