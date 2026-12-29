@@ -38,11 +38,13 @@ private:
   bool map_(Page *page, offset_t offset, bool set_access = true);
   void validate_offset_(offset_t offset) const;
   bool set_access_(generic_ptr_t addr, size_t size);
-  bool init_with_zero_();
+  void initialize_();
+  bool release_virtual_mem_(bool teardown = false) noexcept;
 
   std::string name_;
   generic_ptr_t vaddr_;
   size_t size_;
+  size_t mapped_bytes_ = 0;
   size_t page_size_;
   torch::headeronly::ScalarType dtype_;
   torch::stable::Device dev_;

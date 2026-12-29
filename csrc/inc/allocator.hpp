@@ -153,7 +153,7 @@ private:
   std::vector<torch::stable::Tensor>
   create_kv_tensors_per_layer_(std::string_view prefix, size_t size,
                                torch::headeronly::ScalarType dtype,
-                               const std::string &dev_str, int64_t num_layers);
+                               size_t page_size, int64_t num_layers);
   std::vector<torch::stable::Tensor>
   create_kv_tensors_contiguous_(size_t size,
                                 torch::headeronly::ScalarType dtype,
@@ -161,7 +161,7 @@ private:
                                 size_t compound_page_size);
   torch::stable::Tensor create_ftensor_(size_t size,
                                         torch::headeronly::ScalarType dtype,
-                                        const std::string &dev_str,
+                                        size_t page_size,
                                         std::string name = "");
   std::vector<RetainedMapping>
   unmap_retain_locked_(const std::vector<offset_t> &offsets);
@@ -210,6 +210,7 @@ private:
   // For contiguous layout: single tensor containing all layers
   std::unique_ptr<FTensor> contiguous_kv_tensor_;
   std::shared_ptr<Page> zero_page_;
+  torch::headeronly::ScalarType kv_dtype_{};
   std::optional<PendingUnmapTransaction> pending_unmap_;
   std::vector<RetainedMapping> failed_unmap_retained_;
   std::unordered_map<std::string, UnmapTransactionOutcome>
