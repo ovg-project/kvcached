@@ -60,6 +60,7 @@ from kvcached.integration.sglang.scheduler.pipeline import (
 )
 from kvcached.integration.version_utils import (
     VersionAwarePatch,
+    VersionRange,
     version_range,
 )
 from kvcached.kv_geometry import backing_blocks_for_capacity, check_page_geometry
@@ -1644,6 +1645,10 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
             # Captured before alias_allocator_to_elastic() rebinds the name,
             # so it is the native class even on re-entry.
             native_token_allocator = getattr(alloc_mod, "TokenToKVPoolAllocator", None)
+            sglang_version = self.version_manager.detect_version(self.library)
+            needs_page_lists = (
+                sglang_version is not None and VersionRange("<0.5.16").contains(sglang_version)
+            )
 
             class ElasticTokenToKVPoolAllocator(
                 _ElasticAllocatorCPUCopy,
@@ -1680,6 +1685,11 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                             "devices (cuda/hip)"
                         )
                     self.kvcached_allocator = kvcache.kvcached_allocator
+                    # SGLang >=0.5.16 skips page-level diagnostics for None.
+                    # Older checkers need empty lists, which can stay on CPU.
+                    if needs_page_lists:
+                        self.free_pages = torch.empty((0,), dtype=torch.int64, device="cpu")
+                        self.release_pages = torch.empty((0,), dtype=torch.int64, device="cpu")
                     logger.info(
                         f"[kvcached] ElasticTokenToKVPoolAllocator in use: size={size} "
                         "(page_size=1 path)"
