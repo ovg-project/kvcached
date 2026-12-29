@@ -59,7 +59,7 @@ def test_pipeline_startup_activates_the_decided_capacity(monkeypatch, serves, vo
     activate = mock.Mock()
     monkeypatch.setattr(capacity, "activate", activate)
     monkeypatch.setattr(capacity, "prepare", mock.Mock())
-    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 
     class Scheduler:
         _kvcached_coordinate_ranks = False

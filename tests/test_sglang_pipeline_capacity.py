@@ -16,8 +16,8 @@ from test_sglang_mamba_slot_allocator import FakePool, allocator_cls  # noqa: F4
 from test_sglang_native_allocator import PAGE, extend, make, sglang_utils  # noqa: F401
 from test_tp_ipc_pp_fanout import _import_tp_ipc_util
 
-from kvcached.integration.sglang import native_allocator
-from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+from kvcached.integration.sglang.native import allocator as native_allocator
+from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 from kvcached.integration.sglang.scheduler import pipeline_capacity as pc
 from kvcached.integration.sglang.scheduler.pipeline_capacity import (
     CapacityMarker,
@@ -71,7 +71,7 @@ def test_every_rank_reports_capacity_minus_used():
 def test_decode_gate_is_sglangs_own_under_the_capacity(monkeypatch):
     # A stage that retracted alone would desync the pipeline: every rank
     # reads the same K - used, so no group verdict is reduced.
-    import kvcached.integration.sglang.native_allocator as native_allocator
+    import kvcached.integration.sglang.native.allocator as native_allocator
 
     def no_verdict(local):
         raise AssertionError("a pipeline stage reduced a decode verdict")

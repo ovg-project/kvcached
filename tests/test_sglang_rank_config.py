@@ -260,6 +260,43 @@ def test_scheduler_controls_use_parallel_topology(monkeypatch, legacy, tp, pp):
     assert options["can_shrink"](manager) == (tp * pp == 1)
 
 
+@pytest.mark.parametrize("legacy,overlap,pp", [
+    (True, False, 1), (True, True, 1),
+    (False, False, 1), (False, True, 1), (False, False, 2),
+])
+def test_qsa_index_uses_decode_stream(monkeypatch, legacy, overlap, pp):
+    from test_sglang_dsv4_kv_pool_patch import _load_modules
+
+    _, patches, _ = _load_modules(monkeypatch)
+    context = NS(get_parallel=lambda: NS(tp_size=1, pp_size=pp))
+    if not legacy:
+        context.get_schedule = lambda: NS(launches_before_result=overlap)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context)
+    index = NS(manager=object())
+    manager = NS(_block_backing=index)
+    monkeypatch.setattr(patches, "_token_kv_managers", lambda allocator: [manager])
+    monkeypatch.setattr(patches, "_sglang_lockstep_shrink_groups", lambda scheduler: [])
+    monkeypatch.setattr("kvcached.runtime_control.initialize_runtime_controls", Mock(return_value=(manager,)))
+    monkeypatch.setattr("kvcached.priority_reclaim.PriorityReclaimGroup", Mock())
+    forward, schedule = object(), object()
+
+    class Scheduler:
+        def __init__(self):
+            self.tp_worker = NS(model_runner=NS(forward_stream=forward))
+            self.schedule_stream = schedule
+            self.pp_group = object()
+            if legacy:
+                self.enable_overlap = overlap
+
+        def on_idle(self):
+            pass
+
+    module = NS(Scheduler=Scheduler, SchedulerRequestReceiver=type("Receiver", (), {}))
+    assert patches.SchedulerIdleLimitPatch().patch_idle_hook(module)
+    Scheduler()
+    assert index.forward_stream is (forward if overlap or pp > 1 else schedule)
+
+
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "deepseek_v32"])
 @pytest.mark.parametrize("hooks,priority,uses_native", [(True, False, False), (False, False, True), (True, True, True)])
 def test_dsa_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, model_type, hooks, priority, uses_native):

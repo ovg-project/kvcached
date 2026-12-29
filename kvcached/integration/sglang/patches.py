@@ -19,6 +19,7 @@ import weakref
 from abc import ABCMeta
 from contextvars import ContextVar
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -74,6 +75,9 @@ from kvcached.utils import (
     get_kvcached_logger,
     get_page_size_for_block,
 )
+
+if TYPE_CHECKING:
+    from kvcached.integration.sglang.interfaces import CompanionHooks
 
 BYTES_PER_GB = 1024**3
 _CAPACITY_QUERY_FAILED = -(1 << 63)
@@ -1491,7 +1495,7 @@ def _reject_foreign_paged_allocator(platform: Any) -> None:
         return
     if allocator_cls is None:
         return
-    from kvcached.integration.sglang.native_allocator import NativeBackedPagedAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import NativeBackedPagedAllocatorMixin
 
     if isinstance(allocator_cls, type) and issubclass(
             allocator_cls, NativeBackedPagedAllocatorMixin):
@@ -2980,6 +2984,7 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                     envelope_layout: bool = False,
                     enable_gdn_replayssm_spec: bool = False,
                     enable_linear_replayssm_spec: bool = False,
+                    enable_linear_lossless_verify: bool = False,
                     replayssm_request_ring: bool = False,
                     allocate_intermediate_ssm: bool = True,
                 ) -> None:
@@ -2994,6 +2999,10 @@ class ElasticMambaPoolPatch(VersionAwarePatch, BasePatch):
                         raise NotImplementedError(
                             "ElasticMambaPool uses the kvcached mamba state "
                             "layout and does not support SGLang envelope_layout."
+                        )
+                    if enable_linear_lossless_verify:
+                        raise NotImplementedError(
+                            "ElasticMambaPool does not support SGLang lossless GDN verification buffers."
                         )
                     # SGLang 0.5.16 passes enable_gdn_replayssm_spec and
                     # 0.5.17 renamed it to enable_linear_replayssm_spec.  The
@@ -4508,7 +4517,7 @@ class DeepSeekV4SWAAllocatorPatch(VersionAwarePatch, BasePatch):
         # SGLang 1.0.0 builds paged sub-allocators from the platform hook
         # before this name. kvcached's platform swaps in a hook that serves
         # the sub-pools it covers and leaves every other one to this name.
-        native_platform = sys.modules.get("kvcached.integration.sglang.native_platform")
+        native_platform = sys.modules.get("kvcached.integration.sglang.native.platform")
         if native_platform is not None:
             native_platform.hide_paged_allocator_hook(swa_allocator_mod)
         self._mark_as_patched(swa_allocator_mod, marker)
@@ -5259,14 +5268,15 @@ class _PrefixCacheShrinkReclaimer:
         excess = manager.shrink_excess_pages()
         while excess > 0:
             before = evictable()
-            if before <= 0:
+            tokens = self._reclaim_tokens(excess, tokens_per_page)
+            if before <= 0 or tokens <= 0:
                 return
             owns_group = _can_own_free_group(allocator)
             if owns_group:
                 # Free each pool's victims once, then recheck the quota.
                 allocator.free_group_begin()
             try:
-                _evict_shrink_tokens(cache, excess * tokens_per_page, swa=self.swa)
+                _evict_shrink_tokens(cache, tokens, swa=self.swa)
             finally:
                 if owns_group:
                     allocator.free_group_end()
@@ -5276,19 +5286,28 @@ class _PrefixCacheShrinkReclaimer:
                 return
             excess = manager.shrink_excess_pages()
 
+    def _reclaim_tokens(self, excess: int, tokens_per_page: int) -> int:
+        return excess * tokens_per_page
 
-class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
-    def __init__(self, scheduler: Any, index: Any) -> None:
-        super().__init__(scheduler, index.leases.manager)
-        self.index = index
+
+class _CompanionShrinkReclaimer(_PrefixCacheShrinkReclaimer):
+    """Vote for prefix eviction while a companion backing's pool shrinks.
+
+    A companion has no radix IDs of its own; freeing primary page IDs
+    retires its references.
+    """
+
+    def __init__(self, scheduler: Any, companion: "CompanionHooks") -> None:
+        super().__init__(scheduler, companion.manager)
+        self.companion = companion
         self._previous_refs: dict[int, int] = {}
         self._previous_excess = 0
         self._previous_step = 0
 
     def shrink_tokens(self) -> int:
-        leases = self.index.leases
         excess = self.manager.shrink_excess_pages()
-        if not excess or not leases.refs:
+        refs, max_pages_per_run, packed = self.companion.shrink_geometry() if excess else ({}, 1, 1)
+        if not refs:
             self._previous_refs.clear()
             return 0
         _, evictable, tokens_per_page = self._cache()
@@ -5299,11 +5318,9 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         # The first victim could empty the sparsest tile. If a vote only
         # removed references, grow the next step toward the tiles actually
         # touched. A free, new placement, or changed excess starts a new probe.
-        refs, max_pages_per_run = self.index.storage.shrink_geometry(leases)
         min_owners = min(refs.values())
         step = min_owners
         previous = self._previous_refs
-        packed = -(-leases.physical_page_bytes // leases.native_page_bytes)
         if self._previous_excess == excess and previous.keys() == refs.keys():
             touched = [count for tile, count in refs.items() if count < previous[tile]]
             if touched and all(count <= previous[tile] for tile, count in refs.items()):
@@ -5318,6 +5335,10 @@ class _QsaIndexShrinkReclaimer(_PrefixCacheShrinkReclaimer):
         min_ids = -(-excess * min_owners // max_pages_per_run)
         # The adaptive probe only observed the previous victims' density.
         return min(available, max(min_ids, min(packed, step)) * tokens_per_page)
+
+    def _reclaim_tokens(self, excess: int, tokens_per_page: int) -> int:
+        # An excess companion page holds many IDs; size the step by them.
+        return self.shrink_tokens()
 
 
 class _QsaMambaShrinkReclaimer(_PrefixCacheShrinkReclaimer):
@@ -5396,6 +5417,16 @@ def _token_kv_managers(allocator: Any, *, component: Optional[str] = None) -> Li
     return managers
 
 
+def _token_companion(allocator: Any) -> Optional["CompanionHooks"]:
+    """The companion bound to the main token pool's manager, if any."""
+    index = getattr(allocator, "_pipeline_index", None)
+    if index is not None:
+        return index
+    managers = _token_kv_managers(allocator)
+    backing = getattr(managers[0], "_block_backing", None) if managers else None
+    return backing if callable(getattr(backing, "shrink_geometry", None)) else None
+
+
 def _register_shrink_reclaimers(scheduler: Any) -> List[_PrefixCacheShrinkReclaimer]:
     """Let the scheduler's token KV pools evict its prefix cache to shrink.
 
@@ -5440,12 +5471,18 @@ def _register_shrink_reclaimers(scheduler: Any) -> List[_PrefixCacheShrinkReclai
                     if register_owner is not None:
                         register_owner(reclaimer.count_pages, reclaimer.evict_pages)
                 reclaimers.append(reclaimer)
-            # The pipeline QSA index has no independent radix IDs. When only
-            # it exceeds its target, vote for full-prefix eviction on the same
-            # ranks. Paired full-block frees retire its last tile references.
-            index = getattr(getattr(scheduler, "token_to_kv_pool_allocator", None), "_pipeline_index", None)
-            if lockstep and index is not None:
-                reclaimers.append(_QsaIndexShrinkReclaimer(scheduler, index))
+            # A companion (QSA's index, DSA's index-K) has no radix IDs of its
+            # own. When only it exceeds its target, evict full prefixes; their
+            # freed IDs retire its references.
+            allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
+            companion = _token_companion(allocator)
+            if companion is not None:
+                reclaimer = _CompanionShrinkReclaimer(scheduler, companion)
+                register = getattr(companion.manager, "_register_shrink_reclaimer", None)
+                if not lockstep and register is not None:
+                    register(reclaimer.reclaim)
+                reclaimers.append(reclaimer)
+            if lockstep and getattr(allocator, "_pipeline_index", None) is not None:
                 if scheduler._kvcached_shrink_hicache is None:
                     state = _qsa_tree_state_manager(scheduler.tree_cache)
                     if state is not None:
@@ -5815,7 +5852,7 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                             sum_pipeline_counts, sched_self)
                     # Under TP or PP only pools the ranks reclaim in lockstep
                     # may shrink; others keep the native cap on growth.
-                    shrinkable = (managed if ranks == 1 else
+                    shrinkable = ([*managed, *(reclaimer.manager for reclaimer in reclaimers)] if ranks == 1 else
                                   [reclaimer.manager for reclaimer in reclaimers
                                    # HiCache victim agreement covers only the full component.
                                    if not (reclaimer.swa and sched_self._kvcached_shrink_hicache is not None)]
@@ -5833,10 +5870,15 @@ class SchedulerIdleLimitPatch(VersionAwarePatch, BasePatch):
                     if index is not None:
                         from kvcached.priority_reclaim import PriorityReclaimGroup
 
+                        overlap = getattr(sched_self, "enable_overlap", None)
+                        if overlap is None:
+                            from sglang.srt.runtime_context import get_schedule
+
+                            overlap = get_schedule().launches_before_result
                         index.forward_stream = (sched_self.tp_worker.model_runner.forward_stream
-                                                if sched_self.enable_overlap or pipeline
+                                                if overlap or pipeline
                                                 else sched_self.schedule_stream)
-                        members = (*token_managers, index.leases.manager)
+                        members = (*token_managers, index.manager)
                         passive = tuple(pool for pool in sched_self._kvcached_control_managers if pool not in members)
                         PriorityReclaimGroup(members, report_only=ranks > 1, passive=passive)
                     elif len(managed) > 1 and (

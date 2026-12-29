@@ -521,7 +521,7 @@ def _raise_not_implemented(self):
 
 
 def _native_allocator_cls():
-    from kvcached.integration.sglang.native_allocator import (
+    from kvcached.integration.sglang.native.allocator import (
         build_native_paged_allocator_cls,
     )
 

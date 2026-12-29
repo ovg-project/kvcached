@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <atomic>
+#include <exception>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <vector>
@@ -64,12 +65,14 @@ static inline generic_ptr_t alloc_virtual_mem(const torch::stable::Device &dev,
     CHECK_GPU(gpu_vmm::address_reserve(
         reinterpret_cast<void **>(&vaddr), size, alignment_2mb,
         reinterpret_cast<void *>(kStartAddr + offset)));
-  } else {
+  } else if (dev.is_cpu()) {
     vaddr = mmap(reinterpret_cast<void *>(kStartAddr + offset), size,
                  PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    ASSERT(vaddr != MAP_FAILED, "mmap failed.");
+    if (vaddr == MAP_FAILED)
+      throw std::runtime_error("mmap failed");
+  } else {
+    throw std::invalid_argument("Unsupported KV tensor device");
   }
-  // LOGE("Allocated virtual memory at %p", vaddr);
   return vaddr;
 }
 
@@ -92,40 +95,75 @@ FTensor::FTensor(const std::string &name, size_t size,
     : name_(name), vaddr_(nullptr), size_(size),
       page_size_(page_size > 0 ? page_size : kPageSize), dtype_(dtype),
       dev_(dev), zero_page_(zero_page) {
+  if (!zero_page_ || !size_ || !page_size_ || size_ % page_size_ != 0)
+    throw std::invalid_argument("Invalid KV tensor reservation or zero page");
   vaddr_ = alloc_virtual_mem(dev_, size_);
-  init_with_zero_();
+}
 
-  auto num_elems = static_cast<int64_t>(size / element_size(dtype_));
+// The allocator owns the reservation before the first map. This lets it
+// retry a failed rollback at shutdown, including a partially built layer.
+void FTensor::initialize_() {
+  for (; mapped_bytes_ < size_; mapped_bytes_ += page_size_) {
+    try {
+      if (!map_(zero_page_.get(), mapped_bytes_))
+        throw std::runtime_error("initial zero page map returned false");
+    } catch (const StateConsistencyError &) {
+      // GPUPage::map could not undo its own mapping after access failed.
+      mapped_bytes_ += page_size_;
+      throw;
+    }
+  }
+
+  const auto num_elems = static_cast<int64_t>(size_ / element_size(dtype_));
   std::vector<int64_t> sizes = {num_elems};
   std::vector<int64_t> strides = {1};
-  tensor_ = torch::stable::from_blob(reinterpret_cast<void *>(vaddr_), sizes,
-                                     strides, dev_, dtype_);
+  tensor_ = torch::stable::from_blob(vaddr_, sizes, strides, dev_, dtype_);
+}
+
+bool FTensor::release_virtual_mem_(bool teardown) noexcept {
+  if (!vaddr_)
+    return true;
+  if (dev_.is_cpu()) {
+    if (munmap(vaddr_, size_) == 0) {
+      vaddr_ = nullptr;
+      return true;
+    }
+    LOGGER(ERROR, "munmap during FTensor cleanup failed");
+    return false;
+  }
+
+  bool unmapped = true;
+  if (mapped_bytes_ != 0) {
+    auto status = gpu_vmm::mem_unmap(vaddr_, mapped_bytes_);
+    if (gpu_vmm::is_success(status)) {
+      mapped_bytes_ = 0;
+      for (auto &entry : mapping_)
+        entry.second->record_unmap();
+    } else {
+      LOGGER(ERROR, "mem_unmap during FTensor cleanup failed: %s",
+             gpu_vmm::error_string(status));
+      if (!teardown)
+        return false;
+      unmapped = false;
+    }
+  }
+  // Failed transaction pages may no longer have an entry in mapping_.
+  if (unmapped) {
+    for (auto &page : failed_pages_)
+      page->record_unmap();
+  }
+  auto status = gpu_vmm::address_free(vaddr_, size_);
+  if (!gpu_vmm::is_success(status)) {
+    LOGGER(ERROR, "address_free during FTensor cleanup failed: %s",
+           gpu_vmm::error_string(status));
+    return false;
+  }
+  vaddr_ = nullptr;
+  return unmapped;
 }
 
 FTensor::~FTensor() {
-  if (vaddr_) {
-    if (dev_.is_cuda()) {
-      // Tolerate stale VMM mappings during teardown: log, do not abort.
-      auto res = gpu_vmm::mem_unmap(vaddr_, size_);
-      if (!gpu_vmm::is_success(res)) {
-        LOGGER(ERROR, "mem_unmap during FTensor cleanup failed: %s",
-               gpu_vmm::error_string(res));
-      }
-      if (gpu_vmm::is_success(res)) {
-        for (auto &entry : mapping_)
-          entry.second->record_unmap();
-        for (auto &page : failed_pages_)
-          page->record_unmap();
-      }
-      res = gpu_vmm::address_free(vaddr_, size_);
-      if (!gpu_vmm::is_success(res)) {
-        LOGGER(ERROR, "address_free during FTensor cleanup failed: %s",
-               gpu_vmm::error_string(res));
-      }
-    } else if (dev_.is_cpu()) {
-      ASSERT(munmap(vaddr_, size_) == 0, "munmap failed.");
-    }
-  }
+  release_virtual_mem_(/*teardown=*/true);
   if (dev_.is_cuda()) {
     try {
       std::vector<Page *> pages;
@@ -434,24 +472,6 @@ bool FTensor::set_access_(generic_ptr_t addr, size_t size) {
       gpu_vmm::make_device_rw_access_desc(resolve_device_index(dev_));
   CHECK_GPU(gpu_vmm::set_access(addr, size, &access_desc, 1));
   return true;
-}
-
-bool FTensor::init_with_zero_() {
-  // The driver aligns the reservation. Compound pages start at multiples
-  // of page_size_ relative to that base.
-  assert(size_ % page_size_ == 0);
-
-  bool succ = true;
-  for (size_t offset = 0; offset < size_; offset += page_size_) {
-    if (!map_(zero_page_.get(), offset, /* set_access = */ true)) {
-      succ = false;
-      break;
-    }
-  }
-  // if (succ)
-  //   set_access_(vaddr_, size_);
-
-  return succ;
 }
 
 } // namespace kvcached

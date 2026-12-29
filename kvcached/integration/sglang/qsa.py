@@ -5,7 +5,6 @@
 import functools
 import itertools
 import math
-import weakref
 from bisect import bisect_right
 from typing import Any, Iterable
 
@@ -13,7 +12,8 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from kvcached.integration.patch_base import enable_kvcached
-from kvcached.integration.sglang.dsv4_backing import SWABacking, plan_reserve_recovery
+from kvcached.integration.sglang.dsv4_backing import SWABacking
+from kvcached.integration.sglang.native.companion import LeaseCompanion
 from kvcached.utils import PAGE_SIZE, KVCachedConfigError, get_page_size_for_block
 
 _group_ids = itertools.count(30_000)
@@ -112,19 +112,19 @@ class _QSAStorage:
                                       ((tile + 1) * self.tile_bytes - 1) // self.physical + 1)}
 
 
-class QSAIndexBacking:
+class QSAIndexBacking(LeaseCompanion):
+    """QSA's compressed index as a companion of the full KV manager.
+
+    Each full page ID owns ``tiles_per_page`` compressed tiles.
+    """
+
     def __init__(self, pool, shape, dtype, device, page_size, num_pages):
         from kvcached.integration.sglang import interfaces as kvi
 
         self.layers = shape[0]
         self.pages_per_layer = num_pages
-        self.full_manager = weakref.proxy(pool.full_kv_pool.kvcached_allocator)
-        self.failed_prefill: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
-        self.failed_decode: tuple[int, ...] = ()
-        self._decode_attempt: tuple[int, ...] | None = None
+        self._init_companion(pool.full_kv_pool.kvcached_allocator)
         self._pp_decode_pages: list[int] = []
-        self.forward_stream = None
-        self.posted_bytes = 0
         native_bytes = (page_size // pool.qsa_compress_ratio * pool.qsa_index_kv_heads
                         * pool.qsa_index_head_dim * dtype.itemsize)
         if shape[1] * dtype.itemsize != num_pages * native_bytes:
@@ -148,6 +148,22 @@ class QSAIndexBacking:
                                  permanent_pages=frozenset(pins), padding_slots=storage.tiles_per_page)
         self._zero(pins)
 
+    @property
+    def tiles_per_page(self) -> int:
+        return self.storage.tiles_per_page
+
+    @property
+    def device(self):
+        return self.flat.device
+
+    def shrink_geometry(self) -> tuple[dict[int, int], int, int]:
+        leases = self.leases
+        units = -(-leases.physical_page_bytes // leases.native_page_bytes)
+        if not leases.refs:
+            return {}, self.storage.max_pages_per_run, units
+        owners, max_pages_per_run = self.storage.shrink_geometry(leases)
+        return owners, max_pages_per_run, units
+
     def _zero(self, pages: set[int]) -> None:
         if pages:
             # Reading or filling the entire virtual tensor would touch unmapped pages.
@@ -167,46 +183,6 @@ class QSAIndexBacking:
         if any(i <= 0 or i >= self.pages_per_layer for i in ids):
             raise KVCachedConfigError("Full KV page ID exceeds the QSA index")
         return self.storage.tiles(ids)
-
-    def acquire(self, ids: Iterable[int], *, placement: list[int] | None = None) -> bool:
-        from kvcached.integration.sglang.patches import _SGLANG_BATCH_ALLOCATION, _SGLANG_DEMAND
-
-        ids = tuple(ids)
-        pages = self._pages(ids)
-        reqs = getattr(_SGLANG_BATCH_ALLOCATION, "requests", ())
-        missing = self.leases.missing_physical_pages(pages) if pages else set()
-        if missing:
-            self.leases.manager.invalidate_physical_capacity()
-        if pages and not self.leases.acquire(pages):
-            if not self._recover(missing, []) or not self.leases.acquire(pages):
-                if getattr(_SGLANG_DEMAND, "open", False):
-                    attempt = tuple(placement) if placement is not None else ids
-                    if reqs:
-                        self.failed_prefill = (tuple(map(id, reqs)), attempt)
-                    elif self._decode_attempt is not None:
-                        self._decode_attempt = attempt
-                return False
-        if reqs:
-            self.failed_prefill = ((), ())
-        elif self._decode_attempt is not None:
-            self._decode_attempt = ()
-        self._zero(missing)
-        return True
-
-    def idle_bytes(self) -> int:
-        return self.leases.manager.page_allocator.get_num_reserved_pages() * self.leases.physical_page_bytes
-
-    def reserve_decode(self, count: int, *, packed: bool) -> bool:
-        # Only remember a final rejected reservation. A retry inside alloc()
-        # can recover, and the scheduler can try smaller batches after a miss.
-        self._decode_attempt = ()
-        try:
-            ok = self.full_manager.try_to_reserve(count, packed=packed)
-            if not ok and not self.failed_decode:
-                self.failed_decode = self._decode_attempt or ()
-            return ok
-        finally:
-            self._decode_attempt = None
 
     def reserve_pipeline_decode(self, count: int) -> bool:
         """Hold concrete full pages and their index tiles until all stages vote."""
@@ -230,122 +206,6 @@ class QSAIndexBacking:
             self.fence_unpublished_writes()
             self.full_manager.free(self._pp_decode_pages)
             self._pp_decode_pages.clear()
-
-    def fence_unpublished_writes(self) -> None:
-        if self.flat.device.type == "cuda":
-            stream = torch.cuda.current_stream(self.flat.device)
-            stream.synchronize()
-            if self.forward_stream is not None and self.forward_stream != stream:
-                self.forward_stream.synchronize()
-
-    def _plan(self, missing: set[int], full_ids: list[int] | None, count: int = 0):
-        full = self.full_manager
-        index = self.leases.manager
-        full_quote = full.exact_recovery_quote(full_ids or [])
-        if full_ids is None and full_quote is not None:
-            # Ordinary full allocation consumes arbitrary full reserves first.
-            wanted = full.demand_pages(count, include_reserves=False)
-            idle = full_quote[1]
-            full_quote = (max(0, wanted - len(idle)) * full._memory_limit_page_bundle_bytes(), idle[wanted:], 0)
-        return plan_reserve_recovery(((full, full_quote), (index, index.exact_recovery_quote(sorted(missing)))),
-                                     index.page_allocator.get_avail_physical_bytes())
-
-    def _recover(self, missing: set[int], full_ids: list[int] | None, count: int = 0) -> bool:
-        if not (self.idle_bytes() or self.full_manager.page_allocator.get_num_reserved_pages()):
-            return False
-        plan = self._plan(missing, full_ids, count)
-        if not plan:
-            return False
-        for manager, idle in plan:
-            manager.trim_selected_reserves(idle)
-        self.full_manager.invalidate_physical_capacity()
-        self.leases.manager.invalidate_physical_capacity()
-        return True
-
-    def recover_full(self, count: int, ids: list[int] | None) -> bool:
-        missing = self.leases.missing_physical_pages(self._pages(ids)) if ids else set()
-        return self._recover(missing, ids, count)
-
-    def can_acquire(self, ids: Iterable[int]) -> bool:
-        full_ids = list(ids)
-        missing = self.leases.missing_physical_pages(self._pages(full_ids))
-        return self._plan(missing, full_ids) is not None
-
-    def release(self, ids: Iterable[int]) -> None:
-        self.leases.release(self._pages(ids))
-
-    def clear(self) -> None:
-        self.leases.release(set(self.leases.live))
-        self.leases.manager.trim()
-        self.failed_prefill = ((), ())
-        self.failed_decode = ()
-
-    def available_size(self) -> int:
-        idle = self.full_manager.page_allocator.get_num_reserved_pages()
-        reclaimable = idle * self.full_manager._memory_limit_page_bundle_bytes()
-        return min(self.pages_per_layer - 1 - len(self.leases.live) // self.storage.tiles_per_page,
-                   self.leases.available_pages(reclaimable) // self.storage.tiles_per_page)
-
-    def _placement_quote(self, ids: tuple[int, ...], full_idle: int, index_idle: int, fresh_full: bool):
-        full = self.full_manager
-        index = self.leases.manager
-        missing = self.leases.missing_physical_pages(self._pages(ids))
-        full_quote = full.exact_recovery_quote(list(ids))
-        index_quote = index.exact_recovery_quote(sorted(missing))
-        full_cost = None
-        maps = 0
-        if full_quote is not None:
-            maps = full_quote[0]
-            full_cost = maps - min(full_idle, len(full_quote[1])) * full._memory_limit_page_bundle_bytes()
-        index_cost = (len(missing) - index_idle) * self.leases.physical_page_bytes
-        if index_quote is not None:
-            maps += index_quote[0]
-            index_cost = index_quote[0] - len(index_quote[1]) * self.leases.physical_page_bytes
-        else:
-            maps += len(missing) * self.leases.physical_page_bytes
-        deficit = max(0, -index.page_allocator.get_avail_physical_bytes()) if maps or fresh_full else 0
-        return full_cost, index_cost, deficit
-
-    def _demand_bytes(self, need: int, ids: tuple[int, ...] = ()) -> int:
-        full = self.full_manager
-        fresh = max(0, need - len(full.reserved_blocks))
-        tiles = self.leases.physical_demand(fresh * self.storage.tiles_per_page)
-        full_pages = full.demand_pages(need, include_reserves=False)
-        idle = max(0, full.page_allocator.get_num_reserved_pages() - getattr(full, "_priority_reserve_debt", 0))
-        index_idle = self.leases.manager.page_allocator.get_num_reserved_pages()
-        full_cost = (full_pages - idle) * full._memory_limit_page_bundle_bytes()
-        index_cost = (tiles - index_idle) * self.leases.physical_page_bytes
-        deficit = 0
-        if ids:
-            exact_full, exact_index, deficit = self._placement_quote(ids, idle, index_idle, full_pages > idle)
-            # Decode can take a rolled-back full ID without mapping all its
-            # index tiles. Price those tiles even if full placement has changed.
-            if exact_full is not None:
-                full_cost = max(full_cost, exact_full)
-            index_cost = max(index_cost, exact_index)
-        return max(0, full_cost + index_cost + deficit)
-
-    def post_demand(self, need: int, *, allocated: int = 0, failed=None, prefill_need: int = 0) -> None:
-        from kvcached.vmm_ops import set_kv_demand
-
-        full = self.full_manager
-        total = self._demand_bytes(need)
-        if failed is not None:
-            owners, placement = self.failed_prefill
-            ids = placement if owners == tuple(map(id, failed.requests)) else ()
-            # The adder's forecast includes the inputs it selected, even if
-            # those inputs subsequently failed to acquire their index tiles.
-            blocks = max(prefill_need, allocated + failed.requested)
-            total = max(total, self._demand_bytes(blocks, ids))
-        if self.failed_decode:
-            # Decode is a fallback after a rolled-back prefill. Either can be
-            # retried next, so publish the larger of their physical shortfalls.
-            total = max(total, self._demand_bytes(allocated + len(self.failed_decode), self.failed_decode))
-        self.failed_prefill = ((), ())
-        self.failed_decode = ()
-        if total != self.posted_bytes:
-            set_kv_demand(total, full.group_id)
-            self.posted_bytes = total
 
 
 class _CompressedAllocation(TorchFunctionMode):
