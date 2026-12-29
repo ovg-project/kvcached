@@ -24,15 +24,14 @@ def supports_qsa() -> bool:
 
 def dsv4_mtp_settings(tp_size: int, pp_size: int) -> tuple[int, int] | None:
     """Only the fixed, single-branch MTP head in the target checkpoint."""
-    if (tp_size, pp_size) != (2, 1):
+    if tp_size <= 1 or pp_size != 1:
         return None
 
-    from packaging.version import Version
-
-    from kvcached.integration.version_utils import VersionManager
+    from kvcached.integration.sglang import SGLANG_1X_RANGE
+    from kvcached.integration.version_utils import VersionManager, VersionRange
 
     version = VersionManager.get_instance().detect_version("sglang")
-    if not version or Version(version).public not in ("1.0.0", "1.0.1"):
+    if not version or not VersionRange(SGLANG_1X_RANGE).contains(version):
         return None
 
     from sglang.srt.runtime_context import get_memory, get_model, get_parallel, get_spec
