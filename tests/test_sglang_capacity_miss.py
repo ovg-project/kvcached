@@ -41,6 +41,7 @@ from kvcached.integration.sglang.patches import (
     _sglang_batch_allocation_zone,
     _sglang_budget_round,
 )
+from kvcached.integration.version_utils import VersionManager
 from kvcached.utils import KVCachePoolExhausted
 
 MAMBA_PING_PONG = "Not enough space for mamba ping pong idx"
@@ -299,19 +300,38 @@ def test_token_allocator_miss_is_none_outside_and_typed_inside_the_window(
 
 
 @pytest.mark.parametrize("clear", [False, True], ids=["initial", "cleared"])
-def test_token_allocator_supports_idle_mamba_page_diagnostics(cpu_tensors, clear):
-    """SGLang 0.5.15 idle Mamba diagnostics must not read None page lists."""
+@pytest.mark.parametrize("version", ["0.5.15", "0.5.16", "0.5.20", "1.0.0"])
+def test_token_allocator_supports_idle_mamba_page_diagnostics(
+        monkeypatch, cpu_tensors, clear, version):
+    """Keep the legacy workaround out of versions with a native None guard."""
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda _: version)
     allocator, manager = _token_allocator(manager_size=8)
     if clear:
         assert allocator.alloc(2).tolist() == [1, 2]
         allocator.clear()
 
-    free_full_pages = set(
-        allocator.free_pages.tolist() + allocator.release_pages.tolist()
-    )
-    assert free_full_pages == set()
+    if version == "0.5.15":
+        assert allocator.free_pages.tolist() == []
+        assert allocator.release_pages.tolist() == []
+    else:
+        assert allocator.free_pages is None
+        assert allocator.release_pages is None
     assert allocator.available_size() == manager.available_size() == 8
     assert allocator.alloc(2).tolist() == [1, 2]
+
+
+def test_legacy_token_allocator_diagnostics_use_cpu_tensors(monkeypatch):
+    """A CUDA runtime device must not require CUDA for empty diagnostics."""
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda _: "0.5.15")
+    alloc_mod = _make_allocator_module()
+    assert ElasticAllocatorPatch().inject_elastic_allocator(alloc_mod)
+    allocator = alloc_mod.ElasticTokenToKVPoolAllocator(
+        8, torch.int64, "cuda:0", types.SimpleNamespace(kvcached_allocator=FakeManager(8)))
+
+    assert allocator.free_pages.device.type == "cpu"
+    assert allocator.release_pages.device.type == "cpu"
+    assert allocator.free_pages.dtype == allocator.release_pages.dtype == torch.int64
+    assert allocator.free_pages.numel() == allocator.release_pages.numel() == 0
 
 
 def test_window_journals_token_blocks_and_returns_them(cpu_tensors):
