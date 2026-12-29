@@ -302,6 +302,9 @@ def test_qsa_index_uses_decode_stream(monkeypatch, legacy, overlap, pp):
 def test_dsa_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, model_type, hooks, priority, uses_native):
     import torch
 
+    # SGLang before 1.0: TP needs the coordinated allocator.
+    monkeypatch.setattr("kvcached.integration.sglang.native.dsa.native_dsa_enabled", lambda: False)
+
     from kvcached.integration import sglang
     from kvcached.integration.sglang import dsa_pool
     from kvcached.integration.sglang.scheduler import rank_coordination
@@ -346,6 +349,7 @@ def test_dsa_tp_builder_uses_profiler_backing_decision(runtime, monkeypatch, mod
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "deepseek_v32"])
 @pytest.mark.parametrize("native_fallback", [False, True])
 def test_dsa_hooks_bind_mla_and_index_on_each_rank(runtime, monkeypatch, model_type, native_fallback):
+    monkeypatch.setattr("kvcached.integration.sglang.native.dsa.native_dsa_enabled", lambda: False)
     monkeypatch.setitem(sys.modules, "torch", NS(version=NS(hip=None)))
     from kvcached.integration import sglang
     from kvcached.integration.sglang import dsa_pool

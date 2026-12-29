@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Companion storage bound to a kvcached manager's block IDs.
 
-QSA's compressed index is addressed by the IDs of the full KV manager it is
-bound to (``KVCacheManager.bind_block_backing``).
+QSA's compressed index and DSA's index-K cache are addressed by the IDs of
+the manager they are bound to (``KVCacheManager.bind_block_backing``).
 """
 
 from __future__ import annotations
 
 import weakref
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from kvcached.integration.sglang.dsv4_backing import SWABacking, plan_reserve_recovery
@@ -92,15 +92,24 @@ class LeaseCompanion:
         self._zero(missing)
         return True
 
+    def _page_bundle_bytes(self) -> int:
+        # One index page ID maps a physical page in every layer of the index
+        # manager: DSA allocates index-K per layer, QSA packs its layers.
+        return self.leases.manager._memory_limit_page_bundle_bytes()
+
     def idle_bytes(self) -> int:
-        return self.leases.manager.page_allocator.get_num_reserved_pages() * self.leases.physical_page_bytes
+        return self.leases.manager.page_allocator.get_num_reserved_pages() * self._page_bundle_bytes()
 
     def reserve_decode(self, count: int, *, packed: bool) -> bool:
+        return self.record_decode(lambda: self.full_manager.try_to_reserve(count, packed=packed))
+
+    def record_decode(self, supply: Callable[[], bool]) -> bool:
+        """Run a decode page supply; on a miss, keep its placement for ``post_demand``."""
         # Only remember a final rejected reservation. A retry inside alloc()
         # can recover, and the scheduler can try smaller batches after a miss.
         self._decode_attempt = ()
         try:
-            ok = self.full_manager.try_to_reserve(count, packed=packed)
+            ok = supply()
             if not ok and not self.failed_decode:
                 self.failed_decode = self._decode_attempt or ()
             return ok
@@ -160,7 +169,9 @@ class LeaseCompanion:
 
     def available_size(self) -> int:
         idle = self.full_manager.page_allocator.get_num_reserved_pages()
-        reclaimable = idle * self.full_manager._memory_limit_page_bundle_bytes()
+        # The leases count one layer's bytes.
+        reclaimable = (idle * self.full_manager._memory_limit_page_bundle_bytes()
+                       * self.leases.physical_page_bytes // self._page_bundle_bytes())
         return min(self.pages_per_layer - 1 - len(self.leases.live) // self.tiles_per_page,
                    self.leases.available_pages(reclaimable) // self.tiles_per_page)
 
@@ -175,12 +186,13 @@ class LeaseCompanion:
         if full_quote is not None:
             maps = full_quote[0]
             full_cost = maps - min(full_idle, len(full_quote[1])) * full._memory_limit_page_bundle_bytes()
-        index_cost = (len(missing) - index_idle) * self.leases.physical_page_bytes
+        bundle = self._page_bundle_bytes()
+        index_cost = (len(missing) - index_idle) * bundle
         if index_quote is not None:
             maps += index_quote[0]
-            index_cost = index_quote[0] - len(index_quote[1]) * self.leases.physical_page_bytes
+            index_cost = index_quote[0] - len(index_quote[1]) * bundle
         else:
-            maps += len(missing) * self.leases.physical_page_bytes
+            maps += len(missing) * bundle
         deficit = max(0, -index.page_allocator.get_avail_physical_bytes()) if maps or fresh_full else 0
         return full_cost, index_cost, deficit
 
@@ -192,7 +204,7 @@ class LeaseCompanion:
         idle = max(0, full.page_allocator.get_num_reserved_pages() - getattr(full, "_priority_reserve_debt", 0))
         index_idle = self.leases.manager.page_allocator.get_num_reserved_pages()
         full_cost = (full_pages - idle) * full._memory_limit_page_bundle_bytes()
-        index_cost = (tiles - index_idle) * self.leases.physical_page_bytes
+        index_cost = (tiles - index_idle) * self._page_bundle_bytes()
         deficit = 0
         if ids:
             exact_full, exact_index, deficit = self._placement_quote(ids, idle, index_idle, full_pages > idle)
