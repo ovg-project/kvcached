@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -341,6 +342,15 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
     bool unified_pool, size_t page_size, bool per_layer) {
   std::lock_guard<std::mutex> lock(mtx_);
 
+  const torch::stable::Device requested(dev_str);
+  if (requested.type() != dev_.type() ||
+      (requested.index() >= 0 && requested.index() != dev_.index())) {
+    throw std::invalid_argument("KV tensor device does not match the pool");
+  }
+  if (!num_layers_ && zero_page_)
+    throw StateConsistencyError(
+        "KV initialization rollback failed; shut down the pool");
+
   const auto resolved_page_size = page_size == 0 ? page_size_ : page_size;
   if (resolved_page_size == 0 || resolved_page_size % (2 * 1024 * 1024) != 0) {
     throw std::invalid_argument(
@@ -356,31 +366,38 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
   if (num_layers_ > 0 && contiguous_layout_ != contiguous) {
     throw std::logic_error("Cannot change the layout of an allocated KV group");
   }
-  contiguous_layout_ = contiguous;
-  page_size_ = resolved_page_size;
-
-  assert(num_layers_ == 0 || num_layers_ == num_layers);
-  if (num_layers <= 0 || num_kv_buffers <= 0) {
+  if (num_layers <= 0 || num_kv_buffers <= 0 || !size) {
     throw std::invalid_argument(
-        "num_layers and num_kv_buffers must both be positive");
+        "size, num_layers and num_kv_buffers must be positive");
   }
-  num_layers_ = num_layers;
-  num_kv_buffers_ = num_kv_buffers;
-  unified_pool_ = unified_pool;
-  // Ensure size is aligned to page size.
+  // A failed reservation must not change the defaults for the next attempt.
   size_t aligned_size = size;
-  if (size % page_size_ != 0) {
-    aligned_size = ((size + page_size_ - 1) / page_size_) * page_size_;
+  if (size % resolved_page_size != 0) {
+    const auto padding = resolved_page_size - size % resolved_page_size;
+    if (size > std::numeric_limits<size_t>::max() - padding)
+      throw std::overflow_error("KV tensor alignment overflow");
+    aligned_size += padding;
     LOGGER(WARNING, "Size %zu is not aligned to page size %zu, aligning to %zu",
-           size, page_size_, aligned_size);
+           size, resolved_page_size, aligned_size);
   }
-  kv_tensor_size_per_layer_ = aligned_size;
-  physical_bytes_per_offset_ = checked_transaction_bytes(
-      checked_transaction_bytes(page_size_, static_cast<size_t>(num_layers)),
+  // A repeat of the same reservation must not replace a live tensor or
+  // deduct a second zero page from the physical budget.
+  if (num_layers_) {
+    if (num_layers != num_layers_ || num_kv_buffers != num_kv_buffers_ ||
+        unified_pool != unified_pool_ ||
+        aligned_size != kv_tensor_size_per_layer_ || kv_dtype_ != dtype)
+      throw std::logic_error("Cannot change an allocated KV group's geometry");
+    if (contiguous_layout_)
+      return {contiguous_kv_tensor_->get_tensor()};
+    return create_kv_tensors_per_layer_(kv_prefix, aligned_size, dtype,
+                                        page_size_, num_layers);
+  }
+  const auto bytes_per_offset = checked_transaction_bytes(
+      checked_transaction_bytes(resolved_page_size,
+                                static_cast<size_t>(num_layers)),
       static_cast<size_t>(num_kv_buffers));
 
-  const size_t zero_bytes =
-      contiguous_layout_ ? physical_bytes_per_offset_ : page_size_;
+  const size_t zero_bytes = contiguous ? bytes_per_offset : resolved_page_size;
   auto allocate = [&] {
     zero_page_ = make_shared_page(dev_, ZERO_PAGE_ID, zero_bytes);
   };
@@ -391,16 +408,57 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
         allocate);
   else
     allocate();
-  if (contiguous_layout_) {
-    // We can use the aligned size directly for contiguous layout too because
-    // both compound_page_size and aligned_size are already/will be multiplied
-    // by num_layers.
-    return create_kv_tensors_contiguous_(aligned_size, dtype, dev_str,
-                                         num_layers, zero_bytes);
-  } else {
-    return create_kv_tensors_per_layer_(kv_prefix, aligned_size, dtype, dev_str,
-                                        num_layers);
+
+  // The calibration lease covers the budget reservation and zero-page
+  // allocation. Mapping that handle at multiple addresses needs no lease.
+  std::vector<torch::stable::Tensor> tensors;
+  try {
+    if (contiguous)
+      tensors = create_kv_tensors_contiguous_(aligned_size, dtype, dev_str,
+                                              num_layers, zero_bytes);
+    else
+      tensors = create_kv_tensors_per_layer_(kv_prefix, aligned_size, dtype,
+                                             resolved_page_size, num_layers);
+  } catch (...) {
+    // Do not destroy the only record of a live reservation on a rollback
+    // failure. Leave the group unpublished and retain it until shutdown.
+    bool clean =
+        !contiguous_kv_tensor_ || contiguous_kv_tensor_->release_virtual_mem_();
+    for (auto &entry : ftensors_) {
+      if (entry.second && !entry.second->release_virtual_mem_())
+        clean = false;
+    }
+    if (!clean)
+      std::throw_with_nested(
+          StateConsistencyError("state_inconsistency: KV initialization "
+                                "rollback failed; shut down the pool"));
+    ftensors_.clear();
+    contiguous_kv_tensor_.reset();
+    zero_page_->release();
+    zero_page_.reset();
+    // A peer may have sampled the budget since allocation. Re-sample after
+    // clean rollback instead of crediting a stale reservation twice.
+    if (budget_) {
+      try {
+        budget_->recalibrate([this] { return sample_budget_capacity_(); },
+                             /*wait=*/true);
+      } catch (const std::exception &error) {
+        LOGGER(WARNING, "KV budget refresh after rollback failed: %s",
+               error.what());
+      }
+    }
+    throw;
   }
+  // num_layers_ is the readiness flag checked by the scheduler and map path.
+  page_size_ = resolved_page_size;
+  contiguous_layout_ = contiguous;
+  physical_bytes_per_offset_ = bytes_per_offset;
+  kv_tensor_size_per_layer_ = aligned_size;
+  num_kv_buffers_ = num_kv_buffers;
+  unified_pool_ = unified_pool;
+  kv_dtype_ = dtype;
+  num_layers_ = num_layers;
+  return tensors;
 }
 
 GpuBudget::Headroom FTensorAllocator::sample_budget_capacity_() {
@@ -1254,11 +1312,11 @@ std::string FTensorAllocator::get_anon_tensor_name_() {
 std::vector<torch::stable::Tensor>
 FTensorAllocator::create_kv_tensors_per_layer_(
     std::string_view prefix, size_t size, torch::headeronly::ScalarType dtype,
-    const std::string &dev_str, int64_t num_layers) {
+    size_t page_size, int64_t num_layers) {
   std::vector<torch::stable::Tensor> ftensors;
   for (int64_t i = 0; i < num_layers; i++) {
     auto name = std::string(prefix) + std::to_string(i);
-    auto tensor = create_ftensor_(size, dtype, dev_str, name);
+    auto tensor = create_ftensor_(size, dtype, page_size, name);
     ftensors.push_back(tensor);
   }
   return ftensors;
@@ -1270,13 +1328,14 @@ FTensorAllocator::create_kv_tensors_contiguous_(
     const std::string &dev_str, int64_t num_layers, size_t compound_page_size) {
   // In contiguous layout, Python passes per-layer size, and we multiply by
   // num_layers to get total size
-  size_t total_kv_size = size * num_layers;
+  size_t total_kv_size = checked_transaction_bytes(size, num_layers);
 
   // Create the single contiguous KV tensor (contains K and V for all layers)
   auto contiguous_name = std::string(kv_prefix) + "contiguous";
   contiguous_kv_tensor_ =
       std::make_unique<FTensor>(contiguous_name, total_kv_size, dtype, dev_,
                                 zero_page_, compound_page_size);
+  contiguous_kv_tensor_->initialize_();
 
   // Get the contiguous tensor
   auto contiguous_tensor = contiguous_kv_tensor_->get_tensor();
@@ -1284,22 +1343,24 @@ FTensorAllocator::create_kv_tensors_contiguous_(
 }
 
 /** this function is not thread-safe */
-torch::stable::Tensor FTensorAllocator::create_ftensor_(
-    size_t size, torch::headeronly::ScalarType dtype,
-    const std::string &dev_str, std::string name) {
+torch::stable::Tensor
+FTensorAllocator::create_ftensor_(size_t size,
+                                  torch::headeronly::ScalarType dtype,
+                                  size_t page_size, std::string name) {
   if (name.empty())
     name = get_anon_tensor_name_();
 
   if (ftensors_.find(name) != ftensors_.end()) {
     auto tensor = ftensors_[name].get()->get_tensor();
     assert(static_cast<size_t>(tensor.numel()) * tensor.element_size() == size);
-    assert(tensor.device() == torch::stable::Device(dev_str));
+    assert(tensor.device() == dev_);
     return tensor;
   }
 
   // Create a new FTensor
-  ftensors_[name] = std::make_unique<FTensor>(name, size, dtype, dev_,
-                                              zero_page_, page_size_);
+  ftensors_[name] =
+      std::make_unique<FTensor>(name, size, dtype, dev_, zero_page_, page_size);
+  ftensors_[name]->initialize_();
   return ftensors_[name]->get_tensor();
 }
 
