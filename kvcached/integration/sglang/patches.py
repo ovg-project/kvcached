@@ -1491,7 +1491,7 @@ def _reject_foreign_paged_allocator(platform: Any) -> None:
         return
     if allocator_cls is None:
         return
-    from kvcached.integration.sglang.native_allocator import NativeBackedPagedAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import NativeBackedPagedAllocatorMixin
 
     if isinstance(allocator_cls, type) and issubclass(
             allocator_cls, NativeBackedPagedAllocatorMixin):
@@ -4492,7 +4492,7 @@ class DeepSeekV4SWAAllocatorPatch(VersionAwarePatch, BasePatch):
         # SGLang 1.0.0 builds paged sub-allocators from the platform hook
         # before this name. kvcached's platform swaps in a hook that serves
         # the sub-pools it covers and leaves every other one to this name.
-        native_platform = sys.modules.get("kvcached.integration.sglang.native_platform")
+        native_platform = sys.modules.get("kvcached.integration.sglang.native.platform")
         if native_platform is not None:
             native_platform.hide_paged_allocator_hook(swa_allocator_mod)
         self._mark_as_patched(swa_allocator_mod, marker)

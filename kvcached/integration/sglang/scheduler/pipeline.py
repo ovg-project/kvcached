@@ -146,7 +146,7 @@ def pipeline_capacity_blocker() -> str | None:
 
 def _pipeline_capacity_blocker(scheduler) -> str | None:
     """First reason this rank cannot take the capacity global rank 0 decides."""
-    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 
     # The native allocator falls back to the elastic one for any pool it does
     # not cover, so its presence covers the pool layout too.
@@ -159,7 +159,7 @@ def _pipeline_capacity_blocker(scheduler) -> str | None:
 def _serves_native_allocator() -> bool:
     # SGLang loads the platform module when it resolves kvcached's platform.
     # Without it, import nothing: native startup stays untouched.
-    native_platform = sys.modules.get("kvcached.integration.sglang.native_platform")
+    native_platform = sys.modules.get("kvcached.integration.sglang.native.platform")
     return native_platform is not None and native_platform.serves_native_allocator()
 
 
@@ -195,7 +195,7 @@ def select_pipeline_capacity(scheduler) -> bool:
 
 
 def _start_native_pipeline(scheduler) -> None:
-    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 
     from .pipeline_capacity import activate, prepare
 

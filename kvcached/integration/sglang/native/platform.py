@@ -71,7 +71,7 @@ def native_paged_allocator_cls() -> type:
     import sglang.srt.mem_cache.allocator as allocator_mod
     from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
-    from kvcached.integration.sglang.native_allocator import (
+    from kvcached.integration.sglang.native.allocator import (
         NativeBackedPagedAllocatorMixin,
         build_native_paged_allocator_cls,
         native_backing_eligible,
@@ -101,7 +101,7 @@ def native_paged_allocator_cls() -> type:
 
     mixin: type = NativeBackedPagedAllocatorMixin
     if pipeline:
-        from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+        from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 
         mixin = PipelineNativeAllocatorMixin
     return build_native_paged_allocator_cls(PagedTokenToKVPoolAllocator, fallback, eligible, mixin)
@@ -135,7 +135,7 @@ def _swa_native_allocator_cls(module: Any) -> type:
     """
     from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
-    from kvcached.integration.sglang.native_allocator import (
+    from kvcached.integration.sglang.native.allocator import (
         build_native_paged_allocator_cls,
         swa_sub_pool_eligible,
     )
@@ -189,7 +189,7 @@ def _wrap_swa_decode_gate(module: Any) -> None:
 
     @functools.wraps(inner)
     def check_decode_capacity(self: Any, *args: Any, **kwargs: Any) -> bool:
-        from kvcached.integration.sglang import native_allocator
+        from kvcached.integration.sglang.native import allocator as native_allocator
 
         children = native_allocator.swa_native_children(self)
         if not children:

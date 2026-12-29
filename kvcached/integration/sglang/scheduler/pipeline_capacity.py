@@ -26,7 +26,7 @@ from kvcached.integration.sglang.scheduler.admission import admission_module, ru
 from kvcached.utils import get_kvcached_logger
 
 if TYPE_CHECKING:
-    from kvcached.integration.sglang.native_allocator import (
+    from kvcached.integration.sglang.native.allocator import (
         PipelineMambaSlotsMixin,
         PipelineNativeAllocatorMixin,
     )
@@ -278,7 +278,7 @@ class PipelineCapacity:
         """
         CLIP_MAX_NEW_TOKENS = admission_module().CLIP_MAX_NEW_TOKENS
 
-        from kvcached.integration.sglang.native_allocator import mamba_copy_spare
+        from kvcached.integration.sglang.native.allocator import mamba_copy_spare
         from kvcached.integration.sglang.patches import _sglang_request_need_tokens
 
         scheduler, page = self.scheduler, self.page_size
@@ -325,7 +325,7 @@ class PipelineCapacity:
 
 def _slot_allocator(scheduler: Any) -> Optional["PipelineMambaSlotsMixin"]:
     """SGLang's slot allocator for the Mamba slots, if kvcached backs them."""
-    from kvcached.integration.sglang.native_allocator import build_pipeline_mamba_slots
+    from kvcached.integration.sglang.native.allocator import build_pipeline_mamba_slots
 
     table = getattr(scheduler, "req_to_token_pool", None)
     elastic: Any = getattr(table, "mamba_allocator", None)

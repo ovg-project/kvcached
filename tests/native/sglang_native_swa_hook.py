@@ -22,7 +22,8 @@ import kvcached.integration.sglang.autopatch  # noqa: F401
 assert "sglang.srt.mem_cache.allocator.swa" not in sys.modules
 import sglang.srt.platforms as platforms  # noqa: E402
 
-from kvcached.integration.sglang import native_platform, patches, rank_groups  # noqa: E402
+from kvcached.integration.sglang import patches, rank_groups  # noqa: E402
+from kvcached.integration.sglang.native import platform as native_platform  # noqa: E402
 
 # The platform SGLang resolves when the plugin activates on a GPU host.
 platforms._current_platform = native_platform.KVCachedCudaPlatform()
@@ -36,7 +37,8 @@ from sglang.srt.mem_cache.allocator import swa  # noqa: E402
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator  # noqa: E402
 from sglang.srt.mem_cache.swa_memory_pool import BaseSWAKVPool  # noqa: E402
 
-from kvcached.integration.sglang import dsv4_backing, dsv4_pools, native_allocator  # noqa: E402
+from kvcached.integration.sglang import dsv4_backing, dsv4_pools  # noqa: E402
+from kvcached.integration.sglang.native import allocator as native_allocator  # noqa: E402
 
 Pool: Any = type("Pool", (BaseSWAKVPool,), {"register_mapping": lambda self, mapping: None})
 Pool.__abstractmethods__ = frozenset()  # Built without the pool's storage.
