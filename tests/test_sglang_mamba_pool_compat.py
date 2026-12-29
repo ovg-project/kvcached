@@ -283,6 +283,20 @@ def test_ctor_accepts_0517_and_0520_kwargs(elastic_mamba_pool_cls):
     assert pool.available_size() == 0
 
 
+def test_ctor_accepts_disabled_lossless_verify(elastic_mamba_pool_cls):
+    pool = elastic_mamba_pool_cls(
+        **_mamba_pool_kwargs(enable_linear_lossless_verify=False)
+    )
+    assert pool.available_size() == 0
+
+
+def test_ctor_rejects_unallocated_lossless_buffers(elastic_mamba_pool_cls):
+    with pytest.raises(NotImplementedError, match="lossless GDN"):
+        elastic_mamba_pool_cls(
+            **_mamba_pool_kwargs(enable_linear_lossless_verify=True)
+        )
+
+
 def test_small_mamba_pool_backs_null_slot_with_a_whole_page(
         elastic_mamba_pool_cls, monkeypatch):
     """Two 3 MiB slots need one 12 MiB backing page, not zero pages."""
