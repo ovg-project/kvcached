@@ -272,7 +272,7 @@ def test_qsa_index_uses_decode_stream(monkeypatch, legacy, overlap, pp):
     if not legacy:
         context.get_schedule = lambda: NS(launches_before_result=overlap)
     monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context)
-    index = NS(leases=NS(manager=object()))
+    index = NS(manager=object())
     manager = NS(_block_backing=index)
     monkeypatch.setattr(patches, "_token_kv_managers", lambda allocator: [manager])
     monkeypatch.setattr(patches, "_sglang_lockstep_shrink_groups", lambda scheduler: [])
