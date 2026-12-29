@@ -85,7 +85,6 @@ public:
   static FTensorAllocator *find_allocator(int64_t group_id);
   static void shutdown();
   static FTensorAllocator *global_allocator(int64_t group_id = 0);
-  void destroy();
   BudgetSnapshot physical_budget_state();
   std::optional<BudgetSnapshot> startup_physical_budget_state();
   int64_t available_physical_bytes();
@@ -175,11 +174,19 @@ private:
   reject_if_map_overlaps_locked_(const std::vector<offset_t> &offsets) const;
 
   // GPU VMM util functions.
+  [[nodiscard]] gpu_vmm::PoolDeviceGuard bind_pool_device_() const {
+    return gpu_vmm::PoolDeviceGuard(is_accelerator_device(dev_) ? dev_.index()
+                                                                : -1);
+  }
   void init_gpu_();
 
   // Multiton: one allocator per group_id.
-  static std::unordered_map<int64_t, std::unique_ptr<FTensorAllocator>>
-      g_allocators_;
+  struct Registry {
+    std::unordered_map<int64_t, std::unique_ptr<FTensorAllocator>> groups;
+    void clear();
+    ~Registry() noexcept;
+  };
+  static Registry g_registry_;
   static std::mutex g_allocator_mutex_;
   // Device and layout from init(), used to create new group allocators.
   static torch::stable::Device g_device_;

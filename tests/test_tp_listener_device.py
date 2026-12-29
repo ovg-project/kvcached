@@ -56,9 +56,11 @@ def _fresh_interfaces(monkeypatch, name):
     return importlib.import_module(name)
 
 
-def test_listener_device_binding(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", ["cuda", "npu"])
+def test_listener_device_binding(monkeypatch, tmp_path, backend):
     torch = _mock_torch(monkeypatch)
-    set_device = torch.cuda.set_device
+    torch.version = SimpleNamespace(cuda="12.0" if backend == "cuda" else None, hip=None)
+    set_device = getattr(torch, backend).set_device
     monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())
 
     import kvcached.tp_ipc_util as tp_ipc_util
@@ -155,6 +157,23 @@ def test_worker_listener_uses_explicit_device(monkeypatch, integration, device):
     interfaces.init_kvcached(**kwargs)
 
     listener.assert_called_once_with(2, 1, device_index=3)
+
+
+def test_vllm_worker_promotion_keeps_initial_npu(monkeypatch):
+    torch = _mock_torch(monkeypatch)
+    torch.version = SimpleNamespace(cuda=None, hip=None)
+    torch.npu.current_device.return_value = 0
+    native = mock.MagicMock()
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", native)
+    api = _fresh_interfaces(monkeypatch, "kvcached.integration.vllm.interfaces")
+    listener = mock.Mock()
+    monkeypatch.setattr(api, "start_worker_listener_thread", listener)
+
+    api.init_kvcached(device="npu")
+    assert native.init_kvcached.call_args.args[0] == "npu:0"
+    torch.npu.current_device.return_value = 1
+    api.init_kvcached(is_worker=True, device="npu:1")
+    listener.assert_called_once_with(0, 0, device_index=0)
 
 
 def test_vllm_reinit_listener_uses_initialized_device(monkeypatch):
