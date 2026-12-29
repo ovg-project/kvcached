@@ -1582,6 +1582,20 @@ class SGLangLegacyVirtualKVCapacityPatch(_SGLangVirtualKVCapacityPatchBase):
         return runner.handle_max_mamba_cache(capacity_gib)
 
 
+class _ElasticAllocatorCPUCopy:
+    """Delegate decode retraction to the pool, as SGLang's concrete allocators do."""
+
+    _kvcache: Any
+
+    # Forward only the arguments supplied by this SGLang version. Older pools
+    # take mamba_indices but do not accept req_pool_index.
+    def get_cpu_copy(self, indices, *args, **kwargs):
+        return self._kvcache.get_cpu_copy(indices, *args, **kwargs)
+
+    def load_cpu_copy(self, kv_cache_cpu, indices, *args, **kwargs):
+        return self._kvcache.load_cpu_copy(kv_cache_cpu, indices, *args, **kwargs)
+
+
 class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
     """Inject ElasticTokenToKVPoolAllocator into SGLang's allocator module"""
 
@@ -1628,6 +1642,7 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
             native_token_allocator = getattr(alloc_mod, "TokenToKVPoolAllocator", None)
 
             class ElasticTokenToKVPoolAllocator(
+                _ElasticAllocatorCPUCopy,
                 BaseTokenToKVPoolAllocator,  # type: ignore[misc, valid-type]
                 metaclass=_ElasticAllocatorMeta,
             ):
@@ -1779,6 +1794,7 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                 from sglang.srt.utils import get_num_new_pages
 
             class ElasticPagedTokenToKVPoolAllocator(
+                _ElasticAllocatorCPUCopy,
                 BaseTokenToKVPoolAllocator,  # type: ignore[misc, valid-type]
                 metaclass=_ElasticAllocatorMeta,
             ):
