@@ -788,6 +788,11 @@ class FakeScheduler:
         return self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=None, running_batch=running_batch)
 
+    def pause_generation(self, recv_req):
+        if recv_req.mode == "retract":
+            # release_req evicts the shortfall for the remaining requests.
+            self.token_to_kv_pool_allocator.evict_to_free_tokens(self.tree_cache, 4)
+
     def update_running_batch(self, batch):
         # scheduler.py:4101-4185: the decode gate, then retraction when it
         # says no.
@@ -1978,6 +1983,23 @@ def test_decode_gate_evicts_the_same_amount_on_every_rank(monkeypatch, cpu_tenso
     assert gloo.rounds == [[[2], [16]], [0, 1]]
     # The rank that could reserve keeps its pages for the next gate.
     assert ranks[0].token_manager.reserved == [1, 2, 3, 4]
+
+
+def test_retract_pause_evicts_the_same_shortfall_across_ranks(monkeypatch, cpu_tensors):
+    gloo = FakeGloo(2)
+    _install_queue_groups(monkeypatch, gloo, world_size=2)
+    ranks = [Pipeline(monkeypatch, rows=4, mamba_slots=None, tokens=n) for n in (16, 2)]
+
+    def pause(mode):
+        request = types.SimpleNamespace(mode=mode)
+        _run_ranks([functools.partial(rank.scheduler.pause_generation, request) for rank in ranks])
+
+    pause("in_place")
+    assert not gloo.rounds
+    pause("retract")
+    assert [rank.token_allocator.evict_shortfalls for rank in ranks] == [[2], [2]]
+    assert gloo.rounds == [[[2], [16]]]
+    assert [rank.token_allocator.available_size() for rank in ranks] == [16, 2]
 
 
 class FakeSWAComposite:

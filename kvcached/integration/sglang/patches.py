@@ -4968,7 +4968,7 @@ class SchedulerSharedBudgetPatch(VersionAwarePatch, BasePatch):
     target_class = "Scheduler"
     patch_name = "scheduler_shared_budget"
     round_methods = ("get_next_batch_to_run", "get_new_batch_prefill",
-                     "update_running_batch")
+                     "update_running_batch", "pause_generation")
 
     def apply(self, sched_mod: types.ModuleType) -> bool:
         if not self.initialize_version_info():
@@ -4994,11 +4994,25 @@ class SchedulerSharedBudgetPatch(VersionAwarePatch, BasePatch):
             if self._is_already_patched(original, marker):
                 wrapped += 1
                 continue
-            patched = self._wrap_in_budget_round(original)
+            patched = (self._wrap_pause_generation(original) if name == "pause_generation"
+                       else self._wrap_in_budget_round(original))
             self._mark_as_patched(patched, marker)
             setattr(Scheduler, name, patched)
             wrapped += 1
         return wrapped > 0
+
+    @staticmethod
+    def _wrap_pause_generation(original: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(original)
+        def _patched(self, recv_req):
+            if not enable_kvcached() or recv_req.mode != "retract":
+                return original(self, recv_req)
+            # release_req evicts against available_size() outside the scheduling
+            # loop. Agree on that count without posting a new admission demand.
+            with _sglang_budget_round(self):
+                return original(self, recv_req)
+
+        return _patched
 
     @staticmethod
     def _wrap_in_budget_round(original: Callable[..., Any]) -> Callable[..., Any]:
