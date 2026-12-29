@@ -195,11 +195,18 @@ public:
   }
 };
 }}
+bool is_accelerator_device(const torch::stable::Device& device) {
+  return device.is_cuda();
+}
 size_t kPageSize = 2 * 1024 * 1024;
 class FTensorAllocator {
 public:
   static std::mutex g_allocator_mutex_;
-  static std::unordered_map<int64_t, std::unique_ptr<FTensorAllocator>> g_allocators_;
+  struct Registry {
+    std::unordered_map<int64_t, std::unique_ptr<FTensorAllocator>> groups;
+    void clear() { groups.clear(); }
+  };
+  static Registry g_registry_;
   static torch::stable::Device g_device_;
   static bool g_contiguous_layout_;
   static std::string g_instance_name_;
@@ -223,7 +230,7 @@ public:
   }
 };
 std::mutex FTensorAllocator::g_allocator_mutex_;
-std::unordered_map<int64_t, std::unique_ptr<FTensorAllocator>> FTensorAllocator::g_allocators_;
+FTensorAllocator::Registry FTensorAllocator::g_registry_;
 torch::stable::Device FTensorAllocator::g_device_("cpu");
 bool FTensorAllocator::g_contiguous_layout_ = false;
 std::string FTensorAllocator::g_instance_name_;
@@ -288,7 +295,7 @@ int main(int argc, char** argv) {
     std::cout << "pages=" << pages << " device=" << gpu_vmm::device
               << " queried=" << gpu_vmm::queried
               << " selections=" << gpu_vmm::selections
-              << " groups=" << FTensorAllocator::g_allocators_.size() << std::endl;
+              << " groups=" << FTensorAllocator::g_registry_.groups.size() << std::endl;
   };
   if (mode == "thread") {
     std::thread worker(query);

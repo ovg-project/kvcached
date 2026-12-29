@@ -43,6 +43,7 @@ class _FakeServerSocket:
 @pytest.mark.parametrize("command", ["map_to_kv_tensors", "unmap_from_kv_tensors"])
 def test_worker_reports_vmm_boolean_failures(monkeypatch, command):
     torch: Any = types.ModuleType("torch")
+    torch.version = types.SimpleNamespace(cuda="12.0", hip=None)
     torch.cuda = types.SimpleNamespace(
         is_available=lambda: False,
         synchronize=lambda: None,
@@ -105,6 +106,7 @@ def test_worker_reports_vmm_boolean_failures(monkeypatch, command):
 )
 def test_worker_executes_unmap_transaction_phases(monkeypatch, command, expected_status, combined):
     torch: Any = types.ModuleType("torch")
+    torch.version = types.SimpleNamespace(cuda="12.0", hip=None)
     torch.cuda = types.SimpleNamespace(
         is_available=lambda: False,
         synchronize=lambda: None,

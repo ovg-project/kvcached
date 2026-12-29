@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -143,7 +144,11 @@ void validate_physical_capacity(int dev_idx, size_t required_bytes,
   size_t free_bytes = 0;
   size_t total_bytes = 0;
   {
+#if defined(KVCACHED_USE_ASCEND)
+    const gpu_vmm::PoolDeviceGuard device_guard(dev_idx);
+#else
     const ScopedDeviceGuard device_guard(dev_idx);
+#endif
     const auto status =
         device_mem_info(dev_idx, &free_bytes, &total_bytes, driver_free);
     if (!gpu_vmm::is_success(status)) {
@@ -186,8 +191,7 @@ size_t checked_transaction_bytes(size_t bytes_per_offset, size_t offset_count) {
 // Global configurable page size
 size_t kPageSize = 2 * 1024 * 1024; // Default 2MB
 
-std::unordered_map<int64_t, std::unique_ptr<FTensorAllocator>>
-    FTensorAllocator::g_allocators_;
+FTensorAllocator::Registry FTensorAllocator::g_registry_;
 std::mutex FTensorAllocator::g_allocator_mutex_;
 torch::stable::Device FTensorAllocator::g_device_(torch::headeronly::kCPU);
 bool FTensorAllocator::g_contiguous_layout_ = false;
@@ -203,9 +207,8 @@ make_shared_page(const torch::stable::Device &dev, page_id_t page_id,
     return gpu_vmm::current_device();
   };
 
-  // is_cuda() returns true for both NVIDIA (CUDA) and AMD (HIP/ROCm) devices,
-  // because PyTorch's ROCm build masquerades HIP devices as CUDA.
-  if (dev.is_cuda()) {
+  // Use the accelerator selected when building this extension.
+  if (is_accelerator_device(dev)) {
     return std::make_shared<GPUPage>(page_id, resolve_device_index(dev),
                                      page_size);
   } else if (dev.is_cpu()) {
@@ -229,14 +232,34 @@ FTensorAllocator::FTensorAllocator(const torch::stable::Device &device,
     : dev_(device), page_size_(kPageSize), num_layers_(0), num_kv_buffers_(2),
       contiguous_layout_(contiguous_layout), unified_pool_(false),
       kv_tensor_size_per_layer_(0), physical_bytes_per_offset_(0) {
-  if (dev_.is_cuda()) {
+  if (is_accelerator_device(dev_)) {
     init_gpu_();
   }
 }
 
-FTensorAllocator::~FTensorAllocator() { destroy(); }
+void FTensorAllocator::Registry::clear() {
+  if (groups.empty())
+    return;
+  // All groups share one device. If binding it fails, leave every group
+  // intact so the caller can retry shutdown or reinitialization.
+  const auto device = groups.begin()->second->bind_pool_device_();
+  groups.clear();
+}
 
-void FTensorAllocator::destroy() {
+FTensorAllocator::Registry::~Registry() noexcept {
+  try {
+    clear();
+  } catch (const std::exception &error) {
+    // At static teardown the runtime may already be gone. Do not unmap on
+    // an unknown device or refund live handles. Leave them to process exit.
+    std::fprintf(stderr, "kvcached: skipping final pool cleanup: %s\n",
+                 error.what());
+    for (auto &entry : groups)
+      entry.second.release();
+  }
+}
+
+FTensorAllocator::~FTensorAllocator() {
   std::lock_guard<std::mutex> lock(mtx_);
   std::optional<BudgetMutation> mutation;
   try {
@@ -269,9 +292,9 @@ void FTensorAllocator::init(const std::string &dev_str, size_t page_size,
                             bool contiguous_layout,
                             const std::string &instance_name) {
   std::lock_guard<std::mutex> lock(g_allocator_mutex_);
-  if (!g_allocators_.empty()) {
+  if (!g_registry_.groups.empty()) {
     LOGGER(ERROR, "FTensorAllocator has been initialized. Re-initializing...");
-    g_allocators_.clear();
+    g_registry_.clear();
   }
 
   // Set global page size if provided (0 means use default)
@@ -289,8 +312,8 @@ void FTensorAllocator::init(const std::string &dev_str, size_t page_size,
   }
 
   torch::stable::Device device(dev_str);
-  if (device.is_cuda() && device.index() < 0) {
-    device = torch::stable::Device("cuda:" +
+  if (is_accelerator_device(device) && device.index() < 0) {
+    device = torch::stable::Device(dev_str + ":" +
                                    std::to_string(gpu_vmm::current_device()));
   }
   g_device_ = device;
@@ -300,40 +323,47 @@ void FTensorAllocator::init(const std::string &dev_str, size_t page_size,
                      : explicit_name && *explicit_name
                          ? std::string(explicit_name)
                          : "kvcached_native_" + std::to_string(getpid());
-  g_allocators_[0] =
+  g_registry_.groups[0] =
       std::make_unique<FTensorAllocator>(device, contiguous_layout);
 }
 
 int FTensorAllocator::device_index() {
   std::lock_guard<std::mutex> lock(g_allocator_mutex_);
-  return g_allocators_.empty() || !g_device_.is_cuda() ? -1 : g_device_.index();
+  return g_registry_.groups.empty() || !is_accelerator_device(g_device_)
+             ? -1
+             : g_device_.index();
 }
 
 FTensorAllocator *FTensorAllocator::find_allocator(int64_t group_id) {
   std::lock_guard<std::mutex> lock(g_allocator_mutex_);
-  auto it = g_allocators_.find(group_id);
-  return it == g_allocators_.end() ? nullptr : it->second.get();
+  const auto &groups = g_registry_.groups;
+  auto it = groups.find(group_id);
+  return it == groups.end() ? nullptr : it->second.get();
 }
 
 FTensorAllocator *FTensorAllocator::global_allocator(int64_t group_id) {
   std::lock_guard<std::mutex> lock(g_allocator_mutex_);
-  auto it = g_allocators_.find(group_id);
-  if (it == g_allocators_.end()) {
+  auto &groups = g_registry_.groups;
+  auto it = groups.find(group_id);
+  if (it == groups.end()) {
     // Lazily create a new allocator for this group,
     // using the device/layout from init().
-    assert(!g_allocators_.empty() &&
-           "FTensorAllocator::init() must be called first");
-    g_allocators_[group_id] =
+#if defined(KVCACHED_USE_ASCEND)
+    const gpu_vmm::PoolDeviceGuard device(
+        is_accelerator_device(g_device_) ? g_device_.index() : -1);
+#endif
+    assert(!groups.empty() && "FTensorAllocator::init() must be called first");
+    groups[group_id] =
         std::make_unique<FTensorAllocator>(g_device_, g_contiguous_layout_);
-    g_allocators_[group_id]->group_id_ = group_id;
-    return g_allocators_[group_id].get();
+    groups[group_id]->group_id_ = group_id;
+    return groups[group_id].get();
   }
   return it->second.get();
 }
 
 void FTensorAllocator::shutdown() {
   std::lock_guard<std::mutex> lock(g_allocator_mutex_);
-  g_allocators_.clear();
+  g_registry_.clear();
 }
 
 std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
@@ -350,6 +380,7 @@ std::vector<torch::stable::Tensor> FTensorAllocator::create_kv_tensors(
   if (!num_layers_ && zero_page_)
     throw StateConsistencyError(
         "KV initialization rollback failed; shut down the pool");
+  const auto device = bind_pool_device_();
 
   const auto resolved_page_size = page_size == 0 ? page_size_ : page_size;
   if (resolved_page_size == 0 || resolved_page_size % (2 * 1024 * 1024) != 0) {
@@ -480,7 +511,7 @@ GpuBudget::Headroom FTensorAllocator::sample_budget_capacity_() {
 }
 
 void FTensorAllocator::ensure_budget_locked_() {
-  if (budget_ || !dev_.is_cuda())
+  if (budget_ || !is_accelerator_device(dev_))
     return;
   auto budget = GpuBudget::connect(
       physical_gpu_lock_path(resolve_device_index(dev_)) + ".budget-v2",
@@ -641,6 +672,7 @@ std::pair<bool, std::vector<offset_t>>
 FTensorAllocator::map_to_kv_tensors_with_result(
     const std::vector<offset_t> &offsets, bool bounded) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   if (num_layers_ == 0) {
     LOGGER(ERROR, "try to map to KV tensors when KV tensors are not created");
     return {false, {}};
@@ -770,7 +802,7 @@ void FTensorAllocator::reserve_targets_(
       }
       required_bytes += ftensor->page_size_;
     }
-    if (dev_.is_cuda() && required_bytes != 0) {
+    if (is_accelerator_device(dev_) && required_bytes != 0) {
       ensure_budget_locked_();
       BudgetSnapshot state;
       auto record_admission = [&] {
@@ -912,6 +944,7 @@ std::pair<bool, PhysicalGrowthOperationStats>
 FTensorAllocator::prepare_map_to_kv_tensors(
     const std::string &transaction_id, const std::vector<offset_t> &offsets) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   PhysicalGrowthOperationStats stats;
   std::vector<offset_t> unique_offsets;
   std::unordered_set<offset_t> seen;
@@ -961,6 +994,7 @@ FTensorAllocator::prepare_map_to_kv_tensors(
 std::pair<bool, PhysicalGrowthOperationStats>
 FTensorAllocator::commit_prepared_map(const std::string &transaction_id) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   PhysicalGrowthOperationStats stats;
   const auto found = prepared_map_transactions_.find(transaction_id);
   if (found == prepared_map_transactions_.end()) {
@@ -989,6 +1023,7 @@ FTensorAllocator::commit_prepared_map(const std::string &transaction_id) {
 
 bool FTensorAllocator::abort_prepared_map(const std::string &transaction_id) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   const auto found = prepared_map_transactions_.find(transaction_id);
   if (found == prepared_map_transactions_.end()) {
     return false;
@@ -1053,6 +1088,7 @@ bool FTensorAllocator::has_prepared_map(
 bool FTensorAllocator::unmap_from_kv_tensors(
     const std::vector<offset_t> &offsets) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   if (num_layers_ == 0) {
     LOGGER(ERROR,
            "try to unmap from KV tensors when KV tensors are not created");
@@ -1078,6 +1114,7 @@ bool FTensorAllocator::unmap_from_kv_tensors(
 bool FTensorAllocator::prepare_unmap_from_kv_tensors(
     const std::vector<offset_t> &offsets, const std::string &transaction_id) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   if (transaction_id.empty()) {
     throw std::invalid_argument("unmap transaction id must not be empty");
   }
@@ -1111,6 +1148,7 @@ bool FTensorAllocator::prepare_unmap_from_kv_tensors(
 bool FTensorAllocator::commit_unmap_from_kv_tensors(
     const std::string &transaction_id) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   if (transaction_id.empty()) {
     throw std::invalid_argument("unmap transaction id must not be empty");
   }
@@ -1142,6 +1180,7 @@ bool FTensorAllocator::commit_unmap_from_kv_tensors(
 bool FTensorAllocator::abort_unmap_from_kv_tensors(
     const std::string &transaction_id) {
   std::unique_lock<std::mutex> lock(mtx_);
+  const auto device = bind_pool_device_();
   if (transaction_id.empty()) {
     throw std::invalid_argument("unmap transaction id must not be empty");
   }
