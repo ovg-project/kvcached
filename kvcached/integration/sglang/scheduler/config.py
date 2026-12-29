@@ -22,7 +22,36 @@ def supports_qsa() -> bool:
     )
 
 
-def rank_coordination_fallback_reason() -> str | None:
+def dsv4_mtp_settings(tp_size: int, pp_size: int) -> tuple[int, int] | None:
+    """Only the fixed, single-branch MTP head in the target checkpoint."""
+    if (tp_size, pp_size) != (2, 1):
+        return None
+
+    from packaging.version import Version
+
+    from kvcached.integration.version_utils import VersionManager
+
+    version = VersionManager.get_instance().detect_version("sglang")
+    if not version or Version(version).public not in ("1.0.0", "1.0.1"):
+        return None
+
+    from sglang.srt.runtime_context import get_memory, get_model, get_parallel, get_spec
+
+    parallel, spec, model = get_parallel(), get_spec(), get_model()
+    if (parallel.tp_size != tp_size or parallel.pp_size != pp_size or parallel.dp_size != 1
+            or get_memory().enable_hierarchical_cache
+            or spec.speculative_algorithm != "EAGLE" or spec.speculative_eagle_topk != 1
+            or spec.speculative_adaptive or spec.enable_multi_layer_eagle
+            or not model.model_path or spec.speculative_draft_model_path != model.model_path
+            or spec.speculative_draft_model_revision != model.revision):
+        return None
+    steps, tokens = spec.speculative_num_steps, spec.speculative_num_draft_tokens
+    if not steps or not tokens:
+        return None
+    return steps, tokens
+
+
+def rank_coordination_fallback_reason(*, dsv4_topology: tuple[int, int] | None = None) -> str | None:
     """First setting that requires native multi-rank backing, checked before allocation."""
     from sglang.srt.runtime_context import (
         get_device,
@@ -50,7 +79,7 @@ def rank_coordination_fallback_reason() -> str | None:
     if parallel.attn_cp_size != 1 or parallel.dcp_size != 1 or parallel.enable_prefill_cp:
         return "context parallelism is enabled"
     algorithm = get_spec().speculative_algorithm
-    if algorithm is not None:
+    if algorithm is not None and (dsv4_topology is None or dsv4_mtp_settings(*dsv4_topology) is None):
         return f"speculative decoding is enabled ({algorithm})"
     if get_disagg().disaggregation_mode != "null":
         return "disaggregated serving is enabled"
