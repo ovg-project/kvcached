@@ -254,6 +254,28 @@ def test_unpadded_page_keeps_kernel_block_stride(interfaces, monkeypatch):
     assert views[0].stride(0) == kernel_block_elements
 
 
+@pytest.mark.parametrize("shape, attention_type", [
+    (FLASH_ATTN_SHAPE, "MHA"),
+    (FLASH_INFER_SHAPE, "MHA"),
+    ((4, BLOCK_SIZE, 8), "MLA"),
+])
+def test_contiguous_unpadded_kernel_split_fails_before_allocation(
+    interfaces, monkeypatch, shape, attention_type
+):
+    """Split kernel blocks must be rejected before building misindexed KV views."""
+    monkeypatch.setattr(interfaces, "_contiguous_layout", True)
+
+    def unexpected_allocation(*args, **kwargs):
+        pytest.fail("Unsupported contiguous kernel split reached native allocation")
+
+    monkeypatch.setattr(interfaces, "create_kv_tensors", unexpected_allocation)
+    with pytest.raises(NotImplementedError, match="kernel_block_size"):
+        interfaces.alloc_kv_cache(
+            shape, BLOCK_SIZE, DTYPE, "cuda:0", NUM_LAYERS,
+            attention_type=attention_type, kernel_block_size=BLOCK_SIZE // 2,
+        )
+
+
 def test_padded_page_with_multiple_kernel_blocks_fails_loud(interfaces):
     with pytest.raises(NotImplementedError, match="padded virtual KV page"):
         interfaces.build_kv_views(

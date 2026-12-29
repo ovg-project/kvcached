@@ -717,6 +717,12 @@ def alloc_kv_cache(
             f"kernel_block_size ({kernel_block_size})")
     ratio = block_size // kernel_block_size
 
+    if ratio > 1 and _contiguous_layout and not unified_pool:
+        raise NotImplementedError(
+            "kvcached: the contiguous KV layout does not support "
+            f"kernel_block_size ({kernel_block_size}) != block_size ({block_size}). "
+            "Re-launch with KVCACHED_CONTIGUOUS_LAYOUT=false.")
+
     # Contiguous + hybrid linear-attention supports any ratio (= block_size /
     # kernel_block_size): attention-owned virtual blocks are viewed with
     # kernel-block-outermost striding (globally linear in the kernel-block id,
