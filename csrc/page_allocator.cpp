@@ -787,8 +787,12 @@ PageState PageAllocator::get_page_state_unlocked() const {
 }
 
 int64_t PageAllocator::get_avail_physical_bytes() const {
-  const int previous_device = gpu_vmm::current_device();
   const int pool_device = FTensorAllocator::device_index();
+#if defined(KVCACHED_USE_ASCEND)
+  // A scheduler or preallocation thread can enter without a current context.
+  const gpu_vmm::PoolDeviceGuard device(pool_device);
+#endif
+  const int previous_device = gpu_vmm::current_device();
   const bool change_device = pool_device >= 0 && previous_device != pool_device;
   if (change_device) {
     CHECK_GPU(gpu_vmm::set_device(pool_device));
@@ -921,7 +925,7 @@ void PageAllocator::start_prealloc_thread() {
 
 void PageAllocator::stop_prealloc_thread() { stop_prealloc_thread_internal(); }
 
-void PageAllocator::prealloc_worker() {
+void PageAllocator::prealloc_worker() try {
   auto start_time = std::chrono::steady_clock::now();
 
   while (prealloc_running_) {
@@ -1019,6 +1023,9 @@ void PageAllocator::prealloc_worker() {
              duration.count(), pages_to_reserve.size());
     }
   }
+} catch (const std::exception &error) {
+  // The headroom query can fail before the inner mapping try block.
+  fail_pool(error.what());
 }
 
 // Do not let a concurrent free or preallocation take the slots needed
@@ -1104,6 +1111,9 @@ void PageAllocator::unmap_pages(const std::vector<page_id_t> &page_ids) {
     } else {
       // Need to synchronize first in async scheduling mode
       if (async_sched_) {
+#if defined(KVCACHED_USE_ASCEND)
+        const gpu_vmm::PoolDeviceGuard device(FTensorAllocator::device_index());
+#endif
         CHECK_GPU(gpu_vmm::device_synchronize());
       }
       auto allocator = FTensorAllocator::global_allocator(group_id_);

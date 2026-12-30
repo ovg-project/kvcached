@@ -31,17 +31,24 @@ if TYPE_CHECKING:
 logger = get_kvcached_logger()
 
 
+# The labels SGLang's SWAKVPool gives its two sub-pools.
+SWA_SUB_POOL_LABELS = ("Full", "SWA")
+
+
 def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tuple[type, ...],
                             hybrid_linear_cls: Optional[type],
-                            pipeline_blocker: Optional[str] = None) -> bool:
+                            pipeline_blocker: Optional[str] = None,
+                            swa_sub_pool: bool = False) -> bool:
     """Whether a paged allocator for ``kvcache`` can use native allocation.
 
     Covers an elastic MHA or MLA pool, standalone or as the attention side
     of a hybrid linear-attention pool, on one GPU, under TP, or in a
     pipeline that can take the capacity global rank 0 decides
-    (``pipeline_blocker`` names why one cannot). A pool with zero attention
-    layers has no kvcached allocator. SWA sub-pools carry an allocation
-    label, DSA, DSV4 and QSA build their own pool classes, and HiSparse and
+    (``pipeline_blocker`` names why one cannot). With ``swa_sub_pool`` it
+    covers a full or SWA sub-pool of SGLang's SWA pool instead, which carries
+    an allocation label. A pool with zero attention layers has no kvcached
+    allocator. Other labelled pools, DSA, DSV4 and QSA build their own pool
+    classes, and HiSparse and
     DCP widen the logical size past the pool's rows; all of them keep the
     elastic allocator.
     """
@@ -50,12 +57,27 @@ def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tup
     attention_pool = kvcache
     if hybrid_linear_cls is not None and type(kvcache) is hybrid_linear_cls:
         attention_pool = getattr(kvcache, "full_kv_pool", None)
+    label = getattr(attention_pool, "allocation_label", None)
     return (type(attention_pool) in attention_pool_classes
-            and getattr(attention_pool, "allocation_label", None) is None
+            and (label is None or (swa_sub_pool and label in SWA_SUB_POOL_LABELS))
             and getattr(attention_pool, "use_dsa", False) is False
             and getattr(kvcache, "kvcached_allocator", None) is not None
             and getattr(kvcache, "size", None) == size
             and getattr(attention_pool, "size", None) == size)
+
+
+def swa_sub_pool_eligible(size: int, kvcache: Any, attention_pool_classes: Tuple[type, ...],
+                          pipeline: bool) -> bool:
+    """Whether a sub-allocator of SGLang's SWA allocator can use native allocation.
+
+    An elastic MHA or MLA full or SWA sub-pool on one GPU or under TP.
+    DSV4 pools (DSV4's full side gets ``kvcache=None``) never qualify, and a
+    pipeline keeps both sides elastic: its capacity covers one token pool,
+    not the pair.
+    """
+    if pipeline or kvcache is None or hasattr(kvcache, "_kvcached_dsv4_backing"):
+        return False
+    return native_backing_eligible(size, kvcache, attention_pool_classes, None, swa_sub_pool=True)
 
 
 def _page_ids_tensor(ids: List[int], device: Any) -> Any:
@@ -84,6 +106,8 @@ class NativeBackedPagedAllocatorMixin:
     # Members supplied by SGLang's PagedTokenToKVPoolAllocator.
     page_size: int
     device: Any
+    use_triton_kernels: bool
+    debug_mode: bool
     free_pages: Any
 
     # Resolved by the platform hook: the elastic allocator for pools this
@@ -106,6 +130,10 @@ class NativeBackedPagedAllocatorMixin:
         self.kvcached_allocator: Any = None
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)  # type: ignore[call-arg]
         self.kvcached_allocator = kvcache.kvcached_allocator
+        # 1.0.1 defaults subclasses to the separate write path. We supply
+        # pages before delegating both the slot and the table write to SGLang.
+        if "supports_fused_decode_write" in vars(self):
+            self.supports_fused_decode_write = self.use_triton_kernels and not self.debug_mode
         logger.info("Native SGLang page allocation over elastic supply: size=%d, page_size=%d",
                     size, page_size)
 
@@ -205,13 +233,24 @@ class NativeBackedPagedAllocatorMixin:
             prefix_lens, prefix_lens_cpu, seq_lens, seq_lens_cpu, last_loc,
             extend_num_tokens, num_new_pages=num_new_pages)
 
-    def alloc_decode(self, seq_lens: Any, seq_lens_cpu: Any, last_loc: Any) -> Any:
+    def alloc_decode(self, seq_lens: Any, seq_lens_cpu: Any, last_loc: Any,
+                     req_to_token_write: Any = None, swa: Any = None) -> Any:
         from sglang.srt.mem_cache.utils import get_num_new_pages
 
         count = int(get_num_new_pages(seq_lens=seq_lens_cpu, page_size=self.page_size, decode=True))
         if not self._ensure_or_miss(count):
             return None
-        return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)  # type: ignore[misc]
+        kwargs = {}
+        if req_to_token_write is not None:
+            kwargs["req_to_token_write"] = req_to_token_write
+        if swa is not None:
+            # 1.0.1's SWA allocator decodes both sides in this one launch,
+            # which takes the SWA side's pages straight off its free list.
+            if (isinstance(swa[0], NativeBackedPagedAllocatorMixin)
+                    and not swa[0]._ensure_or_miss(count)):
+                return None
+            kwargs["swa"] = swa
+        return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc, **kwargs)  # type: ignore[misc]
 
     def check_decode_capacity(self, *, num_tokens: int, tree_cache: Any,
                               requests: Any = None, spec_algorithm: Any = None) -> bool:
@@ -253,6 +292,56 @@ class NativeBackedPagedAllocatorMixin:
         self.free_pages = self.free_pages.new_empty(0)
         if self.kvcached_allocator is not None:
             self.kvcached_allocator.clear()
+
+
+def swa_native_children(allocator: Any) -> List[NativeBackedPagedAllocatorMixin]:
+    """The sub-allocators of SGLang's SWA allocator that kvcached supplies.
+
+    A per-request SWA ring never allocates from its SWA sub-allocator.
+    """
+    names = ["full_attn_allocator"]
+    if not getattr(allocator, "swa_req_ring", False):
+        names.append("swa_attn_allocator")
+    children = (getattr(allocator, name, None) for name in names)
+    return [child for child in children if isinstance(child, NativeBackedPagedAllocatorMixin)]
+
+
+def check_swa_decode_capacity(allocator: Any, children: List[NativeBackedPagedAllocatorMixin],
+                              native_gate: Callable[..., bool], *, num_tokens: int,
+                              tree_cache: Any, requests: Any = None,
+                              spec_algorithm: Any = None) -> bool:
+    """The decode gate of SGLang's SWA allocator over native sub-allocators.
+
+    The composite inherits SGLang's gate and never calls its children's, so
+    this does what ``NativeBackedPagedAllocatorMixin.check_decode_capacity``
+    does, for both children: the next decode takes the same pages from
+    each, so both must hold them before ``alloc_decode`` runs.
+    """
+    local_miss = False
+    # Both sides' managers, like the elastic gate this one replaces: a side
+    # kvcached does not supply natively still holds its own pending asks.
+    for name in ("full_attn_allocator", "swa_attn_allocator"):
+        manager = getattr(getattr(allocator, name, None), "kvcached_allocator", None)
+        if manager is not None and _sglang_priority_decode_miss(manager, requests):
+            local_miss = True
+            break
+    # Agree before eviction: returning supplied pages cannot restore a prefix.
+    if not _sglang_group_capacity_miss(local_miss):
+        # SGLang's gate evicts from both sides and compares the smaller
+        # available_size(), which counts what kvcached can still supply.
+        fits = native_gate(allocator, num_tokens=num_tokens, tree_cache=tree_cache,
+                           requests=requests, spec_algorithm=spec_algorithm)
+        need = -(-num_tokens // allocator.page_size)
+        local_miss = not fits or not all(child._ensure_native_pages(need) for child in children)
+        if local_miss:
+            _sglang_note_unfit(need)
+        if not _sglang_group_capacity_miss(local_miss):
+            return True
+    # Both children, as each single allocator does on a miss: a supply kept
+    # on one side would count in the next available_size() on this rank only.
+    for child in children:
+        child._return_native_pages()
+    return False
 
 
 class PipelineNativeAllocatorMixin(NativeBackedPagedAllocatorMixin):
@@ -460,19 +549,18 @@ def mamba_copy_spare(cache: Any) -> int:
 def _slot_budget_cls() -> type:
     """SGLang's prefill budget, also pricing Mamba slots against ``S``.
 
-    SGLang's own budget does not gate state slots: its Mamba pool is sized
-    for every running request. ``S`` can be smaller when kvcached could not
+    SGLang's fixed-pool budget may skip state slots unless the cache pins
+    them. ``S`` can be smaller when kvcached could not
     back the need, and a request admitted past it would fail
     ``alloc_req_slots``, which a pipeline cannot roll back.
     """
     from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 
     class PipelineSlotBudget(PrefillBudget):  # type: ignore[misc,valid-type]
-        has_state_slots = True
-
         def __init__(self, allocator: Any, tree_cache: Any, slots: PipelineMambaSlotsMixin,
                      *, num_mixed_decode_tokens: int = 0) -> None:
             super().__init__(allocator, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens)
+            self.has_state_slots = True
             self.slots = slots
             self.pending_state_slots = 0
 
@@ -506,8 +594,10 @@ def _slot_budget_cls() -> type:
             return bool(super().can_allocate_prefill(**kwargs))
 
         def reserve(self, *args: Any, state_slots: int = 0, **kwargs: Any) -> None:
+            # 1.0.1 also charges pending slots in the base budget. Count them once.
+            pending = self.pending_state_slots + state_slots
             super().reserve(*args, state_slots=state_slots, **kwargs)
-            self.pending_state_slots += state_slots
+            self.pending_state_slots = pending
 
     return PipelineSlotBudget
 

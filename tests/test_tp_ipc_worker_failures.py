@@ -26,17 +26,24 @@ class _FakeServerSocket:
     def listen(self):
         pass
 
+    def shutdown(self, how):
+        self._stop.set()
+
+    def close(self):
+        self._stop.set()
+
     def accept(self):
         if not self._accepted:
             self._accepted = True
             return _FakeConnection(), None
         self._stop.wait()
-        raise RuntimeError("test listener stopped")
+        raise OSError("test listener stopped")
 
 
 @pytest.mark.parametrize("command", ["map_to_kv_tensors", "unmap_from_kv_tensors"])
 def test_worker_reports_vmm_boolean_failures(monkeypatch, command):
     torch: Any = types.ModuleType("torch")
+    torch.version = types.SimpleNamespace(cuda="12.0", hip=None)
     torch.cuda = types.SimpleNamespace(
         is_available=lambda: False,
         synchronize=lambda: None,
@@ -80,7 +87,10 @@ def test_worker_reports_vmm_boolean_failures(monkeypatch, command):
     monkeypatch.setattr(tp_ipc_util, "send_msg", capture_response)
 
     tp_ipc_util.start_worker_listener_thread(rank=0)
-    assert completed.wait(timeout=1)
+    try:
+        assert completed.wait(timeout=1)
+    finally:
+        assert tp_ipc_util.stop_worker_listener_threads()
     assert response["status"] == "error"
     assert "group_id=3" in response["message"]
 
@@ -96,6 +106,7 @@ def test_worker_reports_vmm_boolean_failures(monkeypatch, command):
 )
 def test_worker_executes_unmap_transaction_phases(monkeypatch, command, expected_status, combined):
     torch: Any = types.ModuleType("torch")
+    torch.version = types.SimpleNamespace(cuda="12.0", hip=None)
     torch.cuda = types.SimpleNamespace(
         is_available=lambda: False,
         synchronize=lambda: None,
@@ -157,7 +168,10 @@ def test_worker_executes_unmap_transaction_phases(monkeypatch, command, expected
     monkeypatch.setattr(tp_ipc_util, "send_msg", capture_response)
     tp_ipc_util.start_worker_listener_thread(rank=0)
 
-    assert completed.wait(timeout=1)
+    try:
+        assert completed.wait(timeout=1)
+    finally:
+        assert tp_ipc_util.stop_worker_listener_threads()
     assert response == {"status": expected_status}
     assert calls
     if combined:

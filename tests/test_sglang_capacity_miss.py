@@ -41,6 +41,7 @@ from kvcached.integration.sglang.patches import (
     _sglang_batch_allocation_zone,
     _sglang_budget_round,
 )
+from kvcached.integration.version_utils import VersionManager
 from kvcached.utils import KVCachePoolExhausted
 
 MAMBA_PING_PONG = "Not enough space for mamba ping pong idx"
@@ -131,6 +132,8 @@ class FakeBaseTokenToKVPoolAllocator:
         self.dtype = dtype
         self.device = device
         self._kvcache = kvcache
+        self.free_pages = None
+        self.release_pages = None
         self.free_group = None
         self.evicted: List[Any] = []
         self.evict_shortfalls: List[int] = []
@@ -294,6 +297,41 @@ def test_token_allocator_miss_is_none_outside_and_typed_inside_the_window(
         # Inside the window a fit still allocates.
         assert allocator.alloc(1).tolist() == [1]
     assert manager.free_ids == []
+
+
+@pytest.mark.parametrize("clear", [False, True], ids=["initial", "cleared"])
+@pytest.mark.parametrize("version", ["0.5.15", "0.5.16", "0.5.20", "1.0.0"])
+def test_token_allocator_supports_idle_mamba_page_diagnostics(
+        monkeypatch, cpu_tensors, clear, version):
+    """Keep the legacy workaround out of versions with a native None guard."""
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda _: version)
+    allocator, manager = _token_allocator(manager_size=8)
+    if clear:
+        assert allocator.alloc(2).tolist() == [1, 2]
+        allocator.clear()
+
+    if version == "0.5.15":
+        assert allocator.free_pages.tolist() == []
+        assert allocator.release_pages.tolist() == []
+    else:
+        assert allocator.free_pages is None
+        assert allocator.release_pages is None
+    assert allocator.available_size() == manager.available_size() == 8
+    assert allocator.alloc(2).tolist() == [1, 2]
+
+
+def test_legacy_token_allocator_diagnostics_use_cpu_tensors(monkeypatch):
+    """A CUDA runtime device must not require CUDA for empty diagnostics."""
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda _: "0.5.15")
+    alloc_mod = _make_allocator_module()
+    assert ElasticAllocatorPatch().inject_elastic_allocator(alloc_mod)
+    allocator = alloc_mod.ElasticTokenToKVPoolAllocator(
+        8, torch.int64, "cuda:0", types.SimpleNamespace(kvcached_allocator=FakeManager(8)))
+
+    assert allocator.free_pages.device.type == "cpu"
+    assert allocator.release_pages.device.type == "cpu"
+    assert allocator.free_pages.dtype == allocator.release_pages.dtype == torch.int64
+    assert allocator.free_pages.numel() == allocator.release_pages.numel() == 0
 
 
 def test_window_journals_token_blocks_and_returns_them(cpu_tensors):
@@ -787,6 +825,11 @@ class FakeScheduler:
     def get_new_batch_prefill(self, running_batch):
         return self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=None, running_batch=running_batch)
+
+    def pause_generation(self, recv_req):
+        if recv_req.mode == "retract":
+            # release_req evicts the shortfall for the remaining requests.
+            self.token_to_kv_pool_allocator.evict_to_free_tokens(self.tree_cache, 4)
 
     def update_running_batch(self, batch):
         # scheduler.py:4101-4185: the decode gate, then retraction when it
@@ -1978,6 +2021,33 @@ def test_decode_gate_evicts_the_same_amount_on_every_rank(monkeypatch, cpu_tenso
     assert gloo.rounds == [[[2], [16]], [0, 1]]
     # The rank that could reserve keeps its pages for the next gate.
     assert ranks[0].token_manager.reserved == [1, 2, 3, 4]
+
+
+def test_pause_without_mode_delegates_without_a_budget_round(monkeypatch, cpu_tensors):
+    monkeypatch.setattr(FakeScheduler, "pause_generation", lambda self, recv_req: recv_req)
+    pipeline = Pipeline(monkeypatch, rows=4, mamba_slots=None, tokens=16, version="0.5.13")
+    monkeypatch.setattr(patches, "_sglang_budget_round",
+                        lambda *args: pytest.fail("unexpected budget round"))
+
+    request = types.SimpleNamespace()
+    assert pipeline.scheduler.pause_generation(request) is request
+
+
+def test_retract_pause_evicts_the_same_shortfall_across_ranks(monkeypatch, cpu_tensors):
+    gloo = FakeGloo(2)
+    _install_queue_groups(monkeypatch, gloo, world_size=2)
+    ranks = [Pipeline(monkeypatch, rows=4, mamba_slots=None, tokens=n) for n in (16, 2)]
+
+    def pause(mode):
+        request = types.SimpleNamespace(mode=mode)
+        _run_ranks([functools.partial(rank.scheduler.pause_generation, request) for rank in ranks])
+
+    pause("in_place")
+    assert not gloo.rounds
+    pause("retract")
+    assert [rank.token_allocator.evict_shortfalls for rank in ranks] == [[2], [2]]
+    assert gloo.rounds == [[[2], [16]]]
+    assert [rank.token_allocator.available_size() for rank in ranks] == [16, 2]
 
 
 class FakeSWAComposite:

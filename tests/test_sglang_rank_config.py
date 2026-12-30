@@ -171,6 +171,7 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     ("0.5.12.post1", False, False),
     ("0.5.13", True, False),
     ("0.5.17", True, False),
+    ("0.5.19", True, False),
     ("0.5.20rc1", False, False),
     ("0.5.20", True, True),
     ("0.5.20.0", True, True),
@@ -182,12 +183,13 @@ def test_pipeline_rejects_hip_with_cuda_device_name(runtime, monkeypatch):
     ("1.0.0", True, True),
     ("1.0.0+cu130", True, True),
     ("1.0.1.dev0", False, False),
-    ("1.0.1", False, False),
+    ("1.0.1", True, True),
+    ("1.0.2", False, False),
 ])
-def test_source_install_defers_metrics_and_rank_hooks(
+def test_source_install_defers_http_metrics_and_rank_hooks(
     monkeypatch, version, metrics_enabled, rank_enabled
 ):
-    from kvcached.integration.sglang import autopatch, metrics
+    from kvcached.integration.sglang import autopatch, instance_id, metrics
     from kvcached.integration.sglang.scheduler import rank_coordination
     from kvcached.integration.version_utils import VersionManager
 
@@ -200,9 +202,11 @@ def test_source_install_defers_metrics_and_rank_hooks(
     monkeypatch.setenv("ENABLE_KVCACHED", "1")
     monkeypatch.setenv("KVCACHED_AUTOPATCH", "1")
     monkeypatch.setattr(autopatch.PatchManager, "apply_all_patches", lambda self: {})
-    register, install, metrics_hook = Mock(), Mock(), Mock()
+    register, install, metrics_hook, http_hook = Mock(), Mock(), Mock(), Mock()
 
     def register_hook(module):
+        if module == "sglang.srt.entrypoints.http_server":
+            return http_hook
         if module == "sglang.srt.observability.metrics_collector":
             return metrics_hook
         return register(module)
@@ -213,8 +217,10 @@ def test_source_install_defers_metrics_and_rank_hooks(
     metadata.assert_not_called()
     install.assert_not_called()
     if metrics_enabled:
+        http_hook.assert_called_once_with(instance_id.patch_http_server)
         metrics_hook.assert_called_once_with(metrics.patch_scheduler_metrics)
     else:
+        http_hook.assert_not_called()
         metrics_hook.assert_not_called()
     if rank_enabled:
         register.assert_called_once_with("sglang.srt.managers.scheduler")
@@ -252,6 +258,43 @@ def test_scheduler_controls_use_parallel_topology(monkeypatch, legacy, tp, pp):
     assert options["ranks"] == tp * pp
     assert ("count_participants" in options) == (pp > 1)
     assert options["can_shrink"](manager) == (tp * pp == 1)
+
+
+@pytest.mark.parametrize("legacy,overlap,pp", [
+    (True, False, 1), (True, True, 1),
+    (False, False, 1), (False, True, 1), (False, False, 2),
+])
+def test_qsa_index_uses_decode_stream(monkeypatch, legacy, overlap, pp):
+    from test_sglang_dsv4_kv_pool_patch import _load_modules
+
+    _, patches, _ = _load_modules(monkeypatch)
+    context = NS(get_parallel=lambda: NS(tp_size=1, pp_size=pp))
+    if not legacy:
+        context.get_schedule = lambda: NS(launches_before_result=overlap)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", context)
+    index = NS(manager=object())
+    manager = NS(_block_backing=index)
+    monkeypatch.setattr(patches, "_token_kv_managers", lambda allocator: [manager])
+    monkeypatch.setattr(patches, "_sglang_lockstep_shrink_groups", lambda scheduler: [])
+    monkeypatch.setattr("kvcached.runtime_control.initialize_runtime_controls", Mock(return_value=(manager,)))
+    monkeypatch.setattr("kvcached.priority_reclaim.PriorityReclaimGroup", Mock())
+    forward, schedule = object(), object()
+
+    class Scheduler:
+        def __init__(self):
+            self.tp_worker = NS(model_runner=NS(forward_stream=forward))
+            self.schedule_stream = schedule
+            self.pp_group = object()
+            if legacy:
+                self.enable_overlap = overlap
+
+        def on_idle(self):
+            pass
+
+    module = NS(Scheduler=Scheduler, SchedulerRequestReceiver=type("Receiver", (), {}))
+    assert patches.SchedulerIdleLimitPatch().patch_idle_hook(module)
+    Scheduler()
+    assert index.forward_stream is (forward if overlap or pp > 1 else schedule)
 
 
 @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "deepseek_v32"])

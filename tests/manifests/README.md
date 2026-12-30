@@ -6,8 +6,8 @@ fails CI when a new test has not been classified.
 
 - `cpu.txt`: dependency-isolated tests that run on a hosted CPU runner without
   PyTorch, a serving engine, the compiled VMM extension, or shared services.
-- `gpu.txt`: tests whose primary boundary is CUDA/HIP hardware and the compiled
-  extension.
+- `gpu.txt`: tests whose primary boundary is accelerator hardware and the compiled
+  extension. Ascend tests require an explicit device selection and opt-in.
 - `integration.txt`: tests that require a serving-engine or broader project
   runtime, shared memory, multiprocessing, external services, or an end-to-end
   environment. Some integration tests may also require a GPU.

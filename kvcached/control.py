@@ -11,6 +11,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from kvcached import prefix_cache_retention
+from kvcached.device import load_native_extension
 
 
 def get_prefix_cache_retention_limit() -> int:
@@ -108,8 +109,9 @@ def get_instance_memory_limit(instance_name: str | None = None) -> dict[str, Any
 
 
 def _get_instance_memory_limit(instance_name: str | None, *, observe: bool) -> dict[str, Any]:
-    from kvcached import _C  # type: ignore[attr-defined]
     from kvcached.utils import DEFAULT_IPC_NAME
+
+    _C = load_native_extension()
 
     name = DEFAULT_IPC_NAME if instance_name is None else instance_name
     directory = os.getenv("KVCACHED_PHYSICAL_GROWTH_LOCK_DIR") or "/dev/shm"
@@ -207,7 +209,7 @@ def _publish(
 ) -> dict[str, Any]:
     if revision is not None and generations is None:
         raise ValueError("explicit revision requires per-GPU generations from get_instance_memory_limit()")
-    from kvcached import _C  # type: ignore[attr-defined]
+    _C = load_native_extension()
 
     if snapshot is None:
         snapshot = _get_instance_memory_limit(instance_name, observe=False)

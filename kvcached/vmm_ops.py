@@ -5,9 +5,11 @@
 
 import torch
 
+from kvcached.device import get_device_module, load_native_extension
+
 # Importing _C defines the PageAllocator / InternalPage classes and registers
 # the KV tensor ops as torch.ops.kvcached.*.
-from kvcached import _C  # type: ignore[attr-defined]
+_C = load_native_extension()
 
 
 def init_kvcached(dev_str: str, page_size: int = 0,
@@ -15,6 +17,12 @@ def init_kvcached(dev_str: str, page_size: int = 0,
                   instance_name: str | None = None) -> None:
     """Initialize native pools with the instance identity used by Python IPC."""
     from kvcached.utils import DEFAULT_IPC_NAME
+
+    if dev_str.split(":", 1)[0] == "npu":
+        npu = get_device_module(dev_str)
+        if dev_str == "npu":
+            dev_str = f"npu:{npu.current_device()}"
+        npu.set_device(dev_str)
 
     torch.ops.kvcached.init_kvcached.default(
         dev_str, page_size, contiguous_layout,

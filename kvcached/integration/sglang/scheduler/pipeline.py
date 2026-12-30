@@ -85,7 +85,20 @@ def select_rank_coordination(scheduler):
         local = managed_dsv4_allocator(scheduler) is not None
         model, cache = "DeepSeek-V4", "SWA"
     else:
-        return False
+        from .config import supports_qsa
+
+        if ps.pp_size == 1 or not supports_qsa():
+            return False
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        if parse_qsa_profile(scheduler.model_config.hf_config) is None:
+            return False
+        allocator = scheduler.token_to_kv_pool_allocator
+        count = sum_pipeline_counts(scheduler, int(getattr(allocator, "_pipeline_index", None) is not None),
+                                    phase="qsa-index")
+        if count not in (0, ps.tp_size * ps.pp_size):
+            raise RuntimeError("Managed QSA index storage must be available on every TP/PP rank")
+        return count != 0
 
     managed = sum_pipeline_counts(scheduler, int(local), phase="backing")
     if managed not in (0, ps.tp_size * ps.pp_size):
@@ -133,7 +146,7 @@ def pipeline_capacity_blocker() -> str | None:
 
 def _pipeline_capacity_blocker(scheduler) -> str | None:
     """First reason this rank cannot take the capacity global rank 0 decides."""
-    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 
     # The native allocator falls back to the elastic one for any pool it does
     # not cover, so its presence covers the pool layout too.
@@ -146,7 +159,7 @@ def _pipeline_capacity_blocker(scheduler) -> str | None:
 def _serves_native_allocator() -> bool:
     # SGLang loads the platform module when it resolves kvcached's platform.
     # Without it, import nothing: native startup stays untouched.
-    native_platform = sys.modules.get("kvcached.integration.sglang.native_platform")
+    native_platform = sys.modules.get("kvcached.integration.sglang.native.platform")
     return native_platform is not None and native_platform.serves_native_allocator()
 
 
@@ -182,7 +195,7 @@ def select_pipeline_capacity(scheduler) -> bool:
 
 
 def _start_native_pipeline(scheduler) -> None:
-    from kvcached.integration.sglang.native_allocator import PipelineNativeAllocatorMixin
+    from kvcached.integration.sglang.native.allocator import PipelineNativeAllocatorMixin
 
     from .pipeline_capacity import activate, prepare
 

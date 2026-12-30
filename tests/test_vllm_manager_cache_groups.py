@@ -127,8 +127,8 @@ def test_private_ring_on_another_stage_keeps_its_policy():
     local = _project(groups, {"a": owner})
     assert not local[1].layer_names
     assert _count_prefix_cacheable_groups(local) == 1
-    with pytest.raises(adapter.KVCachedConfigError, match="whole-block admission"):
-        adapter.cache_geometry(SimpleNamespace(kv_cache_groups=local))
+    config = planning.get_kv_cache_config_from_groups(_engine(KVCacheLayout.BLNHC), local, 1024)
+    assert adapter.has_qsa_ring(config)
     with pytest.raises(adapter.KVCachedConfigError, match="Unsupported KV cache group"):
         adapter.cache_geometry(SimpleNamespace(kv_cache_groups=[replace(local[0], host_resident=True)]))
     with pytest.raises(adapter.KVCachedConfigError, match="attention group"):
@@ -365,3 +365,98 @@ def test_native_job_keeps_copy_pins_until_all_workers_report():
     assert held == {1: [7, 8], 2: [7, 8]}
     pins.completed({1: 1, 2: 2})
     assert not held
+
+
+def test_qsa_packed_stride_preserves_native_views_on_uneven_stages(monkeypatch):
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    import kvcached.integration.vllm as integration
+
+    layout = KVCacheLayout.BLNHC
+    engine = _engine(layout)
+    stride = 1_073_152
+    spec = AttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16,
+                         page_size_padded=stride)
+    attention = FullAttentionManager.layer_config(spec)
+    ring = CircularBufferManager.layer_config(replace(spec, block_size=4, page_size_padded=None))
+    groups = [KVCacheGroup.from_layers(dict.fromkeys(["a0", "a1"], attention)),
+              KVCacheGroup.from_layers(dict.fromkeys(["r0", "r1", "r2", "r3"], ring))]
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.delenv("KVCACHED_PAGE_SIZE_MB", raising=False)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=36 << 20))
+    buffers = []
+
+    def reserve(size, elem_size, device, pools, **kwargs):
+        assert pools == 1 and kwargs["page_size"] == 4 << 20
+        buffers.append(torch.zeros(size, dtype=torch.int8))
+        return buffers[-1:]
+
+    monkeypatch.setattr(integration, "interfaces", SimpleNamespace(
+        _kvcached_initialized=True, logger=logging.getLogger(__name__), create_kv_tensors=reserve,
+    ), raising=False)
+    configs = []
+    for names in (["a0", "r0", "r1", "r2"], ["a1", "r3"]):
+        local = _project(groups, dict.fromkeys(names))
+        config = planning.get_kv_cache_config_from_groups(engine, local, 32)
+        geometry = adapter.cache_geometry(config)
+        assert geometry.has_qsa_ring and _count_prefix_cacheable_groups(local) == 1
+        assert geometry.page_bytes == stride and geometry.num_pools == 1
+        page = geometry.physical_page_size
+        # #697 maps both pages of a straddling block. Do not discard
+        # those IDs when sizing the scheduler's usable pool.
+        last = (config.num_blocks * stride // page) * page // stride - 1
+        assert geometry.allocatable_blocks(config.num_blocks) == last
+        views = allocate_kv_cache(
+            config, torch.device("cpu"), layout,
+            allocate=lambda size: adapter._allocate_packed_buffer(config, "cpu", layout, None, size),
+        )
+        assert set(views) == set(names)
+        for tensor in config.kv_cache_tensors:
+            for index, name in enumerate(tensor.layers):
+                for block in (1, page // stride, last):
+                    row = views[name][block].view(torch.uint8)
+                    row[(0,) * row.ndim] = 73
+                    offset = block * stride + tensor.offset + index * tensor.layer_stride
+                    assert buffers[-1][offset].item() == 73
+        configs.append(config)
+    adapter.validate_stage_mappings(configs)
+    assert len(buffers) == 2
+
+
+@pytest.mark.skipif(not hasattr(planning, "plan_kv_cache"), reason="unified planner since 0.36")
+def test_qsa_unified_plan_checks_post_rounding_capacity(monkeypatch):
+    from kvcached.integration.vllm import patches
+
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", True)
+    monkeypatch.setattr(adapter, "PAGE_SIZE", 2 << 20)
+    monkeypatch.setattr(adapter, "enable_kvcached", lambda: True)
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    layout = KVCacheLayout.BLNHC
+    engine = _engine(layout)
+    engine.cache_config.enable_extensible_kv_cache = False
+    engine.cache_config.kv_cache_layout = layout
+    engine.cache_config.num_gpu_blocks_override = 192
+    engine.max_in_flight_tokens = 64
+    engine.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, pipeline_parallel_size=1, decode_context_parallel_size=1)
+    engine.model_config = SimpleNamespace(max_model_len=64, original_max_model_len=64)
+    spec = AttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    main = FullAttentionManager.layer_config(spec)
+    raw = CircularBufferManager.layer_config(replace(spec, block_size=4))
+    groups = [KVCacheGroup.from_layers({"attn": main}), KVCacheGroup.from_layers({"ring": raw})]
+    hooks = SimpleNamespace(EngineCore=type("EngineCore", (), {}),
+                            plan_kv_cache=planning.plan_kv_cache,
+                            update_kv_cache_capacity=lambda cfg, plan: plan.num_blocks)
+    patch = patches.EngineCorePatch()
+    patch.detected_version = importlib.metadata.version("vllm")
+    assert patch.patch_engine_init(hooks)
+    args = (engine, [{"attn": main, "ring": raw}], [2**30], groups)
+    scheduler, workers = hooks.plan_kv_cache(*args)
+    assert scheduler.num_blocks == workers[0].num_blocks == 192
+    assert hooks.update_kv_cache_capacity(engine, scheduler) == 127
+    assert scheduler.num_blocks == 192
+    # 127 attention blocks and one private ring exceed the 127 usable IDs.
+    engine.model_config.max_model_len = engine.model_config.original_max_model_len = 127 * 64
+    with pytest.raises(ValueError, match="max seq len"):
+        hooks.plan_kv_cache(*args)

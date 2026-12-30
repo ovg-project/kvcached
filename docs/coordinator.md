@@ -58,15 +58,20 @@ with `free` from `cudaMemGetInfo` and the margin 5% of the GPU
 (`KVCACHED_GPU_UTILIZATION`). On a unified-memory GPU such as GB10, `free`
 is `MemAvailable` from `/proc/meminfo` instead, because the driver's count
 leaves out page cache that the kernel reclaims for device allocations.
-A sample overstates the capacity, until the
-next one, when it counts a batch both in `charged` and in `free`:
-
-- a batch that is charged but whose pages are not created yet;
-- pages that are released but not yet refunded.
-
-The margin absorbs this. A real allocation failure still rolls back.
+The sampler credits a pool's bytes only while they stay resident across the
+driver read (#703). A batch that is charged but whose pages are not created
+yet, or released but not yet refunded, is left out of that credit instead of
+being counted both in `charged` and in `free`, so a sample no longer
+overstates the capacity. The margin absorbs driver-level variance. A real
+allocation failure still rolls back.
 
 All kvcached processes on a GPU must see the same `/dev/shm`.
+
+Upgrading across a change of the shared-struct magic (`KVBUDG14` today):
+processes on the old magic finish on their own epoch, so drain each GPU
+before starting the new build. A drained `KVBUDG12` process also leaves an
+orphaned `.grants` sidecar file that newer builds never open or remove;
+delete it together with the stale shm segment.
 
 ### 2.2 Per-instance controls
 

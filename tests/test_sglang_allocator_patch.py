@@ -56,6 +56,7 @@ class FakeBaseTokenToKVPoolAllocator:
         self.dtype = dtype
         self.device = device
         self.kvcache = kvcache
+        self._kvcache = kvcache
         self.is_not_in_free_group = True
         self.free_group = []
 
@@ -226,6 +227,36 @@ def test_paged_allocator_resolves_versioned_kernel_module(monkeypatch, module_na
     assert hasattr(alloc_mod, "ElasticPagedTokenToKVPoolAllocator")
 
 
+@pytest.mark.parametrize("page_size", [1, 4])
+@pytest.mark.parametrize("with_req_index", [False, True])
+def test_retracted_request_copies_through_the_kv_pool(monkeypatch, page_size, with_req_index):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch)
+    alloc_mod = _make_allocator_module(monkeypatch, FakeTritonKernel(FakeKernelFn(())))
+    patch = ElasticAllocatorPatch()
+    pool = types.SimpleNamespace(
+        kvcached_allocator=FakeKVCachedAllocator(), get_cpu_copy=Mock(), load_cpu_copy=Mock()
+    )
+    if page_size == 1:
+        assert patch.inject_elastic_allocator(alloc_mod)
+        allocator = alloc_mod.ElasticTokenToKVPoolAllocator(64, object(), "cuda:0", pool)
+    else:
+        assert patch.inject_elastic_paged_allocator(alloc_mod)
+        allocator = alloc_mod.ElasticPagedTokenToKVPoolAllocator(64, page_size, object(), "cuda:0", pool)
+
+    # The resumed request can own different KV, Mamba and request slots.
+    old = {"mamba_indices": 3}
+    new = {"mamba_indices": 5}
+    if with_req_index:  # Older SGLang pools do not accept req_pool_index.
+        old["req_pool_index"] = 0
+        new["req_pool_index"] = 2
+    backup = allocator.get_cpu_copy([8, 9], **old)
+    allocator.load_cpu_copy(backup, [16, 17], **new)
+
+    pool.get_cpu_copy.assert_called_once_with([8, 9], **old)
+    pool.load_cpu_copy.assert_called_once_with(pool.get_cpu_copy.return_value, [16, 17], **new)
+
+
 def test_request_window_pool_keeps_native_paged_allocator(monkeypatch):
     _install_fake_torch(monkeypatch)
     _install_fake_sglang_utils(monkeypatch)
@@ -334,6 +365,25 @@ def test_paged_decode_uses_packed_allocation(monkeypatch, fixed_scan):
     assert kv_cache.kvcached_allocator.alloc_calls == []
     assert kv_cache.kvcached_allocator.packed_calls == [2]
     assert kernels.alloc_decode_kernel.calls[0]["kwargs"]["page_size"] == 4
+
+
+@pytest.mark.parametrize("pp_size", [None, 1, 2])
+def test_only_qsa_pools_query_pipeline_size_at_construction(monkeypatch, pp_size):
+    _install_fake_torch(monkeypatch)
+    _install_fake_sglang_utils(monkeypatch)
+    alloc_mod = _make_allocator_module(monkeypatch, FakeTritonKernel(FakeKernelFn(("unused",))))
+    assert ElasticAllocatorPatch().inject_elastic_paged_allocator(alloc_mod)
+    cache = FakeKVCache()
+    index = Mock()
+    if pp_size is not None:
+        setattr(cache, "_kvcached_qsa_index", index)
+    stages = Mock(return_value=pp_size or 1)
+    monkeypatch.setattr("kvcached.integration.sglang.patches.pipeline_stages", stages)
+
+    allocator = alloc_mod.ElasticPagedTokenToKVPoolAllocator(1024, 64, object(), "cuda:0", cache)
+    if pp_size is None:
+        stages.assert_not_called()
+    assert allocator._pipeline_index is (index if pp_size == 2 else None)
 
 
 def test_paged_allocator_caps_backing_capacity_at_logical_size(monkeypatch):

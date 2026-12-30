@@ -12,6 +12,8 @@ import copy
 from contextlib import ExitStack
 from typing import Any
 
+from .admission import admission_module, running_limit
+
 
 def prefix_length(req):
     return int(req.prefix_len) if hasattr(req, "extend_end") else len(req.prefix_indices)
@@ -154,7 +156,7 @@ def match_preview_requests(scheduler, running_batch):
     preview below only consumes these snapshots and temporarily pins nodes.
     """
     matched: dict[str, Any] = {}
-    limit = max(0, scheduler.max_running_requests - len(running_batch.reqs))
+    limit = max(0, running_limit(scheduler) - len(running_batch.reqs))
     for original in scheduler.waiting_queue:
         if len(matched) >= limit:
             break
@@ -166,9 +168,10 @@ def match_preview_requests(scheduler, running_batch):
     return matched
 
 
-def _preview_budget(adder, req, pins, align, has_chunk, max_new):
+def _preview_budget(adder, req, pins, align, has_chunk, max_new, *, qsa_head=None):
     """Price a private request on the adder's native budget, without loading KV."""
-    from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS, AddReqResult
+    policy = admission_module()
+    CLIP_MAX_NEW_TOKENS, AddReqResult = policy.CLIP_MAX_NEW_TOKENS, policy.AddReqResult
 
     budget = adder.memory_budget
     host = max(int(req.host_hit_length), 0)
@@ -177,6 +180,8 @@ def _preview_budget(adder, req, pins, align, has_chunk, max_new):
     if charge is not None:
         total, slots = charge(req)
         if not budget.state_slots_fit(slots):
+            if qsa_head is not None:
+                qsa_head["qsa_slot_miss"] = True
             return False
         options = dict(window_host_hit_lengths=req.window_host_hit_lengths, state_slots=slots)
     else:
@@ -219,8 +224,16 @@ def _preview_budget(adder, req, pins, align, has_chunk, max_new):
         )
     else:
         extra["mamba_gap_reserve"] = gap
+    decode_tokens = admission.max_new_tokens
+    if hasattr(adder, "_credited_window_tokens"):
+        if admission.is_chunked:
+            decode_tokens = 0
+            extra["deferred_max_new_tokens"] = adder._admitted_decode_tokens(req)
+        extra["credited_window_tokens"] = adder._credited_window_tokens(req, start)
+        extra["commit_unfinished"] = admission.is_chunked and admission.branch_cut
     adder._update_prefill_budget(
-        start, length, admission.max_new_tokens, req.retracted_stain, **extra,
+        start, length, decode_tokens,
+        req.retracted_stain, **extra,
     )
     # No load-back in preview: the allocator still counts these pages as free.
     host_tokens = adder.ceil_paged_tokens(host)
@@ -246,8 +259,11 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     request-slot allocation, eviction or speculative GPU execution is allowed.
     Unsupported admission modes fail closed instead of silently going native.
     """
-    from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS, AddReqResult, PrefillAdder
     from sglang.srt.runtime_context import get_schedule
+
+    policy = admission_module()
+    PrefillAdder, AddReqResult = policy.PrefillAdder, policy.AddReqResult
+    CLIP_MAX_NEW_TOKENS = policy.CLIP_MAX_NEW_TOKENS
 
     running = [r for r in running_batch.reqs if not r.finished() and (not r.is_retracted)]
     queue = scheduler.waiting_queue
@@ -264,7 +280,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     if (
         getattr(scheduler, "enable_lora", False)
         or getattr(scheduler, "enable_priority_preemption", False)
-        or scheduler.tree_cache.supports_mamba()
+        or (scheduler.tree_cache.supports_mamba()
+            and getattr(scheduler.token_to_kv_pool_allocator, "_pipeline_index", None) is None)
         or getattr(scheduler, "enable_hicache_storage", False)
         or (getattr(scheduler, "min_free_slots_delayer", None) is not None)
         or (getattr(scheduler, "prefill_delayer", None) is not None)
@@ -290,7 +307,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
     if slots <= 0 and chunk is None:
         return result
     backend = scheduler.tp_worker.model_runner.attn_backend
-    adder = PrefillAdder(
+    adder_type = scheduler.get_prefill_adder_class() if hasattr(scheduler, "get_prefill_adder_class") else PrefillAdder
+    adder = adder_type(
         scheduler.page_size,
         scheduler.tree_cache,
         scheduler.token_to_kv_pool_allocator,
@@ -299,7 +317,7 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
         scheduler.max_prefill_tokens,
         scheduler.chunked_prefill_size,
         max_prefill_bs=int(scheduler.max_prefill_bs),
-        max_running_requests=scheduler.max_running_requests,
+        max_running_requests=running_limit(scheduler),
         prefill_max_requests=get_schedule().prefill_max_requests,
         waiting_queue_len=len(queue),
         prefill_tile_block_m=getattr(backend, "extend_attention_block_m", 64),
@@ -313,7 +331,9 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
                 return result
             shadow = _clone_request(chunk)
             shadow.init_next_round_input()
-            limit = getattr(getattr(scheduler, "policy", None), "shortest_prefill_chunk_limit", None)
+            planner = getattr(scheduler, "schedule_planner", None)
+            limit = (planner.chunked_req_limit if planner is not None else
+                     getattr(getattr(scheduler, "policy", None), "shortest_prefill_chunk_limit", None))
             if limit is not None:
                 options = {}
                 if hasattr(adder, "_prefill_charge"):
@@ -321,7 +341,8 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
                 adder.chunked_req_limit = limit(
                     shadow, queue, adder.rem_chunk_tokens or 0, scheduler.page_size, **options
                 )
-            has_chunk = adder.add_chunked_req(shadow) is not None
+            args = (scheduler.truncation_align_size,) if planner is not None else ()
+            has_chunk = adder.add_chunked_req(shadow, *args) is not None
             if getattr(adder, "chunked_req_waits", False):
                 return result
             if adder.can_run_list:
@@ -353,8 +374,11 @@ def preview(scheduler, running_batch, *, slots=None, new_slots=None, match_cache
                 CLIP_MAX_NEW_TOKENS,
             )
             if hasattr(adder, "memory_budget"):
+                qsa_head = not rows and chunk is None and getattr(
+                    scheduler.token_to_kv_pool_allocator, "_pipeline_index", None) is not None
                 if not _preview_budget(
-                    adder, req, pins, scheduler.truncation_align_size, has_chunk, max_new
+                    adder, req, pins, scheduler.truncation_align_size, has_chunk, max_new,
+                    qsa_head=result if qsa_head else None,
                 ):
                     break
             else:

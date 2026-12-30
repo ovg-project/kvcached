@@ -203,7 +203,7 @@ MAX_CACHED_SWA_TOKENS = int(os.getenv("KVCACHED_MAX_CACHED_SWA_TOKENS", "-1"))
 
 
 def _default_contiguous_layout() -> bool:
-    """Default KV-cache layout: contiguous on CUDA, non-contiguous on HIP/ROCm.
+    """Default to compound pages on CUDA and per-layer storage on HIP/ROCm and Ascend.
 
     An explicit ``KVCACHED_CONTIGUOUS_LAYOUT`` always wins. Otherwise we pick
     non-contiguous on ROCm: the contiguous (compound-page) layout hands the
@@ -218,6 +218,9 @@ def _default_contiguous_layout() -> bool:
         import torch
         if getattr(torch.version, "hip", None):
             return False  # ROCm/HIP: non-contiguous is required for correctness
+        from kvcached.device import get_device_type
+        if get_device_type() == "npu":
+            return False  # Keep each Ascend attention layer's KV storage contiguous.
     except Exception:
         pass
     return True

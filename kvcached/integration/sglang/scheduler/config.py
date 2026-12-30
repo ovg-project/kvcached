@@ -1,8 +1,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the kvcached project
 # SPDX-License-Identifier: Apache-2.0
-"""Serving configurations supported by the multi-rank DSV4 scheduler."""
+"""Serving configurations supported by the multi-rank scheduler."""
 
 from __future__ import annotations
+
+QSA_PREVIEW_VERSION = "0.5.24.dev1+gcd1dc28"
+
+
+def supports_qsa() -> bool:
+    """Qwen4 QSA has a narrower release set than the engine integration."""
+    from packaging.version import Version
+
+    from kvcached.integration.version_utils import VersionManager
+
+    detected = VersionManager.get_instance().detect_version("sglang")
+    if not detected:
+        return False
+    version = Version(detected)
+    return version in (Version("0.5.20"), Version(QSA_PREVIEW_VERSION)) or version.public in (
+        "1.0.0", "1.0.1",
+    )
 
 
 def rank_coordination_fallback_reason() -> str | None:

@@ -33,6 +33,16 @@ class PoolOwner:
     c4_indexer_kv_pool: types.SimpleNamespace
 
 
+@pytest.mark.parametrize("device", ["cuda", "hip"])
+def test_dsv4_bare_device_uses_bound_worker_index(monkeypatch, device):
+    interfaces, patches, torch = _load_sglang_modules(monkeypatch)
+    torch.cuda.current_device.return_value = 3
+    pool = PoolOwner()
+    pool.device = device
+    patches._register_dsv4_runtime_reservations(pool, {"dsv4.swa_kv_pool": 4096})
+    assert interfaces.get_runtime_owned_reservation_bytes("cuda:3") == 4096
+
+
 def test_live_pools_keep_independent_reservations(monkeypatch):
     interfaces, patches, _ = _load_sglang_modules(monkeypatch)
     target, draft = PoolOwner(), PoolOwner()
