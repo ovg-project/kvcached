@@ -71,6 +71,17 @@ int lease(int fd, short type, bool wait, off_t start = 0) {
   return -1;
 #endif
 }
+// Call with the layout lease held. Probe without taking byte 0: a control
+// attachment must not make an otherwise idle ledger look live to another.
+bool has_live_epoch(int fd) {
+  struct flock usage{};
+  usage.l_type = F_WRLCK;
+  usage.l_whence = SEEK_SET;
+  usage.l_len = 1;
+  if (fcntl(fd, F_OFD_GETLK, &usage) < 0)
+    throw system_error("inspect KV budget epoch");
+  return usage.l_type == F_RDLCK;
+}
 // Serialize only samplers from sample start through publication. Grants,
 // refunds and owner retirement never inspect or wait on this lease. Process
 // death releases it, so a crashed sampler cannot leave a persistent gate.
@@ -284,13 +295,11 @@ GpuBudget::GpuBudget(const std::string &path, bool observe)
   if (fd_ < 0)
     throw system_error("open live KV control");
   try {
-    // Serialize with epoch initialization, then require an existing user.
-    if (lease(fd_, F_WRLCK, !observe, 2) < 0)
+    // Exclude initialization, but allow concurrent control and inventory reads.
+    if (lease(fd_, F_RDLCK, !observe, 2) < 0)
       throw system_error("lock KV control attachment");
-    if (lease(fd_, F_WRLCK, false) == 0)
+    if (!has_live_epoch(fd_))
       throw std::runtime_error("KV control instance is not running");
-    if (errno != EAGAIN && errno != EACCES)
-      throw system_error("inspect live KV control");
     if (lease(fd_, F_RDLCK, true) < 0)
       throw system_error("retain live KV control");
     {
@@ -1468,13 +1477,7 @@ BudgetObservation observe_gpu_budget(const std::string &path) {
     GpuBudget::observation_test_hook(mapping.fd);
 #endif
   auto validate = [&] {
-    struct flock usage{};
-    usage.l_type = F_WRLCK;
-    usage.l_whence = SEEK_SET;
-    usage.l_len = 1;
-    if (fcntl(mapping.fd, F_OFD_GETLK, &usage) < 0)
-      throw system_error("inspect KV budget observation epoch");
-    if (usage.l_type != F_RDLCK)
+    if (!has_live_epoch(mapping.fd))
       throw std::runtime_error("KV budget observation has no live epoch");
     struct stat held{}, current{};
     if (fstat(mapping.fd, &held) < 0 || lstat(path.c_str(), &current) < 0 ||

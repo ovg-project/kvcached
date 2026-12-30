@@ -68,6 +68,35 @@ struct ExitBudgetCleanup {
 };
 static ExitBudgetCleanup exit_cleanup;
 
+// Hold the observation lease until a different process has attached and
+// queried the same live ledger. Neither control mode needs to reset it.
+static void check_control_during_observation(const std::string &path) {
+  static int start[2];
+  static pid_t client;
+  assert(pipe(start) == 0);
+  client = fork();
+  assert(client >= 0);
+  if (!client) {
+    alarm(5);
+    await_pipe(start[0]);
+    auto reader = GpuBudget::open_control(path, true);
+    const auto observed = reader->observe_control("observed");
+    auto engine = GpuBudget::open_control(path);
+    const auto queried = engine->query_control("observed");
+    assert(observed.generation && observed.generation == queried.generation);
+    _exit(0);
+  }
+  GpuBudget::observation_test_hook = [](int) {
+    signal_pipe(start[1]);
+    child_ok(client);
+  };
+  const auto state = observe_gpu_budget(path);
+  GpuBudget::observation_test_hook = nullptr;
+  assert(!state.incomplete && state.pools.size() == 1);
+  close(start[0]);
+  close(start[1]);
+}
+
 static void check_observation(const std::string &path) {
   unlink(path.c_str());
   rejected([&] { observe_gpu_budget(path); });
@@ -80,6 +109,7 @@ static void check_observation(const std::string &path) {
     return 8 * page;
   });
   auto slot = budget->register_pool("observed", 7);
+  check_control_during_observation(path);
   // dup keeps the same open file description alive, just as fork does.
   // A new connection must be able to take the layout lease on either exit.
   static int inherited;
@@ -204,6 +234,8 @@ static void check_observation(const std::string &path) {
   writer.join();
   keeper.reset();
   rejected([&] { observe_gpu_budget(path); }); // no epoch resurrection
+  rejected([&] { GpuBudget::open_control(path, true); });
+  rejected([&] { GpuBudget::open_control(path); });
   auto fresh = GpuBudget::connect(path, [] { return 3 * page; });
   assert(observe_gpu_budget(path).budget_bytes == 3 * page);
   fresh.reset();
@@ -239,6 +271,7 @@ static void check_interrupted_initialization(const std::string &path) {
     }
     await_pipe(sampling[0]);
     rejected([&] { observe_gpu_budget(path); });
+    rejected([&] { GpuBudget::open_control(path, true); });
     pid_t waiters[2];
     for (int i = 0; i < 2; ++i) {
       waiters[i] = fork();
