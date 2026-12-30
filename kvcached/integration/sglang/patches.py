@@ -70,6 +70,7 @@ from kvcached.prefix_cache_retention import (
 )
 from kvcached.utils import (
     CONTIGUOUS_LAYOUT,
+    MAX_CACHED_SWA_TOKENS,
     PAGE_SIZE,
     KVCachedConfigError,
     KVCachePoolExhausted,
@@ -5973,6 +5974,7 @@ def _install_prefix_cache_retention_hooks(
             parallel_cache,
         )
 
+        @functools.wraps(enforce)
         def enforce_device_cache(cache: Any, limit: int) -> None:
             if not is_builtin_cache(cache) or getattr(cache, "linker", None) is not None:
                 return
@@ -6114,8 +6116,11 @@ class PureSWARadixCacheLimitPatch(RadixCacheLimitPatch):
 class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
     """Enforce KVCACHED_MAX_CACHED_TOKENS on a prefix cache that is not a
     RadixCache subclass, so RadixCacheLimitPatch alone leaves it unbounded.
-    The cap counts full-attention tokens, like RadixCache.evictable_size_.
+    FULL counts full-attention tokens, like RadixCache.evictable_size_.
+    Caches with native SWA accounting may opt into an independent SWA limit.
     """
+
+    supports_swa_limit = False
 
     @version_range(SGLANG_ALL_RANGE)
     def patch_radix_cache_limit(self, radix_cache_mod: types.ModuleType) -> bool:
@@ -6133,13 +6138,57 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
 
         from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 
+        max_swa = MAX_CACHED_SWA_TOKENS if self.supports_swa_limit and enable_kvcached() else -1
+        # SGLang 1.x names each window sub-pool; 0.5.x has a single SWA count.
+        windowed = hasattr(EvictParams(), "window_num_tokens")
+        if max_swa >= 0:
+            # PatchManager treats patch-time exceptions as optional hook failures.
+            # Validate only when SGLang constructs the selected cache.
+            original_init = cache_cls.__init__
+            accounting = (("window_sub_pools", "window_evictable_size") if windowed
+                          else ("swa_evictable_size",))
+
+            @functools.wraps(original_init)
+            def checked_init(cache: Any, *args: Any, **kwargs: Any) -> None:
+                if not all(callable(getattr(cache, name, None)) for name in accounting):
+                    raise KVCachedConfigError(
+                        "KVCACHED_MAX_CACHED_SWA_TOKENS requires native SWA cache "
+                        "accounting; set it to -1 to retain FULL-only cache limits"
+                    )
+                if not windowed:
+                    try:
+                        EvictParams(num_tokens=0, swa_num_tokens=0)
+                    except TypeError as exc:
+                        raise KVCachedConfigError(
+                            "KVCACHED_MAX_CACHED_SWA_TOKENS requires native SWA eviction "
+                            "parameters; set it to -1 to retain FULL-only cache limits"
+                        ) from exc
+                original_init(cache, *args, **kwargs)
+
+            cache_cls.__init__ = checked_init
+
+        def _swa_demand(self_rc: Any) -> Dict[str, Any]:
+            if max_swa < 0:
+                return {}
+            if windowed:
+                # Each window sub-pool is held to the same limit.
+                windows = {name: size - max_swa for name, _ in self_rc.window_sub_pools()
+                           if (size := self_rc.window_evictable_size(name)) > max_swa}
+                return {"window_num_tokens": windows} if windows else {}
+            swa_excess = self_rc.swa_evictable_size() - max_swa
+            return {"swa_num_tokens": swa_excess} if swa_excess > 0 else {}
+
         def _enforce(self_rc: Any, limit_tokens: int) -> None:
-            if limit_tokens < 0:
-                return
-            excess = self_rc.full_evictable_size() - limit_tokens
-            if excess > 0:
+            excess = max(0, self_rc.full_evictable_size() - limit_tokens) if limit_tokens >= 0 else 0
+            swa_demand = _swa_demand(self_rc)
+            if swa_demand:
+                # FULL eviction can also free SWA. Submit both demands together.
+                evict_prefix_cache(self_rc, EvictParams(num_tokens=excess, **swa_demand))
+            elif excess:
                 evict_prefix_cache(self_rc, EvictParams(num_tokens=excess))
 
+        if max_swa >= 0:
+            setattr(_enforce, "_kvcached_max_swa_tokens", max_swa)
         _install_prefix_cache_retention_hooks(
             self, cache_cls, original_cache_finished, _enforce)
 
@@ -6155,9 +6204,8 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
             cache_cls.reset = wrapped_reset
 
         logger.info(
-            "[kvcached] %s retention limit initialized at %d tokens",
-            self.target_class,
-            get_prefix_cache_retention_limit(),
+            "[kvcached] %s retention limits initialized at FULL=%d, SWA=%d tokens",
+            self.target_class, get_prefix_cache_retention_limit(), max_swa,
         )
         return True
 
@@ -6168,6 +6216,7 @@ class UnifiedRadixCacheLimitPatch(_FullTokenCacheLimitPatch):
     target_module = "sglang.srt.mem_cache.unified_radix_cache"
     target_class = "UnifiedRadixCache"
     patch_name = "unified_radix_cache_limit"
+    supports_swa_limit = True
 
 
 class SWARadixCacheLimitPatch(_FullTokenCacheLimitPatch):
@@ -6176,6 +6225,7 @@ class SWARadixCacheLimitPatch(_FullTokenCacheLimitPatch):
     target_module = "sglang.srt.mem_cache.swa_radix_cache"
     target_class = "SWARadixCache"
     patch_name = "swa_radix_cache_limit"
+    supports_swa_limit = True
 
 
 class MambaRadixCacheLimitPatch(_FullTokenCacheLimitPatch):
