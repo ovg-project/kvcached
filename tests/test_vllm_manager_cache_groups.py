@@ -16,6 +16,7 @@ import torch
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
@@ -460,3 +461,20 @@ def test_qsa_unified_plan_checks_post_rounding_capacity(monkeypatch):
     engine.model_config.max_model_len = engine.model_config.original_max_model_len = 127 * 64
     with pytest.raises(ValueError, match="max seq len"):
         hooks.plan_kv_cache(*args)
+
+
+def test_dflash_draft_group_geometry(monkeypatch):
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", False)
+    spec = AttentionSpec(block_size=64, num_kv_heads=8, head_size=128,
+                         head_size_v=128, dtype=torch.bfloat16)
+    full = FullAttentionManager.layer_config(spec)
+    draft = DFlashSlidingWindowManager.layer_config(
+        spec, sliding_window=1024, num_speculative_tokens=7,
+        max_in_flight_steps=1, num_lookahead_tokens=0)
+    groups = [KVCacheGroup.from_layers({"target": full}),
+              KVCacheGroup.from_layers({"draft0": draft, "draft1": draft})]
+    config = planning.get_kv_cache_config_from_groups(_engine(KVCacheLayout.LBNHC), groups, 64)
+    geometry = adapter.cache_geometry(config)
+    assert (geometry.block_size, geometry.page_bytes, geometry.num_pools) == (64, 262144, 2)
+    assert adapter.native_block_plan(config.kv_cache_groups) == (
+        (FullAttentionManager, 64), (DFlashSlidingWindowManager, 64))
