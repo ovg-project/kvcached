@@ -466,7 +466,7 @@ def test_native_release_kv_cache_trims_the_newly_unlocked_prefix(monkeypatch, st
     cache.claim_kv_row = claim_kv_row
     cache.insert_req = cache.checkpoint = cache.free_kv_row = Mock()
     cache.req_to_token_pool = cache.token_to_kv_pool_allocator = Mock()
-    req = Mock(skip_radix_cache_insert=False)
+    req = Mock(skip_radix_cache_insert=False, kv_rotation_base=None)
     req.kv.holds_kv, req.kv.is_kv_released = True, False
     req.owned_kv_len.return_value = 20
     flag = "checkpoint" if "checkpoint" in inspect.signature(release).parameters else "is_insert"
