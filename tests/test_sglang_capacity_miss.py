@@ -1985,6 +1985,16 @@ def test_decode_gate_evicts_the_same_amount_on_every_rank(monkeypatch, cpu_tenso
     assert ranks[0].token_manager.reserved == [1, 2, 3, 4]
 
 
+def test_pause_without_mode_delegates_without_a_budget_round(monkeypatch, cpu_tensors):
+    monkeypatch.setattr(FakeScheduler, "pause_generation", lambda self, recv_req: recv_req)
+    pipeline = Pipeline(monkeypatch, rows=4, mamba_slots=None, tokens=16, version="0.5.13")
+    monkeypatch.setattr(patches, "_sglang_budget_round",
+                        lambda *args: pytest.fail("unexpected budget round"))
+
+    request = types.SimpleNamespace()
+    assert pipeline.scheduler.pause_generation(request) is request
+
+
 def test_retract_pause_evicts_the_same_shortfall_across_ranks(monkeypatch, cpu_tensors):
     gloo = FakeGloo(2)
     _install_queue_groups(monkeypatch, gloo, world_size=2)

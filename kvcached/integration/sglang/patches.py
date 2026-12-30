@@ -5005,7 +5005,7 @@ class SchedulerSharedBudgetPatch(VersionAwarePatch, BasePatch):
     def _wrap_pause_generation(original: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(original)
         def _patched(self, recv_req):
-            if not enable_kvcached() or recv_req.mode != "retract":
+            if not enable_kvcached() or getattr(recv_req, "mode", None) != "retract":
                 return original(self, recv_req)
             # release_req evicts against available_size() outside the scheduling
             # loop. Agree on that count without posting a new admission demand.
