@@ -693,6 +693,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &kvcached::map_to_kv_tensors_with_result,
         "map_to_kv_tensors_with_result", py::arg("offsets"),
         py::arg("group_id") = 0, py::kw_only(), py::arg("bounded") = false);
+  m.def(
+      "observe_physical_budget",
+      [](const std::string &physical_device) {
+        kvcached::BudgetObservation state;
+        {
+          py::gil_scoped_release release;
+          state = kvcached::observe_physical_budget(physical_device);
+        }
+        py::dict result;
+        result["budget_bytes"] = state.budget_bytes;
+        result["last_sample_ns"] = state.last_sample_ns;
+        result["incomplete"] = state.incomplete;
+        py::list pools;
+        for (const auto &pool : state.pools) {
+          py::dict entry;
+          entry["generation"] = pool.generation;
+          entry["instance"] = pool.instance;
+          entry["group"] = pool.group;
+          entry["charged_bytes"] = pool.charged_bytes;
+          entry["resident_bytes"] = pool.resident_bytes;
+          entry["limit_bytes"] = pool.limit_bytes;
+          entry["revision"] = pool.revision;
+          entry["has_revision"] = pool.has_revision;
+          pools.append(entry);
+        }
+        result["pools"] = pools;
+        return result;
+      },
+      py::arg("physical_device"),
+      "Read a per-GPU ledger snapshot by PCI bus ID without sampling. "
+      "An incomplete result contains no usable values. Missing, initializing "
+      "or incompatible ledgers raise RuntimeError. For observation only.");
   m.def("physical_budget_state", &kvcached::physical_budget_state,
         py::arg("group_id") = 0);
   m.def("startup_physical_budget_state",

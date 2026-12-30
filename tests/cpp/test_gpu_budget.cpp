@@ -12,6 +12,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -67,6 +68,182 @@ struct ExitBudgetCleanup {
 };
 static ExitBudgetCleanup exit_cleanup;
 
+// Hold the observation lease until a different process has attached and
+// queried the same live ledger. Neither control mode needs to reset it.
+static void check_control_during_observation(const std::string &path) {
+  static int start[2];
+  static pid_t client;
+  assert(pipe(start) == 0);
+  client = fork();
+  assert(client >= 0);
+  if (!client) {
+    alarm(5);
+    await_pipe(start[0]);
+    auto reader = GpuBudget::open_control(path, true);
+    const auto observed = reader->observe_control("observed");
+    auto engine = GpuBudget::open_control(path);
+    const auto queried = engine->query_control("observed");
+    assert(observed.generation && observed.generation == queried.generation);
+    _exit(0);
+  }
+  GpuBudget::observation_test_hook = [](int) {
+    signal_pipe(start[1]);
+    child_ok(client);
+  };
+  const auto state = observe_gpu_budget(path);
+  GpuBudget::observation_test_hook = nullptr;
+  assert(!state.incomplete && state.pools.size() == 1);
+  close(start[0]);
+  close(start[1]);
+}
+
+static void check_observation(const std::string &path) {
+  unlink(path.c_str());
+  rejected([&] { observe_gpu_budget(path); });
+  assert(access(path.c_str(), F_OK) != 0); // reader never creates a ledger
+  rejected(
+      [&] { observe_gpu_budget(std::filesystem::path(path).parent_path()); });
+  unsigned samples = 0;
+  auto budget = GpuBudget::connect(path, [&] {
+    ++samples;
+    return 8 * page;
+  });
+  auto slot = budget->register_pool("observed", 7);
+  check_control_during_observation(path);
+  // dup keeps the same open file description alive, just as fork does.
+  // A new connection must be able to take the layout lease on either exit.
+  static int inherited;
+  static bool fail;
+  for (bool inject : {false, true}) {
+    inherited = -1;
+    fail = inject;
+    GpuBudget::observation_test_hook = [](int fd) {
+      inherited = dup(fd);
+      assert(inherited >= 0);
+      assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
+      if (fail)
+        throw std::runtime_error("injected observation failure");
+    };
+    if (fail)
+      rejected([&] { observe_gpu_budget(path); });
+    else
+      assert(!observe_gpu_budget(path).incomplete);
+    GpuBudget::observation_test_hook = nullptr;
+    int probe = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    assert(probe >= 0 && inherited >= 0);
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    lock.l_start = 2;
+    lock.l_len = 1;
+    assert(fcntl(probe, F_OFD_SETLK, &lock) == 0);
+    close(probe);
+    close(inherited);
+  }
+  auto grant = budget->grant(slot, page);
+  budget->set_instance_limit(slot, 4 * page, 9);
+  const auto before = budget->snapshot(slot);
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0 && flock(fd, LOCK_EX) == 0);
+  // A separate process holds the ledger lock across open, mapping and reads.
+  // If observation accidentally takes it, the bounded child dies, not hangs CI.
+  auto child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(5);
+    const auto state = observe_gpu_budget(path);
+    assert(!state.incomplete && state.pools.size() == 1);
+    assert(state.budget_bytes == 8 * page);
+    assert(state.last_sample_ns != 0);
+    const auto &pool = state.pools.front();
+    assert(pool.instance == "observed" && pool.group == 7);
+    assert(pool.charged_bytes == page && pool.limit_bytes == 4 * page);
+    assert(pool.has_revision && pool.revision == 9);
+    _exit(0);
+  }
+  child_ok(child);
+  assert(flock(fd, LOCK_UN) == 0);
+  close(fd);
+  const auto pending = observe_gpu_budget(path);
+  assert(!pending.incomplete && pending.pools.size() == 1);
+  const auto first = pending.pools.front().generation;
+  assert(pending.pools.front().resident_bytes == 0);
+  const auto after = budget->snapshot(slot);
+  assert(after.sync_acquisitions == before.sync_acquisitions + 1);
+  assert(samples == 1);
+  auto receipt = grant->take(page);
+  BudgetReceipt::set_resident({receipt.get()}, true);
+  const auto resident = observe_gpu_budget(path);
+  assert(resident.pools.at(0).resident_bytes == page);
+  assert(resident.pools.at(0).charged_bytes == page);
+  BudgetReceipt::set_resident({receipt.get()}, false);
+  receipt->release();
+  receipt.reset(); // Drop the allocator reference before testing slot reuse.
+  grant.reset();
+  auto next = budget->register_pool("observed", 8);
+  auto other = budget->register_pool("other", 7);
+  auto another = budget->grant(other, 2 * page);
+  const auto all = observe_gpu_budget(path);
+  assert(!all.incomplete && all.pools.size() == 3 && next != slot);
+  assert(all.pools.at(0).charged_bytes == 0);
+  assert(all.pools.at(1).group == 8 && all.pools.at(1).generation == first);
+  assert(all.pools.at(1).revision == 9 &&
+         all.pools.at(1).limit_bytes == 4 * page);
+  assert(all.pools.at(2).instance == "other" && !all.pools.at(2).has_revision);
+  assert(all.pools.at(2).charged_bytes == 2 * page);
+  another.reset();
+  auto keeper = GpuBudget::connect(path, [] { return 0; });
+  budget.reset();
+  assert(observe_gpu_budget(path).pools.empty());
+  auto replacement = GpuBudget::connect(path, [] { return 0; });
+  auto replacement_slot = replacement->register_pool("replacement", -3);
+  assert(replacement_slot == slot);
+  auto reused = observe_gpu_budget(path).pools.front();
+  assert(reused.generation != first && reused.instance == "replacement");
+  assert(reused.group == -3 && !reused.has_revision);
+  assert(reused.charged_bytes == 0 && reused.limit_bytes == UINT64_MAX);
+  replacement.reset();
+  // Exercise slot reuse concurrent with atomic payload reads. These are
+  // constructed race regressions, not a serving reproduction.
+  std::atomic<bool> finished{false};
+  std::thread writer([&] {
+    for (unsigned i = 0; i < 500; ++i) {
+      auto owner = GpuBudget::connect(path, [] { return 0; });
+      const bool alternate = i % 2;
+      auto index = owner->register_pool(alternate ? "aaaaaaaa" : "bbbbbbbb",
+                                        alternate ? 1 : 2);
+      auto held = owner->grant(index, page);
+      owner->set_instance_limit(index, 2 * page, i);
+    }
+    finished = true;
+  });
+  do {
+    try {
+      for (const auto &pool : observe_gpu_budget(path).pools) {
+        assert((pool.instance == "aaaaaaaa" && pool.group == 1) ||
+               (pool.instance == "bbbbbbbb" && pool.group == 2));
+        assert(pool.charged_bytes <= page);
+      }
+    } catch (const std::runtime_error &error) {
+      // connect() temporarily owns the initialization lease. Only this
+      // documented nonblocking-open failure is allowed by the race test.
+      assert(std::string(error.what())
+                 .find("KV budget observation initializing:") == 0);
+    }
+  } while (!finished);
+  writer.join();
+  keeper.reset();
+  rejected([&] { observe_gpu_budget(path); }); // no epoch resurrection
+  rejected([&] { GpuBudget::open_control(path, true); });
+  rejected([&] { GpuBudget::open_control(path); });
+  auto fresh = GpuBudget::connect(path, [] { return 3 * page; });
+  assert(observe_gpu_budget(path).budget_bytes == 3 * page);
+  fresh.reset();
+  unlink(path.c_str());
+  std::cout
+      << "PASS observation: no flock/sample, reuse, concurrent lifecycle\n";
+}
+
 static void check_interrupted_initialization(const std::string &path) {
   for (bool crash : {false, true}) {
     {
@@ -93,6 +270,8 @@ static void check_interrupted_initialization(const std::string &path) {
       _exit(0);
     }
     await_pipe(sampling[0]);
+    rejected([&] { observe_gpu_budget(path); });
+    rejected([&] { GpuBudget::open_control(path, true); });
     pid_t waiters[2];
     for (int i = 0; i < 2; ++i) {
       waiters[i] = fork();
@@ -689,6 +868,8 @@ static void check_observation_retry(const std::string &path) {
   }
   child_ok(child);
   const auto started = std::chrono::steady_clock::now();
+  const auto busy = observe_gpu_budget(ledger);
+  assert(busy.incomplete && busy.pools.empty() && busy.budget_bytes == 0);
   assert(observer->observe_control("observe-dead-writer").status ==
          "unavailable");
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
@@ -1175,6 +1356,7 @@ int main() {
         close(fd);
     }
   }
+  check_observation(path);
   check_interrupted_initialization(path);
   check_capacity_recovery(path);
   check_owner_retirement(path);

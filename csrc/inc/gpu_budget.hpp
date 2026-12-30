@@ -115,6 +115,30 @@ struct ControlUpdate {
   std::optional<bool> allow_running_reclaim = {};
 };
 
+// One published ledger revision. Charges include reservations and pending
+// refunds. Only resident_bytes has a residency certificate.
+struct BudgetPoolObservation {
+  uint64_t generation;
+  std::string instance;
+  int64_t group;
+  uint64_t charged_bytes;
+  uint64_t resident_bytes;
+  uint64_t limit_bytes;
+  uint64_t revision;
+  bool has_revision;
+};
+
+struct BudgetObservation {
+  uint64_t budget_bytes = 0;
+  uint64_t last_sample_ns = 0;
+  // A busy writer exhausted the bounded retry. No partial inventory is
+  // returned.
+  bool incomplete = false;
+  std::vector<BudgetPoolObservation> pools;
+};
+
+BudgetObservation observe_gpu_budget(const std::string &path);
+
 struct BudgetSnapshot {
   uint64_t budget_bytes = 0;
   uint64_t charged_bytes = 0;
@@ -324,6 +348,7 @@ public:
   void end_mutation();
   void refund(size_t slot, uint64_t bytes);
 #ifdef KVCACHED_BUDGET_TESTING
+  static inline thread_local void (*observation_test_hook)(int) = nullptr;
   void set_grant_test_hook(void (*hook)()) { grant_test_hook_ = hook; }
   void set_accounting_test_hook(void (*hook)(int)) {
     accounting_test_hook_ = hook;
@@ -354,6 +379,7 @@ private:
                                  StartupSample *startup = nullptr) const;
   void change_resident(size_t slot, uint64_t bytes, bool resident,
                        bool restoring);
+  friend BudgetObservation observe_gpu_budget(const std::string &path);
   struct Shared;
   struct Locked;
   struct LocalMutation {

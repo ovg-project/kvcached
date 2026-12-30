@@ -71,6 +71,17 @@ int lease(int fd, short type, bool wait, off_t start = 0) {
   return -1;
 #endif
 }
+// Call with the layout lease held. Probe without taking byte 0: a control
+// attachment must not make an otherwise idle ledger look live to another.
+bool has_live_epoch(int fd) {
+  struct flock usage{};
+  usage.l_type = F_WRLCK;
+  usage.l_whence = SEEK_SET;
+  usage.l_len = 1;
+  if (fcntl(fd, F_OFD_GETLK, &usage) < 0)
+    throw system_error("inspect KV budget epoch");
+  return usage.l_type == F_RDLCK;
+}
 // Serialize only samplers from sample start through publication. Grants,
 // refunds and owner retirement never inspect or wait on this lease. Process
 // death releases it, so a crashed sampler cannot leave a persistent gate.
@@ -284,13 +295,11 @@ GpuBudget::GpuBudget(const std::string &path, bool observe)
   if (fd_ < 0)
     throw system_error("open live KV control");
   try {
-    // Serialize with epoch initialization, then require an existing user.
-    if (lease(fd_, F_WRLCK, !observe, 2) < 0)
+    // Exclude initialization, but allow concurrent control and inventory reads.
+    if (lease(fd_, F_RDLCK, !observe, 2) < 0)
       throw system_error("lock KV control attachment");
-    if (lease(fd_, F_WRLCK, false) == 0)
+    if (!has_live_epoch(fd_))
       throw std::runtime_error("KV control instance is not running");
-    if (errno != EAGAIN && errno != EACCES)
-      throw system_error("inspect live KV control");
     if (lease(fd_, F_RDLCK, true) < 0)
       throw system_error("retain live KV control");
     {
@@ -1382,36 +1391,22 @@ InstanceControl GpuBudget::query_control(const std::string &instance,
   return state;
 }
 
-InstanceControl GpuBudget::observe_control(const std::string &instance) {
-  check_owner();
-  InstanceControl unavailable;
-  unavailable.status = unavailable.convergence = "unavailable";
+// Use the same publication boundary for per-instance and whole-device reads.
+// A writer can recycle a pool or change a limit while its words are copied.
+template <class Data, class Hook, class Read>
+static bool read_published(const Data &shared, Hook on_read, Read read) {
   constexpr uint64_t retry_ns = 1000000;
   uint64_t deadline = 0;
   while (true) {
-    const uint64_t before = shared_->sequence;
-#ifdef KVCACHED_BUDGET_TESTING
-    accounting_test_hook(81);
-#endif
+    const uint64_t before = shared.sequence;
+    on_read();
     if (!(before & 1)) {
-      // Bounded, atomic copy: never wait for a writer. The sequence rejects
-      // slot reuse or interleaved revisions; copied words remain race-free.
-      auto snapshot = std::make_unique<Shared>(*shared_);
-      InstanceControl result = unavailable;
-      for (size_t i = 0; i < kInstances; ++i) {
-        if (snapshot->instances[i].valid &&
-            instance == snapshot->instances[i].name_string()) {
-          result = control_state_locked(i, SIZE_MAX, snapshot.get());
-          break;
-        }
+      auto snapshot = std::make_unique<Data>(shared);
+      if (shared.sequence == before) {
+        read(*snapshot);
+        if (shared.sequence == before)
+          return true;
       }
-      struct stat held{}, current{};
-      if (fstat(fd_, &held) < 0 || lstat(path_.c_str(), &current) < 0 ||
-          held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
-          !S_ISREG(current.st_mode))
-        return unavailable;
-      if (shared_->sequence == before)
-        return result;
     }
     // A dead writer can stay odd; a descheduled first attempt still gets the
     // full retry budget.
@@ -1419,9 +1414,115 @@ InstanceControl GpuBudget::observe_control(const std::string &instance) {
     if (!deadline)
       deadline = now + retry_ns;
     else if (now >= deadline)
-      return unavailable;
+      return false;
     std::this_thread::yield();
   }
+}
+
+InstanceControl GpuBudget::observe_control(const std::string &instance) {
+  check_owner();
+  InstanceControl unavailable;
+  unavailable.status = unavailable.convergence = "unavailable";
+  auto result = unavailable;
+  const bool stable = read_published(
+      *shared_, [this] { accounting_test_hook(81); },
+      [&](const Shared &snapshot) {
+        result = unavailable;
+        for (size_t i = 0; i < kInstances; ++i) {
+          if (snapshot.instances[i].valid &&
+              instance == snapshot.instances[i].name_string()) {
+            result = control_state_locked(i, SIZE_MAX, &snapshot);
+            break;
+          }
+        }
+      });
+  struct stat held{}, current{};
+  if (!stable || fstat(fd_, &held) < 0 || lstat(path_.c_str(), &current) < 0 ||
+      held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
+      !S_ISREG(current.st_mode))
+    return unavailable;
+  return result;
+}
+
+BudgetObservation observe_gpu_budget(const std::string &path) {
+  using Shared = GpuBudget::Shared;
+  struct Mapping {
+    int fd = -1;
+    bool leased = false;
+    const Shared *data = nullptr;
+    ~Mapping() {
+      if (data)
+        munmap(const_cast<Shared *>(data), sizeof(Shared));
+      // A fork-only child may retain the open file description after close.
+      if (leased)
+        lease(fd, F_UNLCK, false, 2);
+      if (fd >= 0)
+        close(fd);
+    }
+  } mapping;
+  mapping.fd =
+      open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (mapping.fd < 0)
+    throw system_error("open KV budget observation");
+  struct stat opened{};
+  if (fstat(mapping.fd, &opened) < 0 || !S_ISREG(opened.st_mode))
+    throw std::runtime_error("expected a regular KV budget file");
+  // Pin the layout against reset/truncation, but never acquire an epoch
+  // lease ourselves. Concurrent observers must not keep a dead epoch alive.
+  if (lease(mapping.fd, F_RDLCK, false, 2) < 0)
+    throw system_error("KV budget observation initializing");
+  mapping.leased = true;
+#ifdef KVCACHED_BUDGET_TESTING
+  if (GpuBudget::observation_test_hook)
+    GpuBudget::observation_test_hook(mapping.fd);
+#endif
+  auto validate = [&] {
+    if (!has_live_epoch(mapping.fd))
+      throw std::runtime_error("KV budget observation has no live epoch");
+    struct stat held{}, current{};
+    if (fstat(mapping.fd, &held) < 0 || lstat(path.c_str(), &current) < 0 ||
+        !S_ISREG(held.st_mode) || !S_ISREG(current.st_mode) ||
+        held.st_dev != current.st_dev || held.st_ino != current.st_ino ||
+        held.st_size != static_cast<off_t>(sizeof(Shared)))
+      throw std::runtime_error(
+          "unavailable or incompatible KV budget observation");
+  };
+  validate();
+  void *address =
+      mmap(nullptr, sizeof(Shared), PROT_READ, MAP_SHARED, mapping.fd, 0);
+  if (address == MAP_FAILED)
+    throw system_error("map KV budget observation");
+  mapping.data = static_cast<const Shared *>(address);
+  const auto &shared = *mapping.data;
+  if (shared.magic != kMagic)
+    throw std::runtime_error("incompatible KV budget observation protocol");
+
+  BudgetObservation result;
+  const bool stable = read_published(
+      shared, [] {},
+      [&](const Shared &snapshot) {
+        result.pools.clear();
+        result.budget_bytes = snapshot.budget;
+        result.last_sample_ns = snapshot.last_sample_ns;
+        for (const auto &pool : snapshot.pools) {
+          if (!pool.owner)
+            continue;
+          const size_t slot = pool.instance;
+          if (slot >= kInstances || !snapshot.instances[slot].valid)
+            throw std::runtime_error("invalid KV budget instance reference");
+          const auto &instance = snapshot.instances[slot];
+          result.pools.push_back({instance.generation, instance.name_string(),
+                                  pool.group, pool.charged, pool.resident,
+                                  instance.limit, instance.revision,
+                                  instance.has_revision != 0});
+        }
+      });
+  validate();
+  if (!stable) {
+    result = {};
+    result.incomplete = true;
+  }
+  return result;
 }
 
 InstanceControl GpuBudget::control_state(size_t slot) {
