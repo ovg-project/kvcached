@@ -205,6 +205,50 @@ def test_component_limits_are_independent(
     assert cache.evicted == ([] if expected is None else [expected])
 
 
+@dataclasses.dataclass
+class WindowEvictParams:
+    """SGLang 1.x: one demand per named window sub-pool, no swa_num_tokens."""
+    num_tokens: int = 0
+    mamba_num: int = 0
+    window_num_tokens: dict = dataclasses.field(default_factory=dict)
+
+
+def _window_modules(monkeypatch, full_evictable, windows):
+    mod, cache_cls = _modules(monkeypatch, full_evictable, PATCHES[0])
+    base: Any = sys.modules["sglang.srt.mem_cache.base_prefix_cache"]
+    base.EvictParams = WindowEvictParams
+    del cache_cls.swa_evictable_size
+    cache_cls.window_sub_pools = lambda self: tuple((name, 4) for name in windows)
+    cache_cls.window_evictable_size = lambda self, name: windows[name]
+    return mod, cache_cls
+
+
+@pytest.mark.parametrize("full_cap,swa_cap,full,windows,expected", [
+    (-1, 4, 20000, {"swa": 12}, WindowEvictParams(window_num_tokens={"swa": 8})),
+    (4, 4, 12, {"swa": 12}, WindowEvictParams(num_tokens=8, window_num_tokens={"swa": 8})),
+    (4, 4, 12, {"swa": 4}, WindowEvictParams(num_tokens=8)),
+    (-1, 4, 0, {"a": 12, "b": 2}, WindowEvictParams(window_num_tokens={"a": 8})),
+    (-1, 0, 0, {"a": 3, "b": 5}, WindowEvictParams(window_num_tokens={"a": 3, "b": 5})),
+    (4, 4, 4, {"swa": 4}, None),
+])
+def test_window_limits_on_sglang_1x(monkeypatch, full_cap, swa_cap, full, windows, expected):
+    mod, cache_cls = _window_modules(monkeypatch, full, windows)
+    monkeypatch.setattr(sgl_patches, "MAX_CACHED_SWA_TOKENS", swa_cap)
+    _apply(monkeypatch, mod, full_cap, PATCHES[0])
+    cache = cache_cls()
+    cache.cache_finished_req("req")
+    assert cache.evicted == ([] if expected is None else [expected])
+
+
+def test_window_limit_requires_window_accounting(monkeypatch):
+    mod, cache_cls = _window_modules(monkeypatch, 0, {"swa": 12})
+    del cache_cls.window_evictable_size
+    monkeypatch.setattr(sgl_patches, "MAX_CACHED_SWA_TOKENS", 4)
+    _apply(monkeypatch, mod, -1, PATCHES[0])
+    with pytest.raises(KVCachedConfigError, match="set it to -1"):
+        cache_cls()
+
+
 def test_disabled_kvcached_leaves_native_swa_prefixes_alone(monkeypatch):
     monkeypatch.setenv("ENABLE_KVCACHED", "0")
     monkeypatch.setattr(sgl_patches, "MAX_CACHED_SWA_TOKENS", 0)
@@ -272,6 +316,7 @@ def test_unsupported_swa_contract_through_patch_manager(monkeypatch, missing, ca
         @dataclasses.dataclass
         class FullOnlyParams:
             num_tokens: int = 0
+            mamba_num: int = 0
 
         monkeypatch.setattr(sys.modules["sglang.srt.mem_cache.base_prefix_cache"],
                             "EvictParams", FullOnlyParams)

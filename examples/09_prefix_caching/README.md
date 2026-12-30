@@ -52,8 +52,9 @@ export KVCACHED_MAX_CACHED_SWA_TOKENS=4000
 The SWA default is `-1` (unlimited), preserving existing behavior. Any negative
 value leaves that component unlimited, `0` requests eviction of all its
 evictable tokens after request completion, and a positive value sets its token
-limit. FULL may be unlimited while SWA is limited. The SWA setting has no effect
-on vLLM, plain `RadixCache`, or `MambaRadixCache`.
+limit. FULL may be unlimited while SWA is limited. On SGLang 1.x, which keeps
+one sub-pool per window size, each window sub-pool gets this limit separately.
+The SWA setting has no effect on vLLM, plain `RadixCache`, or `MambaRadixCache`.
 
 These are **logical evictable-token limits**, not GPU-byte quotas or limits on
 active requests. After native request completion releases its references, the

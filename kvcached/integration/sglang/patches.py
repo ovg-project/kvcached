@@ -6139,35 +6139,51 @@ class _FullTokenCacheLimitPatch(RadixCacheLimitPatch):
         from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 
         max_swa = MAX_CACHED_SWA_TOKENS if self.supports_swa_limit and enable_kvcached() else -1
+        # SGLang 1.x names each window sub-pool; 0.5.x has a single SWA count.
+        windowed = hasattr(EvictParams(), "window_num_tokens")
         if max_swa >= 0:
             # PatchManager treats patch-time exceptions as optional hook failures.
             # Validate only when SGLang constructs the selected cache.
             original_init = cache_cls.__init__
+            accounting = (("window_sub_pools", "window_evictable_size") if windowed
+                          else ("swa_evictable_size",))
 
             @functools.wraps(original_init)
             def checked_init(cache: Any, *args: Any, **kwargs: Any) -> None:
-                if not callable(getattr(cache, "swa_evictable_size", None)):
+                if not all(callable(getattr(cache, name, None)) for name in accounting):
                     raise KVCachedConfigError(
                         "KVCACHED_MAX_CACHED_SWA_TOKENS requires native SWA cache "
                         "accounting; set it to -1 to retain FULL-only cache limits"
                     )
-                try:
-                    EvictParams(num_tokens=0, swa_num_tokens=0)
-                except TypeError as exc:
-                    raise KVCachedConfigError(
-                        "KVCACHED_MAX_CACHED_SWA_TOKENS requires native SWA eviction "
-                        "parameters; set it to -1 to retain FULL-only cache limits"
-                    ) from exc
+                if not windowed:
+                    try:
+                        EvictParams(num_tokens=0, swa_num_tokens=0)
+                    except TypeError as exc:
+                        raise KVCachedConfigError(
+                            "KVCACHED_MAX_CACHED_SWA_TOKENS requires native SWA eviction "
+                            "parameters; set it to -1 to retain FULL-only cache limits"
+                        ) from exc
                 original_init(cache, *args, **kwargs)
 
             cache_cls.__init__ = checked_init
 
+        def _swa_demand(self_rc: Any) -> Dict[str, Any]:
+            if max_swa < 0:
+                return {}
+            if windowed:
+                # Each window sub-pool is held to the same limit.
+                windows = {name: size - max_swa for name, _ in self_rc.window_sub_pools()
+                           if (size := self_rc.window_evictable_size(name)) > max_swa}
+                return {"window_num_tokens": windows} if windows else {}
+            swa_excess = self_rc.swa_evictable_size() - max_swa
+            return {"swa_num_tokens": swa_excess} if swa_excess > 0 else {}
+
         def _enforce(self_rc: Any, limit_tokens: int) -> None:
             excess = max(0, self_rc.full_evictable_size() - limit_tokens) if limit_tokens >= 0 else 0
-            swa_excess = max(0, self_rc.swa_evictable_size() - max_swa) if max_swa >= 0 else 0
-            if swa_excess:
+            swa_demand = _swa_demand(self_rc)
+            if swa_demand:
                 # FULL eviction can also free SWA. Submit both demands together.
-                evict_prefix_cache(self_rc, EvictParams(num_tokens=excess, swa_num_tokens=swa_excess))
+                evict_prefix_cache(self_rc, EvictParams(num_tokens=excess, **swa_demand))
             elif excess:
                 evict_prefix_cache(self_rc, EvictParams(num_tokens=excess))
 
