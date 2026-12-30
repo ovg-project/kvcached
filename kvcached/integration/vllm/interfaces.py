@@ -9,7 +9,7 @@ import torch
 from kvcached import runtime_reservations
 from kvcached.device import current_device_string, get_device_module
 from kvcached.kv_cache_manager import KVCacheManager
-from kvcached.kv_geometry import PAGE_GRANULARITY
+from kvcached.kv_geometry import PAGE_GRANULARITY, backing_blocks_for_capacity
 from kvcached.observability import (
     RuntimeReservationSnapshot,
     build_runtime_snapshot,
@@ -1114,9 +1114,10 @@ def _validate_registered_managers(group_id: int, record: Dict[str, int]) -> None
     for manager, _ in get_registered_kv_cache_pools(integration="vllm"):
         if manager.group_id != group_id:
             continue
+        logical_blocks = getattr(manager, "max_block_id", None)
         _validate_manager_against_created_tensors(
             record,
-            manager.num_blocks,
+            manager.num_blocks if logical_blocks is None else logical_blocks,
             manager.block_mem_size,
             manager.num_layers,
             manager.num_kv_buffers,
@@ -1197,17 +1198,20 @@ def _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_
     resolved_page_size = get_page_size_for_block(block_bytes, PAGE_SIZE) if page_size is None else page_size
     if page_size is not None and (page_size <= 0 or page_size % PAGE_GRANULARITY):
         raise KVCachedConfigError("Manager page size must be a positive multiple of 2 MiB")
-    num_blocks = _resolve_manager_num_blocks(
+    logical_num_blocks = _resolve_manager_num_blocks(
         num_blocks, block_size, cell_size, num_layers, num_kv_buffers, group_id, resolved_page_size
     )
-    if page_size is not None and num_blocks * block_bytes < page_size:
+    if page_size is not None and logical_num_blocks * block_bytes < page_size:
         minimum = (page_size + block_bytes - 1) // block_bytes
         raise KVCachedConfigError(
-            f"KV pool has {num_blocks} blocks and needs at least {minimum} for one physical page"
+            f"KV pool has {logical_num_blocks} blocks and needs at least {minimum} for one physical page"
         )
+    backing_num_blocks = backing_blocks_for_capacity(
+        logical_num_blocks, block_bytes, resolved_page_size
+    )
 
     manager = KVCacheManager(
-        num_blocks,
+        backing_num_blocks,
         block_size,
         cell_size,
         num_layers,
@@ -1220,6 +1224,8 @@ def _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_
         pool_name=pool_name,
         defer_physical_release=_async_sched,
         page_size=resolved_page_size,
+        logical_num_blocks=logical_num_blocks,
+        max_block_id=logical_num_blocks,
         permanent_block_ids=permanent_block_ids,
         reserve_padding_together=bool(permanent_block_ids),
     )

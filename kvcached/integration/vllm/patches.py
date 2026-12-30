@@ -789,7 +789,7 @@ class ElasticBlockPoolPatch(VersionAwarePatch, BasePatch):
 
                 self.num_gpu_blocks = num_gpu_blocks
                 self._qsa_allocatable_blocks = (
-                    mrv2_geometry.allocatable_blocks(num_gpu_blocks)
+                    max(0, num_gpu_blocks - 1)
                     if mrv2_geometry is not None and mrv2_geometry.has_qsa_ring else None
                 )
                 # Request.block_hashes are computed at hash_block_size, which

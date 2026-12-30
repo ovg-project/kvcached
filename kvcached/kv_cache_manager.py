@@ -2454,7 +2454,13 @@ class KVCacheManager:
                         budget = min(virtual_free_pages, physical_free_pages + self.page_allocator.get_num_reserved_pages())
                         blocks_from_free_pages = (sum(map(len, layout.resident(self)))
                                                   + layout.growth_capacity(self, budget))
-                elif self.page_size % self.block_mem_size == 0:
+                elif (
+                    self.page_size % self.block_mem_size == 0
+                    and (
+                        getattr(self, "max_block_id", None) is None
+                        or (self.max_block_id * self.block_mem_size) % self.page_size == 0
+                    )
+                ):
                     free_pages = min(
                         virtual_free_pages,
                         physical_free_pages
