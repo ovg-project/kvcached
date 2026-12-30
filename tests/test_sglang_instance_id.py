@@ -177,7 +177,9 @@ async def test_restart_behind_uvicorn_root_path(monkeypatch, root_path):
 @pytest.fixture
 async def engine(monkeypatch):
     backend = SimpleNamespace(instance="original", status=200, calls=[], blocked=None,
-                              block_path="/model_info", health_status=200, health_id=None)
+                              block_path="/model_info", health_status=200, health_id=None,
+                              released=None, resumes=0, reloads=0, completions=0,
+                              reload_status=200, omit_released=False)
 
     async def dispatch(request):
         backend.calls.append(request.path)
@@ -193,12 +195,30 @@ async def engine(monkeypatch):
         if request.path in ("/resume_memory_occupation", "/update_weights_from_disk"):
             assert request.headers.get(INSTANCE_HEADER) == backend.instance
         headers = {INSTANCE_HEADER: backend.instance} if backend.instance else {}
+        if request.path == "/release_memory_occupation":
+            backend.released = backend.instance
+        elif request.path == "/resume_memory_occupation":
+            backend.resumes += 1
+            backend.released = None
+        elif request.path == "/update_weights_from_disk":
+            backend.reloads += 1
+            if backend.reload_status != 200:
+                return web.Response(status=backend.reload_status, headers=headers)
+        elif (request.path == "/model_info" and request.headers.get(STATE_HEADER)
+              and not backend.omit_released):
+            headers[RELEASED_HEADER] = "1" if backend.released == backend.instance else "0"
+        elif request.path in ("/v1/completions", "/v1/chat/completions"):
+            if backend.released == backend.instance:
+                return web.Response(status=503, text="scheduler died")
+            backend.completions += 1
+            return web.json_response({"choices": []}, headers=headers)
         return web.json_response({"choices": []}, status=backend.status, headers=headers)
 
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", dispatch)
     async with TestServer(app) as server:
         models = {"m": {"host": server.host, "port": server.port}}
+        backend.host, backend.port = server.host, server.port
         monkeypatch.setattr(frontend_module, "set_ulimit", lambda: None)
         config = frontend_module.SleepConfig(min_sleep_duration=0, sglang_models_config=models)
         frontend = frontend_module.MultiLLMFrontend(0, models, config)
@@ -580,3 +600,141 @@ async def test_manual_sleep_after_restart_releases_the_new_instance(engine):
     assert engine.calls == ["/release_memory_occupation", "/model_info", "/health",
                             "/release_memory_occupation", "/model_info", "/model_info",
                             "/resume_memory_occupation", "/update_weights_from_disk"]
+
+
+RELEASED_HEADER = "X-KVCached-Memory-Released"
+STATE_HEADER = "X-KVCached-Memory-State"
+
+
+@asynccontextmanager
+async def _controller(engine, monkeypatch):
+    monkeypatch.setattr(frontend_module, "set_ulimit", lambda: None)
+    model = {"host": engine.host, "port": engine.port}
+    config = frontend_module.SleepConfig(
+        min_sleep_duration=0, sglang_models_config={"m": model})
+    frontend = frontend_module.MultiLLMFrontend(0, {"m": model}, config)
+    try:
+        async with TestServer(frontend.app) as controller:
+            yield controller.port
+    finally:
+        await frontend.router.close()
+
+
+async def _completions(port, count):
+    return [(await _post(port, "/v1/completions",
+                         {"model": "m", "prompt": "hi"}))[0]
+            for _ in range(count)]
+
+
+async def test_router_restart_while_asleep_wakes_on_first_request(
+        engine, monkeypatch):
+    async with _controller(engine, monkeypatch) as port:
+        assert (await _post(port, "/action/sleep/m"))[0] == 200
+    async with _controller(engine, monkeypatch) as port:
+        assert await _completions(port, 2) == [200, 200]
+    assert engine.completions == 2
+    assert engine.resumes == 1 and engine.reloads == 1
+
+
+@pytest.mark.parametrize("omit_released,reload_status",
+                         [(False, 200), (False, 401), (True, 200)])
+async def test_fresh_router_awake_engine_needs_no_resume_or_reload(
+        engine, monkeypatch, omit_released, reload_status):
+    engine.omit_released, engine.reload_status = omit_released, reload_status
+    async with _controller(engine, monkeypatch) as port:
+        assert await _completions(port, 2) == [200, 200]
+    assert engine.completions == 2
+    assert engine.resumes == 0 and engine.reloads == 0
+    assert engine.calls.count("/model_info") == 1
+
+
+async def test_failed_weight_reload_answers_503_until_reload_succeeds(
+        engine, monkeypatch):
+    async with _controller(engine, monkeypatch) as port:
+        assert (await _post(port, "/action/sleep/m"))[0] == 200
+        engine.reload_status = 400
+        assert await _completions(port, 2) == [503, 503]
+        engine.reload_status = 200
+        assert await _completions(port, 1) == [200]
+    assert engine.completions == 1
+
+
+async def test_model_info_queries_scheduler_only_with_the_request_header():
+    calls = 0
+
+    async def get_state():
+        nonlocal calls
+        calls += 1
+        return [{"offload_tags": ["kvcache"]}]
+
+    manager = SimpleNamespace(server_status="up", gracefully_exit=False,
+                              get_internal_state=get_state)
+    state = SimpleNamespace(tokenizer_manager=manager, scheduler_info={})
+    server = Mock(ServerStatus=SimpleNamespace(Starting="starting"),
+                  get_global_state=Mock(return_value=state))
+    patch_http_server(server)
+    middleware = server.app.add_middleware.call_args.args[0]
+    server._setup_and_run_http_server(None, manager, None, SimpleNamespace(),
+                                      [state.scheduler_info])
+    header = RELEASED_HEADER.lower().encode()
+
+    async def request(headers):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200})
+
+        send = AsyncMock()
+        await middleware(app)({"type": "http", "method": "GET", "root_path": "",
+                               "path": "/model_info", "headers": headers}, None, send)
+        return dict(send.call_args.args[0]["headers"]).get(header)
+
+    assert await request(()) is None and calls == 0
+    asked = [(STATE_HEADER.lower().encode(), b"1")]
+    assert await request(asked) == b"1" and calls == 1
+
+
+async def test_slow_state_probe_is_not_cancelled_and_a_later_call_works():
+    started, release = asyncio.Event(), asyncio.Event()
+    finished = []
+    calls = 0
+
+    async def get_state():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+            finished.append(calls)
+        return [{"offload_tags": ["kvcache"]}]
+
+    manager = SimpleNamespace(server_status="up", gracefully_exit=False,
+                              get_internal_state=get_state)
+    state = SimpleNamespace(tokenizer_manager=manager, scheduler_info={})
+    server = Mock(ServerStatus=SimpleNamespace(Starting="starting"),
+                  get_global_state=Mock(return_value=state))
+    patch_http_server(server)
+    middleware = server.app.add_middleware.call_args.args[0]
+    server._setup_and_run_http_server(None, manager, None, SimpleNamespace(),
+                                      [state.scheduler_info])
+    header = RELEASED_HEADER.lower().encode()
+
+    async def request():
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200})
+
+        send = AsyncMock()
+        await middleware(app)({"type": "http", "method": "GET", "root_path": "",
+                               "path": "/model_info",
+                               "headers": [(STATE_HEADER.lower().encode(), b"1")]}, None, send)
+        return dict(send.call_args.args[0]["headers"]).get(header)
+
+    first = asyncio.create_task(request())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert await asyncio.wait_for(first, 3) == b"unknown"
+        release.set()
+        await asyncio.sleep(0.05)
+        assert finished == [1]
+        assert await request() == b"1"
+    finally:
+        release.set()
+        first.cancel()

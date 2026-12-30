@@ -22,6 +22,8 @@ logger = get_kvcached_logger()
 
 # The standalone controller can run against older kvcached installations.
 _INSTANCE_HEADER = "X-KVCached-Instance-ID"
+_MEMORY_RELEASED_HEADER = "X-KVCached-Memory-Released"
+_MEMORY_STATE_HEADER = "X-KVCached-Memory-State"
 
 # After a state probe finds the engine unreachable, requests go on without a
 # resync for this long, instead of each one waiting out a probe timeout.
@@ -584,7 +586,7 @@ class SleepManager:
         # After a controller restart a paused wait-mode scheduler is
         # indistinguishable from a completed offload. Wait for independent
         # confirmation before admitting either explicit or automatic wake.
-        if self.config.vllm_sleep_mode == "wait":
+        if self.config.vllm_sleep_mode == "wait" and model_name in self.config.vllm_models_config:
             self._guard_unknown_sleep(model_name, manual)
             return False
         self._record_sleep(model_name, manual)
@@ -617,6 +619,7 @@ class SleepManager:
                            f"was tracked as sleeping; dropping the entry")
             del self.sleeping_models[model_name]
             self.manual_sleep_models.discard(model_name)
+            self._sglang_sleep_ids.pop(model_name, None)
 
     async def resync_sleep_state(self, model_name: str) -> None:
         """Ask the engine whether the model sleeps and track the answer."""
@@ -626,12 +629,12 @@ class SleepManager:
     async def resync_sleep_state_if_needed(self, model_name: str) -> None:
         """Resync once per model, and again after a sleep call failed.
 
-        Models without a vLLM config (SGLang, or unknown) have no state API,
-        so they are trusted as they are and never probed.
+        Unknown models without a vLLM or SGLang config are trusted, not probed.
         """
         if model_name in self._verified:
             return
-        if model_name not in self.config.vllm_models_config:
+        if (model_name not in self.config.vllm_models_config
+                and model_name not in self.config.sglang_models_config):
             self._verified.add(model_name)
             return
         async with self._model_locks.setdefault(model_name, asyncio.Lock()):
@@ -1003,10 +1006,23 @@ class SleepManager:
                     f"Error checking model {model_name} sleep status: {e}")
                 return None
         elif model_name in self.config.sglang_models_config:
-            # For SGLang, we cannot check memory status via API
-            logger.warning(
-                f"Cannot check memory status for SGLang model {model_name}")
-            return None
+            cfg = self.config.sglang_models_config[model_name]
+            url = f"http://{cfg.get('host', 'localhost')}:{cfg.get('port', '8000')}/model_info"
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(url, headers={_MEMORY_STATE_HEADER: "1"},
+                                           timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+                        released = response.headers.get(_MEMORY_RELEASED_HEADER)
+                        if response.status != 200 or released not in ("0", "1", None):
+                            return None
+                        if released != "1":
+                            return False
+                        if instance_id := response.headers.get(_INSTANCE_HEADER):
+                            self._sglang_sleep_ids[model_name] = instance_id
+                        return True
+            except Exception as e:
+                logger.warning(f"Error checking SGLang sleep status for {model_name}: {e}")
+                return None
         else:
             logger.warning(
                 f"No vLLM or SGLang configuration found for model {model_name}"
