@@ -1562,7 +1562,10 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                         "yet; set VLLM_USE_V2_MODEL_RUNNER=0 to use the V1 model runner, "
                         "or disable kvcached"
                     )
-                from kvcached.integration.vllm.interfaces import init_kvcached
+                from kvcached.integration.vllm.interfaces import (
+                    init_kvcached,
+                    set_explicit_kv_cache_memory_bytes,
+                )
 
                 if (
                     getattr(parallel_config, "distributed_executor_backend", None)
@@ -1584,6 +1587,13 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 os.environ["KVCACHED_PP_SIZE"] = str(pp_size)
                 replica = _bind_replica(parallel_config)
 
+                set_explicit_kv_cache_memory_bytes(
+                    getattr(
+                        getattr(vllm_config, "cache_config", None),
+                        "kv_cache_memory_bytes",
+                        None,
+                    )
+                )
                 # Keep worker ranks local to each PP stage. A negative PP rank
                 # marks coordinator operations that must reach every stage.
                 init_kvcached(

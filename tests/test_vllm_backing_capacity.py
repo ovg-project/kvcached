@@ -212,11 +212,13 @@ def vllm_env(monkeypatch):
     monkeypatch.setattr(kvi, "should_use_worker_ipc", lambda: False)
     kvi.clear_registered_kv_cache_pools(integration="vllm")
     kvi._created_kv_tensor_capacity.clear()
+    kvi.set_explicit_kv_cache_memory_bytes(None)
     try:
         yield kvi, mrv2
     finally:
         kvi.clear_registered_kv_cache_pools(integration="vllm")
         kvi._created_kv_tensor_capacity.clear()
+        kvi.set_explicit_kv_cache_memory_bytes(None)
         for name, mod in _kvcached_modules().items():
             if saved.get(name) is mod:
                 continue
@@ -319,3 +321,60 @@ def test_manager_first_capacity_guard_uses_logical_bound_for_non_dividing_block(
     assert mgr_too_big.max_block_id == 57
     with pytest.raises(ValueError, match="exceeds the capacity"):
         kvi._validate_registered_managers(0, record)
+
+
+def test_warns_once_when_page_rounding_exceeds_explicit_budget(vllm_env, caplog):
+    kvi, mrv2 = vllm_env
+    geom = mrv2.CacheGeometry(
+        block_size=16, page_bytes=64 * 1024, num_pools=28, physical_page_size=2 * MIB
+    )
+    kvi.set_explicit_kv_cache_memory_bytes(348_651_520)  # 332.5 MiB
+
+    with caplog.at_level("WARNING"):
+        mrv2.create_cache_manager(190, geom)
+        kvi.clear_registered_kv_cache_pools(integration="vllm")
+        mrv2.create_cache_manager(190, geom)
+
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "Whole-page KV backing exceeds explicit --kv-cache-memory-bytes" in rec.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "332.5 MiB configured" in warnings[0]
+    assert "336 MiB" in warnings[0]
+    assert "if fully mapped" in warnings[0]
+
+
+def test_sixth_page_denied_under_pressure_then_restored(vllm_env):
+    _, mrv2 = vllm_env
+    geom = mrv2.CacheGeometry(
+        block_size=16, page_bytes=64 * 1024, num_pools=28, physical_page_size=2 * MIB
+    )
+    mgr = mrv2.create_cache_manager(190, geom)
+
+    # Occupy pages 0..4 (null block 0 + 159 usable blocks).
+    first = mgr.alloc(159)
+    assert first is not None and len(first) == 159
+    assert set(mgr.null_block + first) == set(range(160))
+    assert mgr.page_allocator.free_pages == [5]
+
+    # Deny the sixth physical page and refresh cached physical capacity.
+    mgr.page_allocator.avail_physical_pages = 0
+    mgr.invalidate_physical_capacity()
+    assert mgr.available_size() == 0
+    assert mgr.alloc(1) is None
+    assert mgr.alloc(30) is None
+    assert mgr.null_block == [0]
+    assert set(mgr.null_block + first) == set(range(160))
+    assert mgr.page_allocator.free_pages == [5]
+
+    # Restore headroom for one physical page and allocate the remaining 30 IDs.
+    mgr.page_allocator.avail_physical_pages = 1
+    mgr.invalidate_physical_capacity()
+    assert mgr.available_size() == 30
+    tail = mgr.alloc(30)
+    assert tail is not None and len(tail) == 30
+    assert set(tail) == set(range(160, 190))
+    assert mgr.available_size() == 0
+    assert mgr.alloc(1) is None
