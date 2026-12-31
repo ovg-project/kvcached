@@ -170,6 +170,7 @@ def test_lockstep_trim_stops_once_no_rank_needs_space(monkeypatch, still_needed)
 
     monkeypatch.setattr(patches, "reduce_counts", lambda counts, groups, op: counts)
     reclaimer: Any = SimpleNamespace(swa=False, shrink_tokens=lambda: still_needed,
+                                     priority_ask_pages=0, take_priority_tokens=lambda: 0,
                                      manager=SimpleNamespace(in_shrink=False))
     scheduler = SimpleNamespace(_kvcached_shrink_hicache=cache)
     # Stay between two lockstep rounds, so every pass only continues the trim.

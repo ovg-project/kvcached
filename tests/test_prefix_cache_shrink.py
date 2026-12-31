@@ -1045,7 +1045,8 @@ def test_lockstep_evicts_once_per_component(monkeypatch):
     def reclaimer(index, tokens):
         manager = SimpleNamespace(in_shrink=True,
                                   reclaim_for_shrink=lambda: reclaimed.append(index))
-        return SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: tokens)
+        return SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: tokens,
+                               priority_ask_pages=0, take_priority_tokens=lambda: 0)
 
     reclaimers = [reclaimer(0, 16), reclaimer(1, 0), reclaimer(2, 0)]
     monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
@@ -1193,6 +1194,170 @@ def test_sglang_tensor_parallel_evicts_what_a_peer_needs(sglang_scheduler, tp_lo
 
     assert tp_lockstep.reduces == [[0, 0, 0]]
     assert len(cache.cached) == 32 - 12
+
+
+def _fake_priority_ledger(manager, monkeypatch, ask_pages: int):
+    """A ledger whose higher priority needs ``ask_pages`` of this pool's
+    pages, taken from the empty pages it posts first, then its cache."""
+    ops = sys.modules["kvcached.vmm_ops"]
+    bundle = manager._memory_limit_page_bundle_bytes()
+    mapped = len(manager.page_allocator.inuse)
+    levels = {"empty": 0, "cache": 0}
+
+    def post(empty, cache, releasing, group_id=0):
+        levels.update(empty=empty // bundle, cache=cache // bundle)
+
+    def plan(group_id=0):
+        ask = max(0, ask_pages - (mapped - len(manager.page_allocator.inuse)))
+        empty = min(ask, levels["empty"])
+        cached = min(ask - empty, levels["cache"])
+        return dict(limit_bytes=MAX_PAGES * bundle, empty_bytes=empty * bundle,
+                    cache_bytes=cached * bundle, running_bytes=0)
+
+    monkeypatch.setattr(ops, "set_kv_reclaimable", post, raising=False)
+    monkeypatch.setattr(ops, "kv_reclaim", plan, raising=False)
+    manager.world_size = 1
+    return levels
+
+
+def test_sglang_tensor_parallel_offers_cache_but_does_not_evict_alone(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """Under TP the cache is offered to higher priorities, but a priority ask
+    only records how much; one rank must not evict its replicated tree."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    levels = _fake_priority_ledger(manager, monkeypatch, ask_pages=4)
+
+    scheduler.on_idle()  # the hook's reclaim, before any lockstep round
+
+    assert levels["cache"] == 32 // BLOCKS_PER_PAGE
+    assert len(cache.cached) == 32
+    assert tp_lockstep.reduces == []
+
+
+def test_sglang_tensor_parallel_busy_scheduler_offers_no_cache(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """Ranks evict only when idle, so a busy scheduler offers no cache: the
+    ledger asks its running requests, which the decode gate retracts in
+    agreement, as before."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: False
+    manager = scheduler.tree_cache.manager
+    levels = _fake_priority_ledger(manager, monkeypatch, ask_pages=4)
+
+    scheduler.on_idle()
+
+    assert levels["cache"] == 0
+    reclaimer, = scheduler._kvcached_shrink_reclaimers
+    manager.evict_cache_pages(4)  # the decode gate's call before it retracts
+    assert reclaimer.priority_ask_pages == 0
+    scheduler.is_fully_idle = lambda: True
+    manager.post_reclaimable_levels()
+    assert levels["cache"] == 32 // BLOCKS_PER_PAGE
+
+
+def test_sglang_tensor_parallel_hicache_neither_offers_nor_records(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """HiCache's lockstep trim keeps its first target, so its cache is not
+    offered and an ask is not recorded, as before."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    manager = scheduler.tree_cache.manager
+    levels = _fake_priority_ledger(manager, monkeypatch, ask_pages=4)
+    scheduler.on_idle()
+    scheduler._kvcached_shrink_hicache = object()
+    reclaimer, = scheduler._kvcached_shrink_reclaimers
+    reclaimer.priority_ask_pages = 0  # recorded before HiCache was set
+
+    manager.post_reclaimable_levels()
+    manager.evict_cache_pages(4)
+
+    assert levels["cache"] == 0
+    assert reclaimer.priority_ask_pages == 0
+
+
+def test_sglang_tensor_parallel_report_only_group_offers_no_cache(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """A report-only reclaim group never asks its owners to evict, so its
+    cache is not offered to higher priorities."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    manager = scheduler.tree_cache.manager
+    _fake_priority_ledger(manager, monkeypatch, ask_pages=4)
+    scheduler.on_idle()
+    manager._priority_reclaim_group = SimpleNamespace(report_only=True)
+
+    assert manager._reclaimable_levels()[1] == 0
+
+
+def test_sglang_tensor_parallel_evicts_priority_cache_in_lockstep(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """The ranks evict a priority's cache ask together on the idle round and
+    release the pages it empties, as a single rank would."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    _fake_priority_ledger(manager, monkeypatch, ask_pages=4)
+    mapped = len(manager.page_allocator.inuse)
+
+    _idle_round(scheduler)
+
+    assert tp_lockstep.reduces == [[4 * BLOCKS_PER_PAGE, 0, 0]]
+    assert len(cache.cached) == 32 - 4 * BLOCKS_PER_PAGE
+    # The evicted tokens shared a page with the null block; the hook's next
+    # reclaim asks for the rest.
+    assert len(manager.page_allocator.inuse) == mapped - 3
+    scheduler._kvcached_idle_reclaim_at = 0.0
+    _idle_round(scheduler)
+    assert len(manager.page_allocator.inuse) == mapped - 4
+    assert tp_lockstep.reduces[-1][0] > 0
+
+
+def test_sglang_tensor_parallel_busy_scheduler_drops_its_ask(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """An ask recorded while idle is not evicted once the scheduler is busy:
+    its running requests may need that cache."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    _fake_priority_ledger(manager, monkeypatch, ask_pages=0)
+    scheduler.on_idle()
+    reclaimer, = scheduler._kvcached_shrink_reclaimers
+    reclaimer.priority_ask_pages = 4
+    scheduler.is_fully_idle = lambda: False
+
+    for _ in range(_lockstep_interval() - 1):
+        scheduler.on_idle()
+
+    assert tp_lockstep.reduces == [[0, 0, 0]]
+    assert len(cache.cached) == 32
+
+
+def test_sglang_tensor_parallel_new_plan_cancels_an_earlier_ask(
+        sglang_scheduler, tp_lockstep, monkeypatch):
+    """A plan without a cache ask never calls the owner; the ask an earlier
+    plan recorded must not be evicted on the next lockstep round."""
+    from kvcached.integration.sglang import patches
+
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    _fake_priority_ledger(manager, monkeypatch, ask_pages=0)
+    scheduler.on_idle()
+    reclaimer, = scheduler._kvcached_shrink_reclaimers
+    reclaimer.priority_ask_pages = 4
+
+    patches._sglang_reclaim_for_priority(scheduler)
+    for _ in range(_lockstep_interval() - 1):
+        scheduler.on_idle()
+
+    assert tp_lockstep.reduces == [[0, 0, 0]]
+    assert len(cache.cached) == 32
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
