@@ -470,6 +470,22 @@ def test_eligibility(kvcache, size, expected):
         size, kvcache, (MHA, MLA), HybridLinear) is expected
 
 
+def _qsa(full: Any) -> Any:
+    pool = QSA(full)
+    pool._kvcached_qsa_index = object()  # type: ignore[attr-defined]
+    return pool
+
+
+@pytest.mark.parametrize("kvcache,expected", [
+    (_qsa(_pool(Subclass, _kvcached_qsa_full_pool=True)), True),
+    (_qsa(Subclass()), False),  # Not kvcached's QSA full pool.
+    (_qsa(_pool(Subclass, _kvcached_qsa_full_pool=True, kvcached_allocator=None)), False),
+])
+def test_qsa_full_pool_eligibility(kvcache, expected):
+    assert native_allocator.native_backing_eligible(
+        64, kvcache, (MHA, MLA), HybridLinear) is expected
+
+
 def test_standalone_pool_with_a_swa_label_is_not_eligible():
     assert not native_allocator.native_backing_eligible(
         64, _pool(MHA, allocation_label="SWA"), (MHA, MLA), HybridLinear)
@@ -771,6 +787,36 @@ def test_swa_module_gets_a_narrowed_hook(platform_module, monkeypatch):
 
     other = types.SimpleNamespace(current_platform=types.SimpleNamespace())
     assert not platform_module.hide_paged_allocator_hook(other)
+
+
+@pytest.mark.parametrize("stages,expected", [(1, True), (2, False)])
+def test_pipeline_keeps_qsa_on_the_elastic_allocator(platform_module, monkeypatch, stages, expected):
+    """A pipeline reserves QSA decode pages across stages in the elastic allocator."""
+    from kvcached.integration.sglang import rank_groups
+    from kvcached.integration.sglang.scheduler import pipeline
+
+    class Paged:
+        pass
+
+    paged: Any = types.ModuleType("sglang.srt.mem_cache.allocator.paged")
+    paged.PagedTokenToKVPoolAllocator = Paged
+    allocator_mod: Any = types.ModuleType("sglang.srt.mem_cache.allocator")
+    allocator_mod.PagedTokenToKVPoolAllocator = Paged
+    memory_pool: Any = types.ModuleType("sglang.srt.mem_cache.memory_pool")
+    memory_pool.ElasticMHATokenToKVPool = MHA
+    memory_pool.ElasticHybridLinearKVPool = HybridLinear
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.allocator", allocator_mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.allocator.paged", paged)
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.memory_pool", memory_pool)
+    monkeypatch.setattr(rank_groups, "pipeline_stages", lambda: stages)
+    monkeypatch.setattr(pipeline, "pipeline_capacity_blocker", lambda: None)
+    platform_module.native_paged_allocator_cls.cache_clear()
+    try:
+        eligible = platform_module.native_paged_allocator_cls()._eligible
+        assert eligible(64, _qsa(_pool(Subclass, _kvcached_qsa_full_pool=True))) is expected
+        assert eligible(64, MHA())  # Other pools still take the pipeline's capacity.
+    finally:
+        platform_module.native_paged_allocator_cls.cache_clear()
 
 
 def test_paged_swa_allocator_keeps_its_dispatch_under_the_hook():

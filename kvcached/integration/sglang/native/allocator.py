@@ -44,21 +44,28 @@ def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tup
     Covers an elastic MHA or MLA pool, standalone or as the attention side
     of a hybrid linear-attention pool, on one GPU, under TP, or in a
     pipeline that can take the capacity global rank 0 decides
-    (``pipeline_blocker`` names why one cannot). With ``swa_sub_pool`` it
-    covers a full or SWA sub-pool of SGLang's SWA pool instead, which carries
-    an allocation label. A pool with zero attention layers has no kvcached
-    allocator. Other labelled pools, DSA, DSV4 and QSA build their own pool
-    classes, and HiSparse and
-    DCP widen the logical size past the pool's rows; none of them qualify
-    here; a resident DSA pool builds its own MLA manager (``native.dsa``).
+    (``pipeline_blocker`` names why one cannot). Also covers a QSA pool's
+    full-attention side, whose compressed index is a companion of its
+    manager; a pipeline names QSA as its blocker. With ``swa_sub_pool`` it
+    covers a full or SWA sub-pool of SGLang's SWA pool instead, which
+    carries an allocation label. A pool with zero attention layers has no
+    kvcached allocator. Other labelled pools, DSA and DSV4 build their own
+    pool classes, and HiSparse and DCP widen the logical size past the
+    pool's rows; none of them qualify here; a resident DSA pool builds its
+    own MLA manager (``native.dsa``).
     """
     if pipeline_blocker is not None:
         return False
     attention_pool = kvcache
-    if hybrid_linear_cls is not None and type(kvcache) is hybrid_linear_cls:
+    qsa = getattr(kvcache, "_kvcached_qsa_index", None) is not None
+    if qsa:
+        attention_pool = getattr(kvcache, "full_kv_pool", None)
+    elif hybrid_linear_cls is not None and type(kvcache) is hybrid_linear_cls:
         attention_pool = getattr(kvcache, "full_kv_pool", None)
     label = getattr(attention_pool, "allocation_label", None)
-    return (type(attention_pool) in attention_pool_classes
+    attention = (getattr(attention_pool, "_kvcached_qsa_full_pool", False) is True if qsa
+                 else type(attention_pool) in attention_pool_classes)
+    return (attention
             and (label is None or (swa_sub_pool and label in SWA_SUB_POOL_LABELS))
             and getattr(attention_pool, "use_dsa", False) is False
             and getattr(kvcache, "kvcached_allocator", None) is not None

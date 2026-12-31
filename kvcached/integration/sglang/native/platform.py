@@ -94,10 +94,15 @@ def native_paged_allocator_cls() -> type:
             cls for cls in (getattr(memory_pool_mod, "ElasticMHATokenToKVPool", None),
                             getattr(memory_pool_mod, "ElasticMLATokenToKVPool", None))
             if cls is not None)
+        blocker = None
+        if pipeline:
+            blocker = pipeline_capacity_blocker()
+            if blocker is None and getattr(kvcache, "_kvcached_qsa_index", None) is not None:
+                blocker = "QSA reserves decode pages across stages in the elastic allocator"
         return native_backing_eligible(
             size, kvcache, attention_pools,
             getattr(memory_pool_mod, "ElasticHybridLinearKVPool", None),
-            pipeline_blocker=pipeline_capacity_blocker() if pipeline else None)
+            pipeline_blocker=blocker)
 
     mixin: type = NativeBackedPagedAllocatorMixin
     if pipeline:
