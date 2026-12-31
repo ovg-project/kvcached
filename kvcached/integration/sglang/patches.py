@@ -23,6 +23,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     NamedTuple,
     Optional,
@@ -5655,17 +5656,24 @@ def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
     takes or none does, a shrink first returns the native list's surplus,
     so only the rest is evicted; and the last count is minus the smallest
     capacity any rank's shrink allows.
+
+    Without HiCache, a fourth count says whether any rank's higher priority
+    asked for its cache, so a rank without an ask still keeps what the
+    eviction empties (_hold_priority_surplus).
     """
     # HiCache has two token counts followed by its policy flags. Only
-    # device-only QSA registers a separate Mamba reclaimer.
-    counts = [0, 0] if hicache is not None else [0, 0, 0]
+    # device-only QSA registers a separate Mamba reclaimer. HiCache offers
+    # no cache to higher priorities, so it needs no priority flag.
+    counts = [0, 0] if hicache is not None else [0, 0, 0, 0]
     for reclaimer in reclaimers:
         slot = 2 if isinstance(reclaimer, _QsaMambaShrinkReclaimer) else int(reclaimer.swa)
         tokens = reclaimer.shrink_tokens()
         if capacity is not None and reclaimer.manager is capacity.allocator.kvcached_allocator:
             tokens = min(tokens, capacity.shrink_evict_tokens())
-        tokens = max(tokens, reclaimer.take_priority_tokens())
-        counts[slot] = max(counts[slot], tokens)
+        priority = reclaimer.take_priority_tokens()
+        if hicache is None and priority > 0:
+            counts[3] = 1
+        counts[slot] = max(counts[slot], tokens, priority)
     if hicache is not None:
         from kvcached.integration.sglang.hicache_retention import _backup_host_pool, _write_through
 
@@ -5694,6 +5702,32 @@ def _hold_hicache_shrink(scheduler: Any, agreed: Sequence[int]) -> bool:
             if control is not None:
                 control.hold_shrink(hold)
     return hold
+
+
+@contextlib.contextmanager
+def _hold_priority_surplus(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
+                           asked: bool) -> Iterator[None]:
+    """Release only each rank's own priority allowance during a lockstep eviction.
+
+    Every rank evicts the largest ask, but its ledger may have asked it for
+    fewer pages, or none. free() releases empty pages to the allocator unless
+    a priority reclaim is active, and a full or disabled reserve unmaps them,
+    so a rank could drop below its floor. Mark the reclaim active for the
+    eviction: free() then releases up to the allowance of this rank's last
+    plan and keeps the rest mapped. A shrinking pool still releases.
+    """
+    held = []
+    if asked:
+        for manager in {id(r.manager): r.manager for r in reclaimers}.values():
+            if (getattr(manager, "_priority_reclaim_group", None) is None
+                    and not getattr(manager, "in_shrink", False)):
+                held.append((manager, getattr(manager, "_priority_reclaim_active", False)))
+                manager._priority_reclaim_active = True
+    try:
+        yield
+    finally:
+        for manager, active in held:
+            manager._priority_reclaim_active = active
 
 
 def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
@@ -5751,15 +5785,16 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
                 hicache_retention.evict_parallel_hicache(hicache, full)
         else:
             mamba = agreed[2]
-            if mamba:
-                # Native eviction credits checkpoints freed by full-prefix
-                # victims against the same call's Mamba demand.
-                params = _sglang_evict_params_cls()(num_tokens=full, mamba_num=mamba)
-                evict_prefix_cache(scheduler.tree_cache, params)
-            elif full:
-                _evict_shrink_tokens(scheduler.tree_cache, full, swa=False)
-            if swa:
-                _evict_shrink_tokens(scheduler.tree_cache, swa, swa=True)
+            with _hold_priority_surplus(reclaimers, bool(agreed[3])):
+                if mamba:
+                    # Native eviction credits checkpoints freed by full-prefix
+                    # victims against the same call's Mamba demand.
+                    params = _sglang_evict_params_cls()(num_tokens=full, mamba_num=mamba)
+                    evict_prefix_cache(scheduler.tree_cache, params)
+                elif full:
+                    _evict_shrink_tokens(scheduler.tree_cache, full, swa=False)
+                if swa:
+                    _evict_shrink_tokens(scheduler.tree_cache, swa, swa=True)
     if capacity is not None:
         capacity.trim()  # evicted pages stay on the native list until here
     for reclaimer in reclaimers:

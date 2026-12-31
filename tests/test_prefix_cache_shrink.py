@@ -817,7 +817,7 @@ def test_sglang_tensor_parallel_shrinks_in_lockstep(sglang_scheduler, tp_lockste
     assert tp_lockstep.reduces == []  # same pass count on every rank
     scheduler.on_idle()
     excess_tokens = (9 - LIMIT_PAGES) * BLOCKS_PER_PAGE
-    assert tp_lockstep.reduces == [[excess_tokens, 0, 0]]
+    assert tp_lockstep.reduces == [[excess_tokens, 0, 0, 0]]
     assert tp_lockstep.groups == [["tp-cpu-group"]]
 
     # Evicted tokens need not fill whole pages; later rounds finish the job.
@@ -1192,7 +1192,7 @@ def test_sglang_tensor_parallel_evicts_what_a_peer_needs(sglang_scheduler, tp_lo
 
     _idle_round(scheduler)
 
-    assert tp_lockstep.reduces == [[0, 0, 0]]
+    assert tp_lockstep.reduces == [[0, 0, 0, 0]]
     assert len(cache.cached) == 32 - 12
 
 
@@ -1305,7 +1305,7 @@ def test_sglang_tensor_parallel_evicts_priority_cache_in_lockstep(
 
     _idle_round(scheduler)
 
-    assert tp_lockstep.reduces == [[4 * BLOCKS_PER_PAGE, 0, 0]]
+    assert tp_lockstep.reduces == [[4 * BLOCKS_PER_PAGE, 0, 0, 1]]
     assert len(cache.cached) == 32 - 4 * BLOCKS_PER_PAGE
     # The evicted tokens shared a page with the null block; the hook's next
     # reclaim asks for the rest.
@@ -1314,6 +1314,27 @@ def test_sglang_tensor_parallel_evicts_priority_cache_in_lockstep(
     _idle_round(scheduler)
     assert len(manager.page_allocator.inuse) == mapped - 4
     assert tp_lockstep.reduces[-1][0] > 0
+
+
+@pytest.mark.parametrize("ask_pages,released", [(0, 0), (2, 2)])
+def test_sglang_tensor_parallel_releases_only_its_own_priority_ask(
+        sglang_scheduler, tp_lockstep, monkeypatch, ask_pages, released):
+    """A peer's larger ask makes every rank evict the same prefixes, but each
+    rank releases only what its own ledger asked, even none; the rest stays
+    mapped. A full or disabled reserve would otherwise unmap it below the
+    floor."""
+    scheduler = sglang_scheduler(tp_size=2)
+    scheduler.is_fully_idle = lambda: True
+    cache = scheduler.tree_cache
+    manager = cache.manager
+    _fake_priority_ledger(manager, monkeypatch, ask_pages=ask_pages)
+    mapped = len(manager.page_allocator.inuse)
+    tp_lockstep.peer = [4 * BLOCKS_PER_PAGE, 0, 0, 1]
+
+    _idle_round(scheduler)
+
+    assert len(cache.cached) == 32 - 4 * BLOCKS_PER_PAGE
+    assert len(manager.page_allocator.inuse) == mapped - released
 
 
 def test_sglang_tensor_parallel_busy_scheduler_drops_its_ask(
@@ -1333,7 +1354,7 @@ def test_sglang_tensor_parallel_busy_scheduler_drops_its_ask(
     for _ in range(_lockstep_interval() - 1):
         scheduler.on_idle()
 
-    assert tp_lockstep.reduces == [[0, 0, 0]]
+    assert tp_lockstep.reduces == [[0, 0, 0, 0]]
     assert len(cache.cached) == 32
 
 
@@ -1356,7 +1377,7 @@ def test_sglang_tensor_parallel_new_plan_cancels_an_earlier_ask(
     for _ in range(_lockstep_interval() - 1):
         scheduler.on_idle()
 
-    assert tp_lockstep.reduces == [[0, 0, 0]]
+    assert tp_lockstep.reduces == [[0, 0, 0, 0]]
     assert len(cache.cached) == 32
 
 
@@ -1372,7 +1393,7 @@ def test_sglang_pipeline_shrinks_in_lockstep(sglang_scheduler, tp_lockstep, tp_s
     _idle_round(scheduler)
 
     assert tp_lockstep.groups == [["tp-cpu-group", "pp-cpu-group"]]
-    assert tp_lockstep.reduces == [[(9 - LIMIT_PAGES) * BLOCKS_PER_PAGE, 0, 0]]
+    assert tp_lockstep.reduces == [[(9 - LIMIT_PAGES) * BLOCKS_PER_PAGE, 0, 0, 0]]
     for _ in range(3):
         if manager.memory_limit_state()["status"] == "converged":
             break
@@ -1404,7 +1425,7 @@ def test_sglang_pipeline_swa_only_stage_evicts_peer_full_prefix(sglang_scheduler
 
     _idle_round(scheduler)
 
-    assert tp_lockstep.reduces == [[0, 0, 0]]
+    assert tp_lockstep.reduces == [[0, 0, 0, 0]]
     assert len(cache.cached) == 32 - 12
 
 
@@ -1789,7 +1810,7 @@ def test_qsa_pipeline_index_alone_votes_for_full_prefix_eviction(
     assert any(r.manager is index and not r.swa for r in reclaimers)
     _idle_round(scheduler)
     _idle_round(scheduler)
-    assert tp_lockstep.reduces == [[1, 0, 0], [1, 0, 0]]
+    assert tp_lockstep.reduces == [[1, 0, 0, 0], [1, 0, 0, 0]]
     assert cache.cached == []
     assert backing.live == {4}
     index.free.assert_called_once_with([1])
@@ -1848,7 +1869,7 @@ def test_qsa_index_shrink_follows_native_eviction_order(
             break
     assert not manager.shrink_excess_pages()
     assert 192 in leases.live
-    assert tp_lockstep.reduces[0] == [1, 0, 0]
+    assert tp_lockstep.reduces[0] == [1, 0, 0, 0]
     if sparse_position == 0:
         assert cache.cached == dense
         assert len(tp_lockstep.reduces) == 1
@@ -1901,7 +1922,7 @@ def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, 
     scheduler._kvcached_lockstep_idle_passes = patches._LOCKSTEP_SHRINK_INTERVAL - 1
     tp_lockstep.peer.extend([full_vote, 0, 0])
     patches._shrink_in_lockstep(scheduler, [reclaimer], ["group"])
-    assert tp_lockstep.reduces == [[0, 0, 2]]
+    assert tp_lockstep.reduces == [[0, 0, 2, 0]]
     assert requests == [FakeEvictParams(num_tokens=full_vote, mamba_num=2)]
 
     # A PP cap is a negative page count at the tail of the reduction. It
@@ -1910,9 +1931,9 @@ def test_qsa_tree_state_shrink_votes_only_for_evictable_slots(sglang_scheduler, 
                                shrink_cap=lambda: 30, lower_to=mock.Mock(), trim=mock.Mock())
     scheduler.token_to_kv_pool_allocator._kvcached_capacity = capacity
     scheduler._kvcached_lockstep_idle_passes = patches._LOCKSTEP_SHRINK_INTERVAL - 1
-    tp_lockstep.peer[:] = [full_vote, 0, 1, -24]
+    tp_lockstep.peer[:] = [full_vote, 0, 1, 0, -24]
     patches._shrink_in_lockstep(scheduler, [reclaimer], ["group"])
-    assert tp_lockstep.reduces[-1] == [0, 0, 2, -30]
+    assert tp_lockstep.reduces[-1] == [0, 0, 2, 0, -30]
     assert requests == [FakeEvictParams(num_tokens=full_vote, mamba_num=2)] * 2
     capacity.lower_to.assert_called_once_with(24)
     capacity.trim.assert_called_once_with()
