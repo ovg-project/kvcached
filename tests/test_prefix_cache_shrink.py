@@ -663,6 +663,11 @@ class FakeSGLangCache:
 def sglang_scheduler(monkeypatch):
     """A scheduler class patched by SchedulerIdleLimitPatch, built on a
     prefix cache holding 32 tokens of 8 finished requests on 9 pages."""
+    return build_sglang_scheduler(monkeypatch)
+
+
+def build_sglang_scheduler(monkeypatch):
+    """sglang_scheduler, for callers outside a fixture (e.g. Gloo workers)."""
     from kvcached.integration.sglang import patches
 
     monkeypatch.setattr(patches, "_sglang_evict_params_cls", lambda: FakeEvictParams)
