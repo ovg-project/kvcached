@@ -216,12 +216,13 @@ def test_every_rank_votes_its_shrink_cap(monkeypatch):
     from kvcached.integration.sglang import patches
 
     capacity, allocator, manager = _capacity(pp_rank=1)
-    reclaimer: Any = types.SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: 50)
+    reclaimer: Any = types.SimpleNamespace(swa=False, manager=manager, shrink_tokens=lambda: 50,
+                                           take_priority_tokens=lambda: 0)
     monkeypatch.setattr(capacity, "shrink_evict_tokens", lambda: 8)
     monkeypatch.setattr(capacity, "shrink_cap", lambda: 30)
     # Without a group the local vote stands.
-    assert patches._agreed_shrink_tokens([reclaimer], [], None, capacity) == [8, 0, 0, -30]
-    assert patches._agreed_shrink_tokens([reclaimer], []) == [50, 0, 0]
+    assert patches._agreed_shrink_tokens([reclaimer], [], None, capacity) == [8, 0, 0, 0, -30]
+    assert patches._agreed_shrink_tokens([reclaimer], []) == [50, 0, 0, 0]
 
 
 def test_capacity_needs_the_request_stream_it_rides(request_stream, monkeypatch):

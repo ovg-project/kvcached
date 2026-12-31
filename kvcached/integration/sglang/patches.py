@@ -23,6 +23,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     NamedTuple,
     Optional,
@@ -5270,6 +5271,9 @@ class _PrefixCacheShrinkReclaimer:
         self.native_token_page_size = max(1, int(getattr(native, "page_size", 1) or 1))
         self.seen_limits: Optional[Tuple[int, int]] = None
         self.last_attempt = 0.0
+        # Pages a higher priority asked of the cache, left for the ranks'
+        # lockstep eviction; see defer_evict_pages().
+        self.priority_ask_pages = 0
 
     def _cache(self) -> Tuple[Any, Any, int]:
         cache = getattr(self._scheduler(), "tree_cache", None)
@@ -5315,6 +5319,49 @@ class _PrefixCacheShrinkReclaimer:
             return 0
         _evict_shrink_tokens(cache, pages * tokens_per_page, swa=self.swa)
         return max(0, before - int(evictable())) // tokens_per_page
+
+    def _offers_cache(self) -> bool:
+        """Whether higher priorities may take this cache in lockstep (TP or PP).
+
+        The ranks evict only from the idle hook, so a busy scheduler offers
+        nothing and the ledger asks its running requests instead, as before.
+        Nor do a report-only reclaim group, which never asks its owners to
+        evict, or HiCache, whose lockstep trim keeps its first target while a
+        priority's ask changes every round.
+        """
+        scheduler = self._scheduler()
+        group = getattr(self.manager, "_priority_reclaim_group", None)
+        if (scheduler is None or getattr(group, "report_only", False)
+                or getattr(scheduler, "_kvcached_shrink_hicache", None) is not None):
+            return False
+        is_fully_idle = getattr(scheduler, "is_fully_idle", None)
+        return callable(is_fully_idle) and bool(is_fully_idle())
+
+    def offered_pages(self) -> int:
+        """count_pages() for a cache evicted in lockstep, if it is offered."""
+        return self.count_pages() if self._offers_cache() else 0
+
+    def defer_evict_pages(self, pages: int) -> int:
+        """Record a higher priority's cache ask for the lockstep eviction.
+
+        Under TP or PP one rank must not evict its replicated tree alone, so
+        this evicts nothing; _shrink_in_lockstep evicts on every rank at once.
+        A cache that is not offered records nothing: the decode gate asks it
+        for a running request's pages while the scheduler is busy.
+        """
+        if self._offers_cache():
+            self.priority_ask_pages = max(0, int(pages))
+        return 0
+
+    def take_priority_tokens(self) -> int:
+        """Prefix-cache tokens the recorded priority ask wants evicted; clears it."""
+        pages, self.priority_ask_pages = self.priority_ask_pages, 0
+        if pages <= 0 or not self._offers_cache():
+            return 0
+        _, evictable, tokens_per_page = self._cache()
+        if evictable is None:
+            return 0
+        return min(int(evictable()), pages * tokens_per_page)
 
     def shrink_tokens(self) -> int:
         """Prefix-cache tokens this rank would evict now for a pending shrink."""
@@ -5530,11 +5577,15 @@ def _register_shrink_reclaimers(scheduler: Any) -> List[_PrefixCacheShrinkReclai
                 if register is None or getattr(manager, "page_allocator", None) is None:
                     continue
                 reclaimer = _PrefixCacheShrinkReclaimer(scheduler, manager)
+                register_owner = getattr(manager, "_register_cache_owner", None)
                 if not lockstep:
                     register(reclaimer.reclaim)
-                    register_owner = getattr(manager, "_register_cache_owner", None)
                     if register_owner is not None:
                         register_owner(reclaimer.count_pages, reclaimer.evict_pages)
+                elif register_owner is not None:
+                    # Offer the cache to higher priorities, but leave its
+                    # eviction to the ranks' lockstep round.
+                    register_owner(reclaimer.offered_pages, reclaimer.defer_evict_pages)
                 reclaimers.append(reclaimer)
             # A companion (QSA's index, DSA's index-K) has no radix IDs of its
             # own. When only it exceeds its target, evict full prefixes; their
@@ -5605,16 +5656,24 @@ def _agreed_shrink_tokens(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
     takes or none does, a shrink first returns the native list's surplus,
     so only the rest is evicted; and the last count is minus the smallest
     capacity any rank's shrink allows.
+
+    Without HiCache, a fourth count says whether any rank's higher priority
+    asked for its cache, so a rank without an ask still keeps what the
+    eviction empties (_hold_priority_surplus).
     """
     # HiCache has two token counts followed by its policy flags. Only
-    # device-only QSA registers a separate Mamba reclaimer.
-    counts = [0, 0] if hicache is not None else [0, 0, 0]
+    # device-only QSA registers a separate Mamba reclaimer. HiCache offers
+    # no cache to higher priorities, so it needs no priority flag.
+    counts = [0, 0] if hicache is not None else [0, 0, 0, 0]
     for reclaimer in reclaimers:
         slot = 2 if isinstance(reclaimer, _QsaMambaShrinkReclaimer) else int(reclaimer.swa)
         tokens = reclaimer.shrink_tokens()
         if capacity is not None and reclaimer.manager is capacity.allocator.kvcached_allocator:
             tokens = min(tokens, capacity.shrink_evict_tokens())
-        counts[slot] = max(counts[slot], tokens)
+        priority = reclaimer.take_priority_tokens()
+        if hicache is None and priority > 0:
+            counts[3] = 1
+        counts[slot] = max(counts[slot], tokens, priority)
     if hicache is not None:
         from kvcached.integration.sglang.hicache_retention import _backup_host_pool, _write_through
 
@@ -5645,6 +5704,32 @@ def _hold_hicache_shrink(scheduler: Any, agreed: Sequence[int]) -> bool:
     return hold
 
 
+@contextlib.contextmanager
+def _hold_priority_surplus(reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
+                           asked: bool) -> Iterator[None]:
+    """Release only each rank's own priority allowance during a lockstep eviction.
+
+    Every rank evicts the largest ask, but its ledger may have asked it for
+    fewer pages, or none. free() releases empty pages to the allocator unless
+    a priority reclaim is active, and a full or disabled reserve unmaps them,
+    so a rank could drop below its floor. Mark the reclaim active for the
+    eviction: free() then releases up to the allowance of this rank's last
+    plan and keeps the rest mapped. A shrinking pool still releases.
+    """
+    held = []
+    if asked:
+        for manager in {id(r.manager): r.manager for r in reclaimers}.values():
+            if (getattr(manager, "_priority_reclaim_group", None) is None
+                    and not getattr(manager, "in_shrink", False)):
+                held.append((manager, getattr(manager, "_priority_reclaim_active", False)))
+                manager._priority_reclaim_active = True
+    try:
+        yield
+    finally:
+        for manager, active in held:
+            manager._priority_reclaim_active = active
+
+
 def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkReclaimer],
                         groups: Sequence[Any]) -> None:
     """Evict prefix cache for a pending shrink on every TP and PP rank at once.
@@ -5673,6 +5758,7 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
         return
     capacity = getattr(getattr(scheduler, "token_to_kv_pool_allocator", None),
                        "_kvcached_capacity", None)
+    priority_asked = any(reclaimer.priority_ask_pages for reclaimer in reclaimers)
     agreed = _agreed_shrink_tokens(reclaimers, groups, hicache, capacity)
     if capacity is not None:
         # Same pass, same reduce: every rank lowers K alike.
@@ -5699,15 +5785,16 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
                 hicache_retention.evict_parallel_hicache(hicache, full)
         else:
             mamba = agreed[2]
-            if mamba:
-                # Native eviction credits checkpoints freed by full-prefix
-                # victims against the same call's Mamba demand.
-                params = _sglang_evict_params_cls()(num_tokens=full, mamba_num=mamba)
-                evict_prefix_cache(scheduler.tree_cache, params)
-            elif full:
-                _evict_shrink_tokens(scheduler.tree_cache, full, swa=False)
-            if swa:
-                _evict_shrink_tokens(scheduler.tree_cache, swa, swa=True)
+            with _hold_priority_surplus(reclaimers, bool(agreed[3])):
+                if mamba:
+                    # Native eviction credits checkpoints freed by full-prefix
+                    # victims against the same call's Mamba demand.
+                    params = _sglang_evict_params_cls()(num_tokens=full, mamba_num=mamba)
+                    evict_prefix_cache(scheduler.tree_cache, params)
+                elif full:
+                    _evict_shrink_tokens(scheduler.tree_cache, full, swa=False)
+                if swa:
+                    _evict_shrink_tokens(scheduler.tree_cache, swa, swa=True)
     if capacity is not None:
         capacity.trim()  # evicted pages stay on the native list until here
     for reclaimer in reclaimers:
@@ -5715,15 +5802,24 @@ def _shrink_in_lockstep(scheduler: Any, reclaimers: Sequence[_PrefixCacheShrinkR
             # No reclaimer is registered, so this only releases the pages
             # the eviction emptied and completes the shrink.
             reclaimer.manager.reclaim_for_shrink()
+    if priority_asked:
+        # Hand the pages this eviction emptied to the higher priority now,
+        # not on the idle hook's next reclaim. A rank only a peer's ask made
+        # evict keeps them mapped, as for a peer's shrink.
+        _sglang_reclaim_for_priority(scheduler)
 
 
 def _sglang_reclaim_for_priority(scheduler: Any) -> int:
     """Release what higher priorities ask of this rank's token pool (#585).
 
-    Returns the pages still asked of running requests. Under TP or PP no
-    cache owner is registered, so this releases only empty pages; the cache
-    a lowered target needs is evicted in lockstep (_shrink_in_lockstep).
+    Returns the pages still asked of running requests. Under TP or PP the
+    cache owner only records the cache ask; every rank evicts it together in
+    _shrink_in_lockstep, as it does the cache a lowered target needs.
     """
+    for reclaimer in getattr(scheduler, "_kvcached_shrink_reclaimers", None) or ():
+        # Only this reclaim's plan stands: a plan without a cache ask never
+        # calls the owner, so an earlier ask must not outlive it.
+        reclaimer.priority_ask_pages = 0
     manager = _sglang_demand_manager(scheduler)
     if (getattr(manager, "_priority_reclaim_group", None) is not None
             and _frees_are_deferred(getattr(scheduler, "token_to_kv_pool_allocator", None))):
