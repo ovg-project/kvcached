@@ -6,6 +6,7 @@
 import asyncio
 import builtins
 import os
+import shlex
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -730,3 +731,34 @@ async def test_launcher_propagates_ledger_env_over_stale_tmux(
     assert "unset KVCACHED_IPC_NAME;" in commands["frontend"]
     assert "unset KVCACHED_PHYSICAL_GROWTH_LOCK_DIR;" in commands["frontend"]
     assert "unset KVCACHED_PHYSICAL_GROWTH_LOCK_DIR;" in commands["worker1"]
+
+
+@pytest.mark.parametrize("using_venv", [False, True])
+def test_launcher_starts_vllm_with_and_without_venv(
+    monkeypatch, tmp_path, using_venv
+):
+    import launch as launch_module
+    import utils as utils_module
+
+    commands: dict[str, str] = {}
+
+    def fake_run(cmd, check=True, **kwargs):
+        if cmd[:2] == ["tmux", "new-window"]:
+            commands[cmd[cmd.index("-n") + 1]] = cmd[-1]
+
+    monkeypatch.setattr(launch_module, "ensure_tmux_session", lambda _s: True)
+    monkeypatch.setattr(utils_module.subprocess, "run", fake_run)
+
+    vllm: dict[str, object] = {"name": "w1", "model": "repo/a", "engine": "vllm"}
+    python = "python"
+    if using_venv:
+        vllm.update(using_venv=True, venv_path=str(tmp_path))
+        python = shlex.quote(str(tmp_path.resolve() / "bin" / "python"))
+    instances = launch_module._parse_cfg({
+        "instances": [vllm, {"name": "w2", "model": "repo/b", "engine": "sglang"}],
+    })
+
+    launched = launch_module._launch_instances(instances, {})
+
+    assert [inst["name"] for inst in launched] == ["w1", "w2"]
+    assert f"; {python} -m vllm.entrypoints.openai.api_server --model repo/a;" in commands["w1"]
