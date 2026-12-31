@@ -75,7 +75,11 @@ class RuntimeControl:
                and state["pool_target_bytes"] < state["pool_capacity_bytes"]
                for state in states):
             current_pages = manager.page_allocator.get_num_total_pages()
-            if pages < current_pages:
+            page_state = manager.page_allocator.get_page_state()
+            occupied = page_state["inuse_pages"] + page_state["reserved_pages"]
+            if pages < current_pages and (
+                    any(state["status"] == "unsupported" for state in states)
+                    or pages < occupied):
                 # The native cap limits new allocations. Cancel an older
                 # deferred resize so free() cannot finish it during the hold.
                 if manager.in_shrink:

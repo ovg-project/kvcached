@@ -665,11 +665,13 @@ uint64_t ReclaimPlan::total() const {
 // already being released) cannot cover is taken tier by tier: lower priorities'
 // empty pages, then their prefix cache, then the requester's own cache, then
 // lower priorities' running requests. Within a tier the lowest priority goes
-// first, then the largest excess over min(min, max). An instance with a pool
-// that cannot shrink is never a victim, and none is taken below its floor.
+// first, then the largest excess over min(min, max). A pool that cannot shrink
+// keeps its own charge and never blocks the instance's shrinkable pools, and
+// none is taken below its floor.
 ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
                                       const Shared *data) const {
   uint64_t charged[kInstances]{};
+  uint64_t fixed_charged[kInstances]{};
   uint64_t release_unit[kInstances];
   std::fill(std::begin(release_unit), std::end(release_unit), UINT64_MAX);
   bool unknown_geometry[kInstances]{};
@@ -677,8 +679,7 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
   std::fill(std::begin(detailed), std::end(detailed), true);
   std::vector<size_t> live_pools[kInstances];
   bool live[kInstances]{};
-  bool shrinkable[kInstances];
-  std::fill(std::begin(shrinkable), std::end(shrinkable), true);
+  bool has_shrinkable[kInstances]{};
   uint64_t total = 0;
   for (size_t slot = 0; slot < kPools; ++slot) {
     const auto &pool = data->pools[slot];
@@ -694,6 +695,7 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
           detailed[pool.instance] && pool.tiers_valid && pool.page_bundle;
     }
     if (alive && pool.can_shrink) {
+      has_shrinkable[pool.instance] = true;
       if (!pool.page_bundle)
         unknown_geometry[pool.instance] = true;
       else if (pool.charged > pool.minimum &&
@@ -702,7 +704,9 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
             std::min<uint64_t>(release_unit[pool.instance], pool.page_bundle);
     }
     charged[pool.instance] = add(charged[pool.instance], pool.charged);
-    shrinkable[pool.instance] = shrinkable[pool.instance] && pool.can_shrink;
+    if (!pool.can_shrink)
+      fixed_charged[pool.instance] =
+          add(fixed_charged[pool.instance], pool.charged);
   }
   // Preserve registration/slot order, matching coupled pool execution. A
   // smallest-page-first reorder can strand a larger page behind the floor.
@@ -722,6 +726,7 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
     if (!live[i] || !entry.valid)
       continue;
     // Released pages stay charged until refunded; they are already given.
+    uint64_t shrinkable_held = 0;
     uint64_t in_flight = std::min<uint64_t>(entry.releasing, charged[i]);
     if (detailed[i]) {
       in_flight = 0;
@@ -730,7 +735,10 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
         const uint64_t refund =
             std::min<uint64_t>(pool.releasing, pool.charged);
         in_flight = add(in_flight, refund);
+        if (!pool.can_shrink)
+          continue;
         const uint64_t pool_held = pool.charged - refund;
+        shrinkable_held = add(shrinkable_held, pool_held);
         uint64_t remaining =
             pool_held > pool.minimum ? pool_held - pool.minimum : 0;
         const uint64_t unit = pool.page_bundle;
@@ -748,13 +756,17 @@ ReclaimPlan GpuBudget::reclaim_locked(size_t instance,
     const uint64_t held = charged[i] - in_flight;
     releasing = add(releasing, charged[i] - held);
     if (!detailed[i]) {
-      left[kEmpty][i] = std::min<uint64_t>(entry.empty, held);
-      left[kCache][i] = std::min<uint64_t>(entry.cache, held - left[kEmpty][i]);
-      left[kRunning][i] = held - left[kEmpty][i] - left[kCache][i];
+      shrinkable_held =
+          has_shrinkable[i] && held > fixed_charged[i] ? held - fixed_charged[i]
+                                                       : 0;
+      left[kEmpty][i] = std::min<uint64_t>(entry.empty, shrinkable_held);
+      left[kCache][i] =
+          std::min<uint64_t>(entry.cache, shrinkable_held - left[kEmpty][i]);
+      left[kRunning][i] = shrinkable_held - left[kEmpty][i] - left[kCache][i];
     }
     const uint64_t floor = std::min<uint64_t>(entry.min, entry.limit);
-    if (shrinkable[i] && held > floor)
-      excess[i] = held - floor;
+    if (has_shrinkable[i] && held > floor)
+      excess[i] = std::min(held - floor, shrinkable_held);
     if (need(i))
       requesters.push_back(i);
   }
@@ -1189,7 +1201,8 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
   const auto usable =
       budget > state.watermark_bytes ? budget - state.watermark_bytes : 0;
   state.status = state.published ? "pending" : "unpublished";
-  bool unsupported = false, cannot_shrink = false;
+  bool has_shrinkable = false, cannot_shrink = false;
+  bool fixed_below_capacity = false, fixed_below_charged = false;
   uint64_t live = 0;
   for (size_t i = 0; i < kPools; ++i) {
     const auto &pool = data->pools[i];
@@ -1225,14 +1238,18 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
       ++state.failed;
       state.failure_reason = "quarantined_pages_prevent_resize";
     }
+    has_shrinkable |= pool.can_shrink;
     cannot_shrink |= !pool.can_shrink;
-    unsupported |= !pool.can_shrink && pool.target < pool.capacity;
+    fixed_below_capacity |= !pool.can_shrink && pool.target < pool.capacity;
+    fixed_below_charged |= !pool.can_shrink && pool.target < pool.charged;
     if (pool.acknowledged &&
         pool.acknowledged_revision == entry.limit_revision &&
         pool.charged <= pool.target)
       ++state.completed;
   }
   if (state.published) {
+    const bool unsupported =
+        has_shrinkable ? fixed_below_charged : fixed_below_capacity;
     if (live != entry.participants)
       state.status = "unavailable";
     else if (state.failed)
@@ -1313,15 +1330,75 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
   // independently consume the whole instance cap. Null-page floors constrain
   // physical targets only; the exact instance cap still gates native grants.
   const auto bounded = std::min(bytes, capacity);
-  for (auto &pool : shared_->pools) {
-    if (!retarget || !pool.owner || pool.instance != instance)
-      continue;
-    const auto share = static_cast<uint64_t>(
-        static_cast<unsigned __int128>(bounded) * pool.capacity / capacity);
-    pool.target = std::max(uint64_t(pool.minimum),
-                           share / pool.page_bundle * pool.page_bundle);
-    pool.acknowledged = 0;
-    pool.failed = 0;
+  if (retarget) {
+    bool has_shrinkable = false, has_fixed = false;
+    uint64_t shrinkable_capacity = 0, shrinkable_min_sum = 0;
+    uint64_t fixed_floor_sum = 0, fixed_sum = 0;
+    uint64_t desired[kPools]{};
+    uint64_t fixed_floor[kPools]{};
+    for (size_t i = 0; i < kPools; ++i) {
+      const auto &pool = shared_->pools[i];
+      if (!pool.owner || pool.instance != instance)
+        continue;
+      const auto share = static_cast<uint64_t>(
+          static_cast<unsigned __int128>(bounded) * pool.capacity / capacity);
+      desired[i] = std::max(uint64_t(pool.minimum),
+                            share / pool.page_bundle * pool.page_bundle);
+      if (pool.can_shrink) {
+        has_shrinkable = true;
+        shrinkable_capacity = add(shrinkable_capacity, pool.capacity);
+        shrinkable_min_sum = add(shrinkable_min_sum, pool.minimum);
+      } else {
+        has_fixed = true;
+        const uint64_t charged_bundles =
+            pool.charged ? (pool.charged - 1) / pool.page_bundle + 1 : 0;
+        const uint64_t cap_bundles = pool.capacity / pool.page_bundle;
+        fixed_floor[i] =
+            std::max(uint64_t(pool.minimum),
+                     std::min(charged_bundles, cap_bundles) * pool.page_bundle);
+        fixed_floor_sum = add(fixed_floor_sum, fixed_floor[i]);
+        fixed_sum = add(fixed_sum, std::max(desired[i], fixed_floor[i]));
+      }
+    }
+    // Keep non-shrinkable pools at or above their current charge when the
+    // remaining limit still fits the shrinkable pools and their minimums.
+    if (has_shrinkable && has_fixed && fixed_floor_sum <= bounded &&
+        shrinkable_min_sum <= bounded - fixed_floor_sum) {
+      const bool clamp_fixed = fixed_sum > bounded - shrinkable_min_sum;
+      uint64_t used_fixed = 0;
+      for (size_t i = 0; i < kPools; ++i) {
+        const auto &pool = shared_->pools[i];
+        if (!pool.owner || pool.instance != instance || pool.can_shrink)
+          continue;
+        desired[i] = clamp_fixed ? fixed_floor[i]
+                                 : std::max(desired[i], fixed_floor[i]);
+        used_fixed = add(used_fixed, desired[i]);
+      }
+      const uint64_t remaining = bounded - used_fixed;
+      for (size_t i = 0; i < kPools; ++i) {
+        const auto &pool = shared_->pools[i];
+        if (!pool.owner || pool.instance != instance || !pool.can_shrink)
+          continue;
+        const auto share =
+            shrinkable_capacity
+                ? static_cast<uint64_t>(
+                      static_cast<unsigned __int128>(remaining) *
+                      pool.capacity / shrinkable_capacity)
+                : 0;
+        desired[i] = std::min(
+            uint64_t(pool.capacity),
+            std::max(uint64_t(pool.minimum),
+                     share / pool.page_bundle * pool.page_bundle));
+      }
+    }
+    for (size_t i = 0; i < kPools; ++i) {
+      auto &pool = shared_->pools[i];
+      if (!pool.owner || pool.instance != instance)
+        continue;
+      pool.target = desired[i];
+      pool.acknowledged = 0;
+      pool.failed = 0;
+    }
   }
   publish(entry.limit, bytes);
   if (update.min_bytes)

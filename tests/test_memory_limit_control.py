@@ -163,7 +163,11 @@ class NativeControlFake:
         self.fail_gpu = None
 
     def query_instance_control(self, path, instance, slot=None):
-        return dict(self.states[path])
+        state = dict(self.states[path])
+        if (state["published"] and not state["can_shrink"]
+                and state["pool_target_bytes"] < state["pool_capacity_bytes"]):
+            state["status"] = state["convergence"] = "unsupported"
+        return state
 
     observe_instance_control = query_instance_control
 
@@ -375,6 +379,35 @@ def test_unsupported_pool_does_not_execute_shrink(controls):
     manager, native, control = controls
     native.states["gpu-a"]["can_shrink"] = False
     control.set_instance_memory_limit(0)
+    manager.apply_resize_target()
+    assert manager.page_allocator.resize_calls == [] and native.acks == []
+
+
+def test_non_shrinkable_pool_caps_growth_when_supported_by_instance(controls):
+    manager, native, control = controls
+    bundle = manager._memory_limit_page_bundle_bytes()
+    manager.page_allocator.inuse_pages = 6
+    manager.page_allocator.reserved_pages = 2
+    native.states["gpu-a"]["can_shrink"] = False
+    control.set_instance_memory_limit(8 * bundle)
+    # Mixed-instance ledger keeps status pending when the fixed pool fits at
+    # its current charge alongside a shrinkable sibling.
+    original_query = native.query_instance_control
+    native.query_instance_control = lambda path, instance, slot=None: dict(
+        original_query(path, instance, slot), status="pending", convergence="pending")
+    manager._runtime_control.poll(force=True)
+    manager.apply_resize_target()
+    assert manager.page_allocator.resize_calls == [8]
+    assert manager.page_allocator.total_pages == 8
+    assert not manager.in_shrink
+    assert len(native.acks) == 1
+    # If the pool grew past the target, refuse to shrink or acknowledge.
+    manager.page_allocator.total_pages = 16
+    manager.page_allocator.inuse_pages = 9
+    manager.page_allocator.resize_calls.clear()
+    native.acks.clear()
+    control.set_instance_memory_limit(8 * bundle)
+    manager._runtime_control.poll(force=True)
     manager.apply_resize_target()
     assert manager.page_allocator.resize_calls == [] and native.acks == []
 

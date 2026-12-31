@@ -100,6 +100,277 @@ void test_running_reclaim_policy(const std::string &directory) {
   unlink(ledger.c_str());
 }
 
+
+void test_mixed_shrinkable_pools(const std::string &directory) {
+  {
+    // Reclaim plan (non-detailed, matching SGLang speculative decoding):
+    // target pool can shrink, draft pool cannot. Only target bytes are offered.
+    const auto ledger = directory + "/mixed-reclaim";
+    auto budget = GpuBudget::connect(ledger, [] { return 2538; });
+    auto target = budget->register_pool("low", 0, InstancePolicy{0, 0, 0});
+    auto draft = budget->register_pool("low", 1);
+    auto high = budget->register_pool("high", 0, InstancePolicy{0, 10, 0});
+    budget->configure_control_pool(target, 4000, 4, true, 2);
+    budget->configure_control_pool(draft, 1000, 4, false, 2);
+    budget->configure_control_pool(high, 2000, 4, true, 1);
+    for (auto slot : {target, draft, high})
+      budget->ready_control_pool(slot);
+    auto gt = budget->grant(target, 1760);
+    auto rt = gt->take(1760);
+    gt->finish();
+    auto gd = budget->grant(draft, 704);
+    auto rd = gd->take(704);
+    gd->finish();
+    budget->set_reclaimable(target, 0, 1344, 0);
+    budget->set_demand(high, 448);
+    auto plan = budget->reclaim_plan(target);
+    assert(plan.total() == 374 && plan.cache_bytes == 374);
+    assert(plan.empty_bytes == 0 && plan.running_bytes == 0);
+    assert(plan.limit_bytes == 1760);
+    // Even under running reclaim pressure, draft pool bytes stay protected.
+    budget->set_reclaimable(target, 0, 100, 0);
+    budget->set_demand(high, 2500);
+    plan = budget->reclaim_plan(target);
+    assert(plan.cache_bytes == 100 && plan.running_bytes == 1660);
+    assert(plan.limit_bytes == 1760);
+    // Instance floor still caps reclaim across total held bytes.
+    auto writer = GpuBudget::open_control(ledger);
+    const auto gen = writer->query_control("low").generation;
+    ControlUpdate floor;
+    floor.min_bytes = 1200;
+    assert(writer->publish_control("low", floor, gen).status == "accepted");
+    plan = budget->reclaim_plan(target);
+    assert(plan.limit_bytes == 1264 && plan.cache_bytes == 100 &&
+           plan.running_bytes == 1164);
+    floor.min_bytes = 400;
+    assert(writer->publish_control("low", floor, gen).status == "accepted");
+    plan = budget->reclaim_plan(target);
+    assert(plan.limit_bytes == 1760 && plan.total() == 1760);
+    // Requester with mixed pools only counts its shrinkable pool's cache.
+    budget->set_demand(high, 0);
+    floor.min_bytes = 0;
+    floor.priority = 10;
+    assert(writer->publish_control("low", floor, gen).status == "accepted");
+    auto other = budget->register_pool("other", 0, InstancePolicy{0, 0, 0});
+    budget->configure_control_pool(other, 2000, 4, true, 1);
+    budget->ready_control_pool(other);
+    auto go = budget->grant(other, 74);
+    auto ro = go->take(74);
+    go->finish();
+    budget->set_reclaimable(other, 0, 0, 0);
+    budget->set_reclaimable(target, 0, 2000, 0);
+    budget->set_demand(target, 1760);
+    assert(budget->reclaim_plan(other).running_bytes == 0);
+    // Draft cannot contribute its 704 bytes to target's own cache step, so
+    // only target's 1760 bytes cover the 1800 deficit, leaving 40 from other.
+    budget->set_demand(target, 1800);
+    assert(budget->reclaim_plan(other).running_bytes == 40);
+    ro.reset();
+    rt.reset();
+    rd.reset();
+    writer.reset();
+    budget.reset();
+    unlink(ledger.c_str());
+  }
+  {
+    // Detailed per-pool reclaim skips non-shrinkable pools even if they post
+    // nonzero reclaimable counts.
+    const auto ledger = directory + "/mixed-detailed";
+    auto budget = GpuBudget::connect(ledger, [] { return 1000; });
+    auto target = budget->register_pool("low", 0, InstancePolicy{0, 0, 0});
+    auto draft = budget->register_pool("low", 1);
+    auto high = budget->register_pool("high", 0, InstancePolicy{0, 2, 0});
+    budget->configure_control_pool(target, 400, 4, true, 2);
+    budget->configure_control_pool(draft, 800, 4, false, 2);
+    budget->configure_control_pool(high, 800, 4, true, 1);
+    for (auto slot : {target, draft, high})
+      budget->ready_control_pool(slot);
+    auto gt = budget->grant(target, 200);
+    auto rt = gt->take(200);
+    gt->finish();
+    auto gd = budget->grant(draft, 704);
+    auto rd = gd->take(704);
+    gd->finish();
+    const auto gen = budget->query_control("low").generation;
+    assert(budget->post_pool_reclaimable(
+        "low", gen,
+        {{target, budget->control_state(target).pool_owner, 0, 100, 0},
+         {draft, budget->control_state(draft).pool_owner, 40, 80, 0}}));
+    budget->set_demand(high, 600);
+    const auto plan = budget->reclaim_plan(target);
+    assert(plan.empty_bytes == 0 && plan.cache_bytes == 100 &&
+           plan.running_bytes == 100 && plan.limit_bytes == 200);
+    rt.reset();
+    rd.reset();
+    budget.reset();
+    unlink(ledger.c_str());
+  }
+  {
+    // Dead shrinkable pool + live non-shrinkable pool must not reclaim.
+    const auto ledger = directory + "/mixed-dead-shrinkable";
+    auto budget = GpuBudget::connect(ledger, [] { return 1000; });
+    auto draft = budget->register_pool("low", 1, InstancePolicy{0, 0, 0});
+    auto high = budget->register_pool("high", 0, InstancePolicy{0, 2, 0});
+    budget->configure_control_pool(draft, 800, 4, false, 2);
+    budget->configure_control_pool(high, 800, 4, true, 1);
+    budget->ready_control_pool(draft);
+    budget->ready_control_pool(high);
+    auto gd = budget->grant(draft, 704);
+    auto rd = gd->take(704);
+    gd->finish();
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      auto other = GpuBudget::connect(ledger, [] { return 1000; });
+      auto target = other->register_pool("low", 0);
+      other->configure_control_pool(target, 400, 4, true, 2);
+      other->ready_control_pool(target);
+      auto gt = other->grant(target, 200);
+      auto rt = gt->take(200);
+      gt->finish();
+      _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0);
+    budget->set_demand(high, 600);
+    assert(budget->reclaim_plan(draft).total() == 0);
+    rd.reset();
+    budget.reset();
+    unlink(ledger.c_str());
+  }
+  {
+    // Mixed instance limit: reachable limits keep non-shrinkable pools at or
+    // above their charge and converge; unreachable limits report unsupported.
+    const auto ledger = directory + "/mixed-limit";
+    auto budget = GpuBudget::connect(ledger, [] { return 4000; });
+    auto target = budget->register_pool("spec", 0);
+    auto draft = budget->register_pool("spec", 1);
+    budget->configure_control_pool(target, 2000, 4, true, 2);
+    budget->configure_control_pool(draft, 1000, 4, false, 2);
+    budget->ready_control_pool(target);
+    budget->ready_control_pool(draft);
+    auto gt = budget->grant(target, 1760);
+    auto rt = gt->take(1760);
+    gt->finish();
+    auto gd = budget->grant(draft, 704);
+    auto rd = gd->take(704);
+    gd->finish();
+    auto writer = GpuBudget::open_control(ledger);
+    const auto gen = writer->query_control("spec").generation;
+
+    // 70% of 2464 = 1724: draft stays at 704, target takes 1020.
+    auto pub = writer->publish_control("spec", 1724, gen);
+    assert(pub.status == "accepted");
+    assert(budget->control_state(draft).pool_target_bytes == 704);
+    assert(budget->control_state(target).pool_target_bytes == 1020);
+    auto st = writer->query_control("spec");
+    assert(st.status == "pending" && st.effective_bytes == 1724);
+    assert(budget->acknowledge_control(draft, pub.revision));
+    assert(budget->acknowledge_control(target, pub.revision));
+    assert(writer->query_control("spec").status == "pending");
+    rt->release();
+    auto gt2 = budget->grant(target, 1020);
+    rt = gt2->take(1020);
+    gt2->finish();
+    assert(writer->query_control("spec").status == "converged");
+
+    // Temporarily holding the shrinkable pool turns the whole instance
+    // unsupported until released.
+    assert(budget->set_control_can_shrink(target, false));
+    assert(writer->query_control("spec").status == "unsupported");
+    assert(budget->set_control_can_shrink(target, true));
+    assert(writer->query_control("spec").status == "converged");
+
+    // Raising limit above charge preserves draft headroom proportionally.
+    auto grown = writer->publish_control("spec", 2500, gen);
+    assert(budget->control_state(draft).pool_target_bytes == 832);
+    assert(budget->control_state(target).pool_target_bytes == 1668);
+    assert(budget->acknowledge_control(draft, grown.revision));
+    assert(budget->acknowledge_control(target, grown.revision));
+    assert(writer->query_control("spec").status == "converged");
+
+    // Limit below draft charge is unreachable -> unsupported.
+    auto too_low = writer->publish_control("spec", 500, gen);
+    assert(writer->query_control("spec").status == "unsupported");
+    rt.reset();
+    assert(writer->query_control("spec").status == "unsupported");
+
+    // Raising back to full capacity restores both pools and converges.
+    auto full = writer->publish_control("spec", 3000, gen);
+    assert(budget->control_state(draft).pool_target_bytes == 1000);
+    assert(budget->control_state(target).pool_target_bytes == 2000);
+    assert(budget->acknowledge_control(draft, full.revision));
+    assert(budget->acknowledge_control(target, full.revision));
+    assert(writer->query_control("spec").status == "converged");
+    (void)too_low;
+    rd.reset();
+    writer.reset();
+    budget.reset();
+    unlink(ledger.c_str());
+  }
+  {
+    // Idle draft pool, shrinkable minimum exceeding remainder, clamp_fixed,
+    // and zero-capacity shrinkable pool.
+    const auto ledger = directory + "/mixed-edge-limits";
+    auto budget = GpuBudget::connect(ledger, [] { return 2000; });
+    auto target = budget->register_pool("edge", 0);
+    auto d1 = budget->register_pool("edge", 1);
+    auto d2 = budget->register_pool("edge", 2);
+    budget->configure_control_pool(target, 100, 4, true, 3, 5); // min = 20
+    budget->configure_control_pool(d1, 100, 4, false, 3);
+    budget->configure_control_pool(d2, 100, 4, false, 3);
+    for (auto slot : {target, d1, d2})
+      budget->ready_control_pool(slot);
+    auto gt = budget->grant(target, 100);
+    auto rt = gt->take(100);
+    gt->finish();
+    auto gd2 = budget->grant(d2, 100);
+    auto rd2 = gd2->take(100);
+    gd2->finish();
+    auto writer = GpuBudget::open_control(ledger);
+    const auto gen = writer->query_control("edge").generation;
+    // Fits d2 (100) but not d2 + target.min (120) -> unsupported.
+    writer->publish_control("edge", 116, gen);
+    assert(writer->query_control("edge").status == "unsupported");
+    // clamp_fixed: proportional d1=48, d2=100 leaves only 2 < target.min=20,
+    // so d1 clamps back to its floor 0 and target gets 48.
+    auto clamped = writer->publish_control("edge", 148, gen);
+    assert(budget->control_state(d1).pool_target_bytes == 0);
+    assert(budget->control_state(d2).pool_target_bytes == 100);
+    assert(budget->control_state(target).pool_target_bytes == 48);
+    assert(writer->query_control("edge").status == "pending");
+    assert(budget->acknowledge_control(d1, clamped.revision));
+    assert(budget->acknowledge_control(d2, clamped.revision));
+    assert(budget->acknowledge_control(target, clamped.revision));
+    rt->release();
+    auto gt2 = budget->grant(target, 48);
+    rt = gt2->take(48);
+    gt2->finish();
+    assert(writer->query_control("edge").status == "converged");
+    rt.reset();
+    rd2.reset();
+
+    // Zero-capacity shrinkable pool must not divide by zero.
+    auto zt = budget->register_pool("zero", 0);
+    auto zd = budget->register_pool("zero", 1);
+    budget->configure_control_pool(zt, 0, 4, true, 2);
+    budget->configure_control_pool(zd, 100, 4, false, 2);
+    budget->ready_control_pool(zt);
+    budget->ready_control_pool(zd);
+    const auto zgen = writer->query_control("zero").generation;
+    auto zpub = writer->publish_control("zero", 40, zgen);
+    assert(budget->control_state(zt).pool_target_bytes == 0);
+    assert(budget->control_state(zd).pool_target_bytes == 40);
+    assert(budget->acknowledge_control(zt, zpub.revision));
+    assert(budget->acknowledge_control(zd, zpub.revision));
+    assert(writer->query_control("zero").status == "converged");
+    writer.reset();
+    budget.reset();
+    unlink(ledger.c_str());
+  }
+}
+
 void test_pool_reclaim(const std::string &directory) {
   {
     const auto ledger = directory + "/pool-registration-order";
@@ -1422,6 +1693,7 @@ int main(int argc, char **argv) {
     unlink(ledger.c_str());
   }
   test_pool_reclaim(directory);
+  test_mixed_shrinkable_pools(directory);
   unlink(path.c_str());
   std::filesystem::remove_all(directory);
 }
