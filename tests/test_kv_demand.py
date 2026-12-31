@@ -390,6 +390,139 @@ def test_sglang_round_posts_what_it_allocated_and_its_first_unfit_request():
     assert manager.posted == [9, 0]
 
 
+def _reclaim_recorder(calls):
+    """A reclaim stub that records the scheduler and asks for nothing."""
+    def record(scheduler):
+        calls.append(scheduler)
+        return 0
+    return record
+
+
+def test_sglang_idle_defers_priority_reclaim_to_idle_hook(monkeypatch):
+    """A fully idle round leaves the release to the idle hook, which still
+    reclaims for higher priorities on its own 50 ms cadence (#585)."""
+    from kvcached.integration.sglang import patches
+
+    scheduler, _ = _sglang_scheduler()
+    calls: list[Any] = []
+    monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+    monkeypatch.setattr(patches, "_sglang_reclaim_for_priority",
+                        _reclaim_recorder(calls))
+    scheduler.is_fully_idle = lambda: True
+    patches._apply_kvcached_limits_on_idle(scheduler)
+    assert calls == [scheduler]  # the hook reclaimed
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler]  # the round after it defers
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler]  # one hook pass covers one round
+
+
+def test_sglang_active_round_still_reclaims_for_priority(monkeypatch):
+    """Rounds SGLang does not count as idle still reclaim: a chunked
+    prefill between chunks schedules batches with neither waiting nor
+    running requests and never reaches the idle hook."""
+    from kvcached.integration.sglang import patches
+
+    scheduler, _ = _sglang_scheduler()
+    scheduler.running_batch = types.SimpleNamespace(reqs=[])
+    scheduler.waiting_queue = []
+    calls: list[Any] = []
+    monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+    monkeypatch.setattr(patches, "_sglang_reclaim_for_priority",
+                        _reclaim_recorder(calls))
+    scheduler.is_fully_idle = lambda: False
+    patches._apply_kvcached_limits_on_idle(scheduler)
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler]  # the hook pass, then the round
+
+
+def test_sglang_round_reclaims_until_the_idle_hook_ran(monkeypatch):
+    """The defer needs a pass that reached the idle hook: a DP-attention
+    idle rank runs sync batches for its busy peers instead of on_idle."""
+    from kvcached.integration.sglang import patches
+
+    scheduler, _ = _sglang_scheduler()
+    calls: list[Any] = []
+    monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+    monkeypatch.setattr(patches, "_sglang_reclaim_for_priority",
+                        _reclaim_recorder(calls))
+    scheduler.is_fully_idle = lambda: True
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler]  # no hook pass ran before this round
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler]  # still none: keep reclaiming
+
+
+def test_sglang_round_reclaims_without_an_idle_test(monkeypatch):
+    """An SGLang without is_fully_idle keeps the reclaim in every round."""
+    from kvcached.integration.sglang import patches
+
+    scheduler, _ = _sglang_scheduler()
+    calls: list[Any] = []
+    monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+    monkeypatch.setattr(patches, "_sglang_reclaim_for_priority",
+                        _reclaim_recorder(calls))
+    patches._apply_kvcached_limits_on_idle(scheduler)
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler]  # the hook pass, then the round
+
+
+def test_sglang_releasing_round_keeps_the_fast_reclaim(monkeypatch):
+    """While a higher priority's ask is outstanding, fully idle rounds keep
+    reclaiming every round: the handoff is a feedback loop with the asker's
+    admission, and the idle hook's 50 ms cadence alone slows it."""
+    from kvcached.integration.sglang import patches
+
+    for releasing_flag in ("_priority_reclaim_active", "group"):
+        scheduler, manager = _sglang_scheduler()
+        if releasing_flag == "group":
+            manager._priority_reclaim_group = types.SimpleNamespace(active=True)
+        else:
+            manager._priority_reclaim_active = True
+        calls: list[Any] = []
+        monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+        monkeypatch.setattr(patches, "_sglang_reclaim_for_priority",
+                            _reclaim_recorder(calls))
+        scheduler.is_fully_idle = lambda: True
+        patches._apply_kvcached_limits_on_idle(scheduler)
+        with patches._sglang_demand_round(scheduler):
+            pass
+        assert calls == [scheduler, scheduler]  # the hook pass, then the round
+
+
+def test_sglang_grace_covers_an_ask_that_dips_to_zero_then_returns(monkeypatch):
+    """An asker's shortfall dips to zero between its admission rounds; the
+    round keeps reclaiming so the release stays on the fast path."""
+    from kvcached.integration.sglang import patches
+
+    scheduler, manager = _sglang_scheduler()
+    calls: list[Any] = []
+    monkeypatch.setattr(patches, "pipeline_stages", lambda: 1)
+    monkeypatch.setattr(patches, "_sglang_reclaim_for_priority",
+                        _reclaim_recorder(calls))
+    scheduler.is_fully_idle = lambda: True
+    manager._priority_reclaim_active = True   # an ask is seen
+    patches._apply_kvcached_limits_on_idle(scheduler)
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler]  # the hook pass, then the round
+    patches._apply_kvcached_limits_on_idle(scheduler)
+    manager._priority_reclaim_active = False  # the need dips to zero for a round
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler, scheduler]  # grace: still fast
+    manager._priority_reclaim_active = True  # and returns
+    with patches._sglang_demand_round(scheduler):
+        pass
+    assert calls == [scheduler, scheduler, scheduler, scheduler]
+
+
 def test_sglang_preserves_the_selected_batch_and_local_allocator_units():
     from kvcached.integration.sglang import patches
 

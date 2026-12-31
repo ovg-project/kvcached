@@ -343,7 +343,7 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         unit = geometry.page_bytes
         page = geometry.physical_page_size
         assert blocks * unit <= device_bytes // geometry.num_pools // page * page
-        pages = blocks * unit // page
+        pages = (blocks * unit + page - 1) // page
         usable = request_blocks(geometry, blocks, pages)
         assert geometry.allocatable_blocks(blocks) == usable
         assert usable >= min_usable
@@ -370,7 +370,7 @@ def test_packed_fp8_dsa_stride_across_pipeline_stages(monkeypatch, counts, budge
         bounds = []
         for stage in stages:
             g = adapter.cache_geometry(stage)
-            pages = stage.num_blocks * g.page_bytes // g.physical_page_size
+            pages = (stage.num_blocks * g.page_bytes + g.physical_page_size - 1) // g.physical_page_size
             whole = request_blocks(g, stage.num_blocks, pages)
             bounds.append(whole * g.block_size)
         assert config.model_config.max_model_len == min(bounds)

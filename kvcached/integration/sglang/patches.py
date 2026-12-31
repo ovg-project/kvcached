@@ -615,6 +615,38 @@ def native_prefill_allocation_miss() -> Optional[_PrefillAllocationMiss]:
     return getattr(_SGLANG_DEMAND, "allocation_miss", None)
 
 
+# An asker's shortfall drops to zero between its admission rounds. Without this
+# grace period each drop would slow the release to the idle hook's cadence.
+_PRIORITY_RELEASE_GRACE = 0.5
+
+
+def _sglang_idle_hook_reclaims(scheduler: Any) -> bool:
+    """Whether this round can leave the priority reclaim to the idle hook.
+
+    An empty queue does not prove the hook runs: a chunked prefill between
+    chunks and a DP-attention idle batch both skip it. So the hook must have
+    run on the previous pass and SGLang must call itself idle. While a higher
+    priority is taking memory, every round reclaims, as the hook alone is slow.
+    """
+    hook_ran = getattr(scheduler, "_kvcached_idle_hook_ran", False)
+    scheduler._kvcached_idle_hook_ran = False
+    try:
+        manager = _sglang_demand_manager(scheduler)
+        group = getattr(manager, "_priority_reclaim_group", None)
+        releasing = (group.active if group is not None
+                     else getattr(manager, "_priority_reclaim_active", False))
+        now = time.monotonic()
+        if releasing and not getattr(manager, "in_shrink", False):
+            scheduler._kvcached_priority_release_seen_at = now
+        seen_at = getattr(scheduler, "_kvcached_priority_release_seen_at", None)
+        if not hook_ran or (seen_at is not None and now - seen_at < _PRIORITY_RELEASE_GRACE):
+            return False
+        is_fully_idle = getattr(scheduler, "is_fully_idle", None)
+        return callable(is_fully_idle) and bool(is_fully_idle())
+    except Exception:  # never fail a scheduling round
+        return False
+
+
 @contextlib.contextmanager
 def _sglang_demand_round(scheduler: Any):
     """Post the round's need for new memory as the KV demand.
@@ -670,7 +702,9 @@ def _sglang_demand_round(scheduler: Any):
             _sglang_retry_prefill_if_backed(scheduler, manager)
     except Exception as error:  # never fail a scheduling round
         logger.warning("Could not start a KV demand round: %s", error)
-    _sglang_begin_preemption(scheduler, _sglang_reclaim_for_priority(scheduler))
+    _sglang_begin_preemption(
+        scheduler,
+        0 if _sglang_idle_hook_reclaims(scheduler) else _sglang_reclaim_for_priority(scheduler))
     try:
         yield
     finally:
@@ -1821,6 +1855,12 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                             and (getattr(kvcache, "_kvcached_dsa_native_allocator", False) is True
                                  or getattr(kvcache, "needs_paged_swa_allocator", None) is False)):
                         return cls._native_allocator_cls(
+                            size, page_size, dtype, device, kvcache, *args, **kwargs)
+                    if (getattr(kvcache, "use_dsa", False) is True
+                            and getattr(kvcache, "kvcached_allocator", None) is not None):
+                        from kvcached.integration.sglang.native.dsa import native_dsa_allocator_cls
+
+                        return native_dsa_allocator_cls()(
                             size, page_size, dtype, device, kvcache, *args, **kwargs)
                     backing = getattr(kvcache, "_kvcached_dsa_mla_backing", None)
                     if backing is not None:
@@ -5699,6 +5739,7 @@ def _sglang_reclaim_for_priority(scheduler: Any) -> int:
 
 
 def _apply_kvcached_limits_on_idle(scheduler: Any) -> None:
+    scheduler._kvcached_idle_hook_ran = True
     request_state = getattr(getattr(scheduler, "req_to_token_pool", None),
                             "_kvcached_dsv4_request_state", None)
     if request_state is not None:

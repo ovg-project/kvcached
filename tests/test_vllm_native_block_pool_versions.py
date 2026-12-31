@@ -83,6 +83,7 @@ def test_native_block_plan_checks_all_groups(monkeypatch, legacy):
     from kvcached.integration.vllm.model_runner_v2 import native_block_plan
 
     full, window, state = (type(name, (), {}) for name in ("Full", "Window", "State"))
+    dflash = type("DFlash", (window,), {})
     attention = type("AttentionSpec", (), {"block_size": 16})
     dense = type("FullAttentionSpec", (attention,), {"sliding_window": None, "attention_chunk_size": None})
     swa = type("SlidingWindowSpec", (attention,), {})
@@ -91,7 +92,8 @@ def test_native_block_plan_checks_all_groups(monkeypatch, legacy):
         AttentionSpec=attention, FullAttentionSpec=dense, SlidingWindowSpec=swa,
         MambaSpec=mamba, UniformTypeKVCacheSpecs=dict))
     monkeypatch.setitem(sys.modules, "vllm.v1.core.single_type_kv_cache_manager", SimpleNamespace(
-        FullAttentionManager=full, SlidingWindowManager=window, MambaManager=state))
+        FullAttentionManager=full, SlidingWindowManager=window, MambaManager=state,
+        DFlashSlidingWindowManager=dflash))
 
     def group(manager, spec):
         if legacy:
@@ -114,6 +116,7 @@ def test_native_block_plan_checks_all_groups(monkeypatch, legacy):
         a.kv_cache_spec.sliding_window = 128
         assert not native_block_plan([a])
     else:
+        assert native_block_plan([a, group(dflash, attention)]) == ((full, 16), (dflash, 16))
         b.manager_cls = type("Ring", (window,), {})
         assert not native_block_plan([a, b])
         a.distinct_specs += (type("MLA", (attention,), {})(),)

@@ -307,6 +307,28 @@ def test_decode_gate_fails_when_supply_misses(demand_round):
     assert demand_round.need == 2
 
 
+def test_decode_gate_remembers_the_companion_placement_that_missed(monkeypatch, demand_round):
+    from kvcached.integration.sglang.native.companion import LeaseCompanion
+
+    allocator, manager = make()
+    companion = object.__new__(LeaseCompanion)
+    companion._decode_attempt = None
+    companion.failed_decode = ()
+
+    def alloc(count):
+        # The manager picked IDs 1 and 2; the companion could not back them.
+        if companion._decode_attempt is not None:
+            companion._decode_attempt = (1, 2)
+        return None
+
+    monkeypatch.setattr(manager, "alloc", alloc)
+    monkeypatch.setattr(manager, "_block_backing", companion, raising=False)
+    assert not allocator.check_decode_capacity(num_tokens=2 * PAGE, tree_cache=None)
+    # post_demand prices this placement, not only the page count.
+    assert companion.failed_decode == (1, 2)
+    assert companion._decode_attempt is None
+
+
 def test_decode_gate_fails_when_the_budget_overstates_supply(monkeypatch, demand_round):
     # A budget round can count pages the manager no longer has: the native
     # gate passes and the supply itself misses.

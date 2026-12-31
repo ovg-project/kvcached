@@ -16,6 +16,7 @@ import torch
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
@@ -403,9 +404,9 @@ def test_qsa_packed_stride_preserves_native_views_on_uneven_stages(monkeypatch):
         assert geometry.has_qsa_ring and _count_prefix_cacheable_groups(local) == 1
         assert geometry.page_bytes == stride and geometry.num_pools == 1
         page = geometry.physical_page_size
-        # #697 maps both pages of a straddling block. Do not discard
-        # those IDs when sizing the scheduler's usable pool.
-        last = (config.num_blocks * stride // page) * page // stride - 1
+        # Whole-page backing maps every logical ID (including straddling and
+        # tail blocks), leaving num_blocks - 1 usable IDs after the null block.
+        last = config.num_blocks - 1
         assert geometry.allocatable_blocks(config.num_blocks) == last
         views = allocate_kv_cache(
             config, torch.device("cpu"), layout,
@@ -454,9 +455,93 @@ def test_qsa_unified_plan_checks_post_rounding_capacity(monkeypatch):
     args = (engine, [{"attn": main, "ring": raw}], [2**30], groups)
     scheduler, workers = hooks.plan_kv_cache(*args)
     assert scheduler.num_blocks == workers[0].num_blocks == 192
-    assert hooks.update_kv_cache_capacity(engine, scheduler) == 127
+    # 192 logical blocks (3 MiB) are backed across 2 physical 2 MiB pages,
+    # giving 191 usable IDs after reserving null block 0.
+    assert hooks.update_kv_cache_capacity(engine, scheduler) == 191
     assert scheduler.num_blocks == 192
-    # 127 attention blocks and one private ring exceed the 127 usable IDs.
-    engine.model_config.max_model_len = engine.model_config.original_max_model_len = 127 * 64
+    # 190 attention blocks plus one private ring fit the 191 usable IDs.
+    engine.model_config.max_model_len = engine.model_config.original_max_model_len = 190 * 64
+    scheduler, workers = hooks.plan_kv_cache(*args)
+    assert scheduler.num_blocks == workers[0].num_blocks == 192
+    assert hooks.update_kv_cache_capacity(engine, scheduler) == 191
+    # 191 attention blocks plus one private ring exceed the 191 usable IDs.
+    engine.model_config.max_model_len = engine.model_config.original_max_model_len = 191 * 64
     with pytest.raises(ValueError, match="max seq len"):
         hooks.plan_kv_cache(*args)
+
+    # Verify the ElasticBlockPool and KVCacheManager match admission and reporting,
+    # accounting for both null block 0 and the request-private ring block.
+    import types
+    from vllm.v1.core import block_pool as native_block_pool
+
+    import kvcached.integration.vllm.interfaces as kvi
+    import kvcached.kv_cache_manager as kcm
+    from tests.test_vllm_backing_capacity import _StubInternalPage, _StubPageAllocator, _SyncThread
+
+    monkeypatch.setattr(kcm, "PageAllocator", _StubPageAllocator)
+    monkeypatch.setattr(kcm, "InternalPage", _StubInternalPage)
+    monkeypatch.setattr(kcm, "kv_tensors_created", lambda *a, **kw: True)
+    monkeypatch.setattr(kcm.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(kvi, "_kvcached_initialized", True)
+    monkeypatch.setattr(kvi, "should_use_worker_ipc", lambda: False)
+    kvi.clear_registered_kv_cache_pools(integration="vllm")
+    kvi._created_kv_tensor_capacity.clear()
+
+    geometry = adapter.cache_geometry(workers[0])
+    target = types.ModuleType("_test_qsa_unified_block_pool")
+    target.BlockPool = native_block_pool.BlockPool
+    target.KVCacheBlock = native_block_pool.KVCacheBlock
+    assert patches.ElasticBlockPoolPatch().apply(target)
+    try:
+        pool = target.ElasticBlockPool(
+            num_gpu_blocks=scheduler.num_blocks,
+            block_size=geometry.block_size,
+            cell_size=geometry.cell_size,
+            num_layers=geometry.num_pools,
+            enable_caching=False,
+            mrv2_geometry=geometry,
+        )
+        assert pool._qsa_allocatable_blocks == 191
+        assert pool.kv_cache_manager.num_blocks == 256
+        assert pool.kv_cache_manager.logical_num_blocks == 192
+        assert pool.kv_cache_manager.max_block_id == 192
+        assert pool.kv_cache_manager.page_allocator.num_total_pages == 2
+        assert pool.null_block.block_id == 0
+        assert pool.get_num_free_blocks() == 191
+        assert pool.get_usage() == 0.0
+
+        attn_mgr = FullAttentionManager(
+            groups[0], pool, enable_caching=False, kv_cache_group_id=0, scheduler_block_size=64
+        )
+        ring_mgr = CircularBufferManager(
+            groups[1], pool, enable_caching=False, kv_cache_group_id=1, scheduler_block_size=64
+        )
+        ring_blocks = ring_mgr.allocate_new_blocks("req-max", 190 * 64, 190 * 64)
+        attn_blocks = attn_mgr.allocate_new_blocks("req-max", 190 * 64, 190 * 64)
+        assert len(ring_blocks) == 1
+        assert len(attn_blocks) == 190
+        allocated_ids = {b.block_id for b in ring_blocks + attn_blocks}
+        assert allocated_ids == set(range(1, 192))
+        assert pool.get_num_free_blocks() == 0
+        assert pool.get_usage() == pytest.approx(1.0)
+        assert pool.kv_cache_manager.alloc(1) is None
+    finally:
+        kvi.clear_registered_kv_cache_pools(integration="vllm")
+        kvi._created_kv_tensor_capacity.clear()
+
+
+def test_dflash_draft_group_geometry(monkeypatch):
+    monkeypatch.setattr(adapter, "CONTIGUOUS_LAYOUT", False)
+    spec = AttentionSpec(block_size=64, num_kv_heads=8, head_size=128,
+                         head_size_v=128, dtype=torch.bfloat16)
+    full = FullAttentionManager.layer_config(spec)
+    draft = DFlashSlidingWindowManager.layer_config(
+        spec, sliding_window=1024, num_speculative_tokens=7,
+        max_in_flight_steps=1, num_lookahead_tokens=0)
+    groups = [KVCacheGroup.from_layers({"target": full}),
+              KVCacheGroup.from_layers({"draft0": draft, "draft1": draft})]
+    config = planning.get_kv_cache_config_from_groups(_engine(KVCacheLayout.LBNHC), groups, 64)
+    geometry = adapter.cache_geometry(config)
+    assert (geometry.block_size, geometry.page_bytes, geometry.num_pools) == (64, 262144, 2)
+    assert adapter.native_block_plan(config.kv_cache_groups) == (
+        (FullAttentionManager, 64), (DFlashSlidingWindowManager, 64))

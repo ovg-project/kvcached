@@ -7,7 +7,9 @@ the physical page size (for example 190 blocks of 64 KiB = 11.875 MiB with
 2 MiB pages), passing ``num_gpu_blocks`` directly to ``KVCacheManager`` caused
 ``PageAllocator`` to truncate down to whole pages (5 pages = 160 block IDs,
 159 usable after reserving null block 0). vLLM still advertised 189 usable
-blocks, so requests needing 160..189 blocks never scheduled.
+blocks, so requests needing 160..189 blocks timed out without an answer
+(the initial prompt can fit in 159 blocks and stall during decode or after
+preemption).
 """
 
 from __future__ import annotations
