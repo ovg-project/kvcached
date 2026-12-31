@@ -473,11 +473,11 @@ def test_qsa_unified_plan_checks_post_rounding_capacity(monkeypatch):
     # accounting for both null block 0 and the request-private ring block.
     import types
 
+    from test_vllm_backing_capacity import _StubInternalPage, _StubPageAllocator, _SyncThread
     from vllm.v1.core import block_pool as native_block_pool
 
     import kvcached.integration.vllm.interfaces as kvi
     import kvcached.kv_cache_manager as kcm
-    from tests.test_vllm_backing_capacity import _StubInternalPage, _StubPageAllocator, _SyncThread
 
     monkeypatch.setattr(kcm, "PageAllocator", _StubPageAllocator)
     monkeypatch.setattr(kcm, "InternalPage", _StubInternalPage)
