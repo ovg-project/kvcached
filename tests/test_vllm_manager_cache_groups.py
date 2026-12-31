@@ -472,6 +472,7 @@ def test_qsa_unified_plan_checks_post_rounding_capacity(monkeypatch):
     # Verify the ElasticBlockPool and KVCacheManager match admission and reporting,
     # accounting for both null block 0 and the request-private ring block.
     import types
+
     from vllm.v1.core import block_pool as native_block_pool
 
     import kvcached.integration.vllm.interfaces as kvi
@@ -489,8 +490,8 @@ def test_qsa_unified_plan_checks_post_rounding_capacity(monkeypatch):
 
     geometry = adapter.cache_geometry(workers[0])
     target = types.ModuleType("_test_qsa_unified_block_pool")
-    target.BlockPool = native_block_pool.BlockPool
-    target.KVCacheBlock = native_block_pool.KVCacheBlock
+    target.BlockPool = native_block_pool.BlockPool  # type: ignore[attr-defined]
+    target.KVCacheBlock = native_block_pool.KVCacheBlock  # type: ignore[attr-defined]
     assert patches.ElasticBlockPoolPatch().apply(target)
     try:
         pool = target.ElasticBlockPool(

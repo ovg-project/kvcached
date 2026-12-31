@@ -323,22 +323,23 @@ def test_manager_first_capacity_guard_uses_logical_bound_for_non_dividing_block(
         kvi._validate_registered_managers(0, record)
 
 
-def test_warns_once_when_page_rounding_exceeds_explicit_budget(vllm_env, caplog):
+def test_warns_once_when_page_rounding_exceeds_explicit_budget(vllm_env):
     kvi, mrv2 = vllm_env
     geom = mrv2.CacheGeometry(
         block_size=16, page_bytes=64 * 1024, num_pools=28, physical_page_size=2 * MIB
     )
     kvi.set_explicit_kv_cache_memory_bytes(348_651_520)  # 332.5 MiB
 
-    with caplog.at_level("WARNING"):
+    with mock.patch.object(kvi.logger, "warning") as warn_mock:
         mrv2.create_cache_manager(190, geom)
         kvi.clear_registered_kv_cache_pools(integration="vllm")
         mrv2.create_cache_manager(190, geom)
 
     warnings = [
-        rec.getMessage()
-        for rec in caplog.records
-        if "Whole-page KV backing exceeds explicit --kv-cache-memory-bytes" in rec.getMessage()
+        call.args[0] % call.args[1:]
+        for call in warn_mock.call_args_list
+        if "Whole-page KV backing exceeds explicit --kv-cache-memory-bytes"
+        in (call.args[0] % call.args[1:])
     ]
     assert len(warnings) == 1
     assert "332.5 MiB configured" in warnings[0]

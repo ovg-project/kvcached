@@ -2443,6 +2443,7 @@ class KVCacheManager:
                 if backing is not None and (idle_bytes := backing.idle_bytes()):
                     room = self._avail_physical_bytes + idle_bytes
                     physical_free_pages = max(physical_free_pages, room // self._memory_limit_page_bundle_bytes())
+                max_block_id = getattr(self, "max_block_id", None)
                 if layout is not None:
                     avail_blocks = len(self.reserved_blocks)
                     mapped = len(self.avail_pages) + len(self.full_pages)
@@ -2457,8 +2458,8 @@ class KVCacheManager:
                 elif (
                     self.page_size % self.block_mem_size == 0
                     and (
-                        getattr(self, "max_block_id", None) is None
-                        or (self.max_block_id * self.block_mem_size) % self.page_size == 0
+                        max_block_id is None
+                        or (max_block_id * self.block_mem_size) % self.page_size == 0
                     )
                 ):
                     free_pages = min(
@@ -2471,7 +2472,6 @@ class KVCacheManager:
                     # The actual capacity depends on page ID. The native
                     # snapshot follows alloc_page(): backed reserved pages
                     # first, then affordable pages from its free list.
-                    max_block_id = getattr(self, "max_block_id", None)
                     if max_block_id is None:
                         blocks_from_free_pages = (
                             self.page_allocator.get_allocatable_block_capacity(
