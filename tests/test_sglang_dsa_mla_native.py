@@ -45,6 +45,24 @@ def test_dsa_paired_rank_rollback():
                    env=env, check=True, timeout=150)
 
 
+def test_native_allocator_over_the_dsa_mla_manager():
+    _compiled_vmm_ops()
+    import torch
+
+    pytest.importorskip("sglang")
+    from kvcached.integration.sglang import SGLANG_1X_RANGE
+    from kvcached.integration.version_utils import VersionRange
+
+    if torch.version.hip or not VersionRange(SGLANG_1X_RANGE).contains(importlib.metadata.version("sglang")):
+        pytest.skip("Requires SGLang 1.x on CUDA")
+    root = Path(__file__).parents[1]
+    env = dict(os.environ, KVCACHED_CONTIGUOUS_LAYOUT="false", KVCACHED_PAGE_SIZE_MB="2",
+               KVCACHED_PAGE_PREALLOC_ENABLED="false",
+               PYTHONPATH=os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")])))
+    subprocess.run([sys.executable, str(root / "tests/native/sglang_dsa_native_allocator.py")],
+                   env=env, check=True, timeout=150)
+
+
 @pytest.mark.parametrize("elastic", [False, True], ids=["native", "elastic-mla"])
 @pytest.mark.parametrize("shared", [False, True], ids=["all-index", "shared-topk"])
 @pytest.mark.parametrize("layout", ["bf16", "raw-fp8", "scaled-fp8"])

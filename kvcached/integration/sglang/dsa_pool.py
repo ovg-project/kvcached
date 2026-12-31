@@ -52,6 +52,7 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
             import torch
 
             from kvcached.integration.sglang import interfaces
+            from kvcached.integration.sglang.native.dsa import native_dsa_enabled
             from kvcached.integration.sglang.scheduler.config import (
                 rank_coordination_fallback_reason,
             )
@@ -74,7 +75,8 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
                     or module.get_disagg().disaggregation_mode != "null"
                     or parallel.pp_size != 1 or parallel.attn_cp_size != 1
                     or parallel.attn_dcp_size != 1 or parallel.attn_dp_size != 1
-                    or (parallel.tp_size > 1 and (not installed() or rank_coordination_fallback_reason() is not None)))
+                    or (parallel.tp_size > 1 and not native_dsa_enabled()
+                        and (not installed() or rank_coordination_fallback_reason() is not None)))
 
         @wraps(build)
         def build_pool(owner, **kwargs):
@@ -90,8 +92,9 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
                 try:
                     pool = build(owner, **kwargs)
                     backing = getattr(pool, "_kvcached_dsa_mla_backing", None)
-                    if backing is not None:
-                        backing.manager.page_allocator.start_prealloc_thread()
+                    manager = getattr(backing, "manager", None) or getattr(pool, "kvcached_allocator", None)
+                    if manager is not None:
+                        manager.page_allocator.start_prealloc_thread()
                     cleanup.pop_all()
                     return pool
                 finally:
@@ -103,6 +106,13 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
             if (cleanup is None or type(pool) is not native_pool
                     or pool.index_kpool != 1 or pool.index_buf_size != pool.size):
                 return native_index(pool)
+            if getattr(pool, "kvcached_allocator", None) is not None:
+                from kvcached.integration.sglang.native.dsa import create_dsa_index_companion
+
+                cache, companion = create_dsa_index_companion(pool, next(groups))
+                if companion is not None:
+                    cleanup.callback(companion.manager.shutdown)
+                return cache
             from kvcached.integration.sglang.dsa_backing import create_dsa_index_cache
 
             cache, backing = create_dsa_index_cache(pool, next(groups))
@@ -117,11 +127,24 @@ class ResidentDSAPoolPatch(VersionAwarePatch, BasePatch):
             if cleanup is None or type(pool) is not native_pool:
                 return native_buffers(pool)
             from kvcached.integration.sglang import interfaces
-            from kvcached.integration.sglang.dsa_backing import create_dsa_mla_backing
+            from kvcached.integration.sglang.native.dsa import (
+                create_dsa_mla_manager,
+                native_dsa_enabled,
+                reject_tp_topk_broadcast,
+            )
             parallel = module.get_parallel()
+            if native_dsa_enabled():
+                reject_tp_topk_broadcast(parallel.tp_size)
             interfaces.init_kvcached(tp_rank=parallel.tp_rank, world_size=parallel.tp_size,
                                      pp_rank=parallel.pp_rank,
                                      device=pool.device, async_sched=True, contiguous_layout=False)
+            if native_dsa_enabled():
+                # SGLang's paged allocator takes page IDs from this manager.
+                pool.kv_buffer, pool.kvcached_allocator = create_dsa_mla_manager(pool, next(groups))
+                cleanup.callback(pool.kvcached_allocator.shutdown)
+                return
+            from kvcached.integration.sglang.dsa_backing import create_dsa_mla_backing
+
             pool.kv_buffer, pool._kvcached_dsa_mla_backing = create_dsa_mla_backing(
                 size=pool.size, page_size=pool.page_size, cache_dim=pool.kv_cache_dim,
                 store_dtype=pool.store_dtype, layers=pool.layer_num, device=pool.device,

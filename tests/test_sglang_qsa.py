@@ -116,6 +116,7 @@ def test_fp4_scale_planes_follow_full_page_lifetime(monkeypatch, index_dtype):
     manager = Mock()
     manager.page_allocator.get_num_reserved_pages.return_value = 0
     manager.available_size.return_value = 64
+    manager._memory_limit_page_bundle_bytes.return_value = 64  # one layer of physical pages
     full = Mock()
     full.page_allocator.get_num_reserved_pages.return_value = 0
     full._memory_limit_page_bundle_bytes.return_value = 64
@@ -308,6 +309,7 @@ def test_shared_index_tiles_are_mapped_and_zeroed_once(monkeypatch):
     raw = torch.full((320,), 255, dtype=torch.uint8)
     manager = Mock(permanent_block_ids={2})
     manager.page_allocator.get_num_reserved_pages.return_value = 1
+    manager._memory_limit_page_bundle_bytes.return_value = 64  # one layer of physical pages
     manager.exact_recovery_quote.return_value = None
     manager.page_allocator.get_avail_physical_bytes.return_value = 0
     full = Mock()
@@ -413,6 +415,7 @@ def test_report_prices_only_the_native_failed_batch(monkeypatch, all_reused, mat
     full.exact_recovery_quote.return_value = None
     index = Mock(permanent_block_ids={3})
     index.page_allocator.get_num_reserved_pages.return_value = 0
+    index._memory_limit_page_bundle_bytes.return_value = 64  # one layer of physical pages
     raw = torch.empty(448, dtype=torch.uint8)
     api = SimpleNamespace(create_kv_tensors=Mock(return_value=[raw]), get_kv_cache_manager=Mock(return_value=index))
     monkeypatch.setattr(sglang, "interfaces", api, raising=False)

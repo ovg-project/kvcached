@@ -49,8 +49,8 @@ def native_backing_eligible(size: int, kvcache: Any, attention_pool_classes: Tup
     an allocation label. A pool with zero attention layers has no kvcached
     allocator. Other labelled pools, DSA, DSV4 and QSA build their own pool
     classes, and HiSparse and
-    DCP widen the logical size past the pool's rows; all of them keep the
-    elastic allocator.
+    DCP widen the logical size past the pool's rows; none of them qualify
+    here; a resident DSA pool builds its own MLA manager (``native.dsa``).
     """
     if pipeline_blocker is not None:
         return False
@@ -267,7 +267,10 @@ class NativeBackedPagedAllocatorMixin:
             num_tokens=num_tokens, tree_cache=tree_cache,
             requests=requests, spec_algorithm=spec_algorithm)
         need = -(-num_tokens // self.page_size)
-        local_miss = not fits or not self._ensure_native_pages(need)
+        supply = functools.partial(self._ensure_native_pages, need)
+        # A companion remembers which placement missed, so the posted demand covers it.
+        record = getattr(getattr(self.kvcached_allocator, "_block_backing", None), "record_decode", None)
+        local_miss = not fits or not (record(supply) if record is not None else supply())
         if local_miss:
             _sglang_note_unfit(need)
         return self._agree_decode_fits(local_miss)

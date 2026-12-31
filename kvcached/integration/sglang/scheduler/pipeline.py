@@ -79,6 +79,8 @@ def select_rank_coordination(scheduler):
         if ps.pp_size != 1:
             return False  # Resident DSA uses native storage with PP.
         allocator = getattr(scheduler, "token_to_kv_pool_allocator", None)
+        if getattr(allocator, "kvcached_allocator", None) is not None:
+            return False  # SGLang 1.x: ranks agree on each capacity miss instead.
         local = getattr(allocator, "_kvcached_dsa_mla_backing", None) is not None
         cache = "MLA"
     elif is_deepseek_v4(scheduler.model_config.hf_config):

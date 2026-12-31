@@ -1856,6 +1856,12 @@ class ElasticAllocatorPatch(VersionAwarePatch, BasePatch):
                                  or getattr(kvcache, "needs_paged_swa_allocator", None) is False)):
                         return cls._native_allocator_cls(
                             size, page_size, dtype, device, kvcache, *args, **kwargs)
+                    if (getattr(kvcache, "use_dsa", False) is True
+                            and getattr(kvcache, "kvcached_allocator", None) is not None):
+                        from kvcached.integration.sglang.native.dsa import native_dsa_allocator_cls
+
+                        return native_dsa_allocator_cls()(
+                            size, page_size, dtype, device, kvcache, *args, **kwargs)
                     backing = getattr(kvcache, "_kvcached_dsa_mla_backing", None)
                     if backing is not None:
                         from kvcached.integration.sglang.dsa_allocator import (
