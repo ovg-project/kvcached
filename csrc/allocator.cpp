@@ -353,7 +353,7 @@ FTensorAllocator *FTensorAllocator::global_allocator(int64_t group_id) {
   if (it == groups.end()) {
     // Lazily create a new allocator for this group,
     // using the device/layout from init().
-#if defined(KVCACHED_USE_ASCEND)
+#if defined(KVCACHED_USE_ASCEND) || defined(KVCACHED_USE_HIP)
     const gpu_vmm::PoolDeviceGuard device(
         is_accelerator_device(g_device_) ? g_device_.index() : -1);
 #endif

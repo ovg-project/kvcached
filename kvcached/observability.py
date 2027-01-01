@@ -249,7 +249,7 @@ def _get_integration_capabilities() -> Dict[str, Any]:
             # Validated for MHA/GQA only; the SGLang shim skips the layout
             # check for MLA, where the argument is ignored rather than
             # rejected.
-            "kv_layouts": ["NHD"],
+            "kv_layouts": ["NHD", "HND", "VECTORIZED_5D"],
             # SGLang allocates mamba/linear state through a separate
             # alloc_mamba_states() entry point rather than the KV pool, so
             # that state does NOT appear in this pool's KVCachePoolSnapshot.

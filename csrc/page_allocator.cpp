@@ -1111,7 +1111,7 @@ void PageAllocator::unmap_pages(const std::vector<page_id_t> &page_ids) {
     } else {
       // Need to synchronize first in async scheduling mode
       if (async_sched_) {
-#if defined(KVCACHED_USE_ASCEND)
+#if defined(KVCACHED_USE_ASCEND) || defined(KVCACHED_USE_HIP)
         const gpu_vmm::PoolDeviceGuard device(FTensorAllocator::device_index());
 #endif
         CHECK_GPU(gpu_vmm::device_synchronize());

@@ -25,10 +25,13 @@ def independent_replica() -> int:
         get_parallel = getattr(context, "get_parallel", None)
         if get_parallel is not None:
             parallel = get_parallel()
-    if parallel is not None and hasattr(parallel, "dp_rank"):
-        if parallel.dp_size > 1 and parallel.attn_dp_size == 1:
-            return int(parallel.dp_rank or 0)
-        return 0
+    if parallel is not None:
+        try:
+            if parallel.dp_size > 1 and parallel.attn_dp_size == 1:
+                return int(parallel.dp_rank or 0)
+            return 0
+        except (AttributeError, AssertionError, RuntimeError, ValueError):
+            pass
     # Earlier runners store the attention width in runner.dp_size.
     args = getattr(runner, "server_args", None)
     if args is not None and args.dp_size > 1 and not args.enable_dp_attention:
@@ -63,7 +66,7 @@ def queue_cpu_groups() -> List[Any]:
             continue
         try:
             group = getter()
-        except AssertionError:  # the group is not initialized
+        except (AssertionError, RuntimeError, ValueError):  # the group is not initialized
             continue
         if int(group.world_size) <= 1:
             continue
@@ -81,7 +84,7 @@ def pipeline_stages() -> int:
         return 1
     try:
         return int(parallel_state.get_pipeline_model_parallel_world_size())
-    except (AttributeError, AssertionError):
+    except (AttributeError, AssertionError, RuntimeError, ValueError):
         return 1
 
 
@@ -92,7 +95,7 @@ def pp_cpu_group() -> Optional[Any]:
         return None
     try:
         group = parallel_state.get_pp_group()
-    except (AttributeError, AssertionError):
+    except (AttributeError, AssertionError, RuntimeError, ValueError):
         return None
     return group.cpu_group if int(group.world_size) > 1 else None
 

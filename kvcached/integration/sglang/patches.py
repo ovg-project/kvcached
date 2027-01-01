@@ -2355,7 +2355,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         try:
                             from sglang.srt.runtime_context import get_memory
                             self._requires_dense_kv = get_memory().enable_hierarchical_cache
-                        except (ImportError, AttributeError, ValueError):
+                        except (ImportError, AttributeError, RuntimeError, ValueError):
                             pass
 
                     if self._requires_dense_kv and getattr(self, "_kvcached_qsa_full_pool", False):
@@ -2450,23 +2450,78 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         self.v_buffer: List[Any] = []
                         return
 
-                    # kvcached backs NHD rows, one (head_num, head_dim) row
-                    # per token slot. HND and the ROCm vectorized layouts
-                    # reshape the buffers, so refuse them instead of serving
-                    # NHD-shaped memory under another layout's label.
                     if getattr(self, "v_head_dim", None) not in (None, self.head_dim):
                         raise KVCachedConfigError(
                             "Elastic MHA storage requires equal K and V head dimensions "
                             f"(got {self.head_dim} and {self.v_head_dim})"
                         )
-                    kv_cache_layout = getattr(self, "kv_cache_layout", "nhd")
-                    if getattr(self, "use_hnd", False) or kv_cache_layout != "nhd":
+                    use_hnd = bool(getattr(self, "use_hnd", False))
+                    raw_layout = str(getattr(self, "kv_cache_layout", "nhd") or "nhd")
+                    layout_key = raw_layout.lower()
+                    if use_hnd:
+                        if layout_key not in ("hnd", "nhd"):
+                            raise KVCachedConfigError(
+                                "Conflicting SGLang KV cache layout flags: "
+                                f"use_hnd=True with kv_cache_layout={raw_layout!r}"
+                            )
+                        resolved_layout = "HND"
+                    elif layout_key == "nhd":
+                        resolved_layout = "NHD"
+                    elif layout_key == "hnd":
+                        resolved_layout = "HND"
+                    elif layout_key == "vectorized_5d":
+                        resolved_layout = "VECTORIZED_5D"
+                    else:
                         raise NotImplementedError(
-                            "ElasticMHATokenToKVPool only supports the NHD "
-                            f"KV cache layout, got {kv_cache_layout!r}. Unset "
-                            "SGLANG_USE_HND_KVCACHE or the kv_cache_layout "
-                            "override, or disable kvcached "
-                            "(ENABLE_KVCACHED=false).")
+                            "ElasticMHATokenToKVPool only supports the NHD, HND, "
+                            f"and vectorized_5d KV cache layouts, got {raw_layout!r}."
+                        )
+
+                    total_slots = self.size + self.page_size
+                    if resolved_layout != "NHD":
+                        if not has_buffer_seam:
+                            raise NotImplementedError(
+                                "ElasticMHATokenToKVPool only supports the NHD "
+                                "KV cache layout before SGLang 0.5.16, got "
+                                f"{raw_layout!r}."
+                            )
+                        if self._packed_kv_width is not None:
+                            raise KVCachedConfigError(
+                                "Packed quantized KV storage only supports the NHD "
+                                f"layout, got {raw_layout!r}"
+                            )
+                        if self.page_size <= 0 or total_slots % self.page_size != 0:
+                            raise KVCachedConfigError(
+                                f"{raw_layout} KV cache requires (size + page_size) "
+                                f"divisible by page_size, got size={self.size}, "
+                                f"page_size={self.page_size}"
+                            )
+                        if resolved_layout == "VECTORIZED_5D":
+                            vector_x = getattr(self, "_kv_vector_x", None)
+                            if vector_x is None:
+                                if (
+                                    self.store_dtype.itemsize <= 0
+                                    or 16 % self.store_dtype.itemsize != 0
+                                ):
+                                    raise KVCachedConfigError(
+                                        "vectorized_5d KV cache does not support "
+                                        f"dtype {self.store_dtype}"
+                                    )
+                                vector_x = 16 // self.store_dtype.itemsize
+                                self._kv_vector_x = vector_x
+                            if (
+                                self.page_size % vector_x != 0
+                                or self.head_dim % vector_x != 0
+                            ):
+                                raise KVCachedConfigError(
+                                    "vectorized_5d KV cache requires page_size "
+                                    f"({self.page_size}) and head_dim ({self.head_dim}) "
+                                    f"divisible by {vector_x}"
+                                )
+                        # Block-outermost paged kernels (HND and ROCm AITER
+                        # vectorized_5d) address each layer's K/V plane as a
+                        # dense per-layer contiguous tensor.
+                        self._requires_dense_kv = True
 
                     # Resolve TP rank and size for IPC socket registration.
                     # SGLang workers each call this independently,
@@ -2484,7 +2539,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         Tuple[List[Any], List[Any]],
                         kvi.alloc_kv_cache(
                             kvcache_shape=(
-                                self.size + self.page_size,
+                                total_slots,
                                 self.head_num,
                                 (self._packed_kv_width or self.head_dim),
                             ),
@@ -2493,16 +2548,24 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             num_layers=self.layer_num,
                             page_size=self.page_size,
                             attention_type="MHA",
-                            kv_layout="NHD",
+                            kv_layout=resolved_layout,
                             per_layer=self._requires_dense_kv,
                             group_id=self._group_id,
                         ),
                     )
                     self.k_buffer, self.v_buffer = _kv_mha
-                    if getattr(self, "_kvcached_qsa_full_pool", False) or hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
+                    if (
+                        resolved_layout != "NHD"
+                        or getattr(self, "_kvcached_qsa_full_pool", False)
+                        or hasattr(MHATokenToKVPool, "_kv_tokens_per_row")
+                    ):
                         # Native descriptors address the configured rows and
                         # page zero. The underlying VA may span the entire GPU.
-                        rows = self.size + self.page_size
+                        rows = (
+                            total_slots
+                            if resolved_layout == "NHD"
+                            else total_slots // self.page_size
+                        )
                         self.k_buffer = [buf[:rows] for buf in self.k_buffer]
                         self.v_buffer = [buf[:rows] for buf in self.v_buffer]
 
@@ -2575,6 +2638,12 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             device=self.device)
 
                 def _init_kv_copy_and_warmup(self):
+                    raw_layout = str(getattr(self, "kv_cache_layout", "nhd") or "nhd").lower()
+                    if getattr(self, "use_hnd", False) or raw_layout in ("hnd", "vectorized_5d"):
+                        # Block-outermost layouts move token slots by (page, offset)
+                        # indexing in move_kv_cache rather than flat row strides.
+                        self._kv_copy_config = None
+                        return
                     legacy_copy = not has_buffer_seam and self.layer_num > 0
                     if legacy_copy:
                         self._init_data_ptrs_and_strides()
@@ -2610,6 +2679,37 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         # background initializer can remap as soon as it
                         # starts.
                         torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
+
+                def move_kv_cache(self, tgt_loc, src_loc):
+                    raw_layout = str(getattr(self, "kv_cache_layout", "nhd") or "nhd").lower()
+                    if getattr(self, "use_hnd", False) or raw_layout in ("hnd", "vectorized_5d"):
+                        if self.layer_num == 0 or tgt_loc.numel() == 0:
+                            return
+                        oob = getattr(mem_pool_mod, "maybe_detect_oob", None)
+                        if callable(oob):
+                            size_limit = self.size + self.page_size
+                            oob(tgt_loc, 0, size_limit, "move_kv_cache tgt_loc")
+                            oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
+                        pages_t, offs_t = tgt_loc // self.page_size, tgt_loc % self.page_size
+                        pages_s, offs_s = src_loc // self.page_size, src_loc % self.page_size
+                        if getattr(self, "use_hnd", False) or raw_layout == "hnd":
+                            for kb, vb in zip(self.k_buffer, self.v_buffer):
+                                kb[pages_t, :, offs_t, :] = kb[pages_s, :, offs_s, :]
+                                vb[pages_t, :, offs_t, :] = vb[pages_s, :, offs_s, :]
+                        else:
+                            x = getattr(self, "_kv_vector_x", 16 // self.store_dtype.itemsize)
+                            v_outer_t, v_inner_t = offs_t // x, offs_t % x
+                            v_outer_s, v_inner_s = offs_s // x, offs_s % x
+                            for kb, vb in zip(self.k_buffer, self.v_buffer):
+                                kb[pages_t, :, :, offs_t, :] = kb[pages_s, :, :, offs_s, :]
+                                vb[pages_t, :, v_outer_t, :, v_inner_t] = vb[
+                                    pages_s, :, v_outer_s, :, v_inner_s
+                                ]
+                        move_scales = getattr(self, "_move_native_fp4_scales", None)
+                        if callable(move_scales):
+                            move_scales(tgt_loc, src_loc)
+                        return
+                    return super().move_kv_cache(tgt_loc, src_loc)
 
                 if has_buffer_seam:
                     # 0.5.16+: native _create_buffers() keeps running. Its

@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
+#include <string>
 
 #if defined(KVCACHED_USE_ASCEND)
 #include "ascend_vmm.hpp"
@@ -22,8 +24,8 @@
 namespace kvcached {
 namespace gpu_vmm {
 
-#if !defined(KVCACHED_USE_ASCEND)
-// CUDA/HIP keep their existing runtime context handling.
+#if defined(KVCACHED_USE_CUDA)
+// CUDA VMM uses the context-free driver API (cuMem*).
 struct PoolDeviceGuard {
   explicit PoolDeviceGuard(int) {}
 };
@@ -61,6 +63,50 @@ inline void check(status_t status, const char *tok, const char *file,
 inline status_t initialize_runtime() { return hipInit(0); }
 
 inline status_t set_device(int dev_idx) { return hipSetDevice(dev_idx); }
+
+// HIP VMM calls go through the HIP runtime API, which tags mapped virtual
+// ranges with the calling thread's active HIP device. Background threads
+// (e.g. PageAllocator's preallocation worker) default to device 0, which breaks
+// hipPointerGetAttribute in Triton when the pool lives on device > 0.
+class PoolDeviceGuard {
+public:
+  explicit PoolDeviceGuard(int target) {
+    if (target < 0)
+      return;
+    const auto get_status = hipGetDevice(&previous_);
+    if (!is_success(get_status)) {
+      throw std::runtime_error(std::string("hipGetDevice failed in HIP: ") +
+                               error_string(get_status));
+    }
+    if (previous_ == target)
+      return;
+    const auto set_status = hipSetDevice(target);
+    if (!is_success(set_status)) {
+      throw std::runtime_error(std::string("hipSetDevice failed in HIP: ") +
+                               error_string(set_status));
+    }
+    restore_ = true;
+  }
+
+  PoolDeviceGuard(const PoolDeviceGuard &) = delete;
+  PoolDeviceGuard &operator=(const PoolDeviceGuard &) = delete;
+
+  ~PoolDeviceGuard() noexcept {
+    if (!restore_)
+      return;
+    const auto status = hipSetDevice(previous_);
+    if (!is_success(status)) {
+      std::cerr << "Cannot restore caller's HIP device ("
+                << static_cast<unsigned>(status)
+                << "): " << error_string(status) << std::endl;
+      std::abort();
+    }
+  }
+
+private:
+  int previous_ = -1;
+  bool restore_ = false;
+};
 
 inline int current_device() {
   int dev_idx = -1;

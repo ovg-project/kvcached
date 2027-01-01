@@ -1115,7 +1115,7 @@ def test_capabilities_expose_backend_and_integration_records():
         assert "MHA" in entry["attention_types"]
         assert "MLA" in entry["attention_types"]
     assert integrations["vllm"]["kv_layouts"] == ["NHD", "HND"]
-    assert integrations["sglang"]["kv_layouts"] == ["NHD"]
+    assert integrations["sglang"]["kv_layouts"] == ["NHD", "HND", "VECTORIZED_5D"]
 
     # A real, code-level distinction between the two shims: only the vLLM
     # integration accepts HYBRID_LINEAR through alloc_kv_cache(); SGLang
