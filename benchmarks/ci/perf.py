@@ -30,6 +30,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+
+from e2e.elastic import gpu_memory_mib  # noqa: E402
+from e2e.run import gpu_info  # noqa: E402
+
 # Revisions are pinned so that every week serves the same files.
 MODELS: dict[str, dict[str, Any]] = {
     # Sliding-window layers free KV blocks on every decode step, and each step
@@ -88,10 +93,17 @@ def healthy() -> bool:
         return False
 
 
-def gpu_used_mib() -> int:
-    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits",
-                          "-i", "0"], capture_output=True, text=True)
-    return int(out.stdout.strip() or 0)
+def gpu_used_mib(gpu: Optional[str] = None) -> int:
+    if gpu is None:
+        for key in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            raw = os.environ.get(key, "").strip()
+            if raw:
+                gpu = raw.split(",")[0].strip()
+                break
+    try:
+        return gpu_memory_mib(gpu or "0")[0]
+    except Exception:
+        return 0
 
 
 class Sampler:
@@ -123,12 +135,14 @@ def bench(path: str, concurrency: int, prompts: int, out: Path) -> dict[str, Any
     return json.loads(out.read_text())
 
 
-def run_server(model: str, arm: str, run: int, out: Path, ready_timeout: float) -> dict[str, Any]:
+def run_server(model: str, arm: str, run: int, out: Path, ready_timeout: float,
+               tp: int = 1) -> dict[str, Any]:
     spec = MODELS[model]
     path = model_path(model)
     tag = f"{model}-{run}-{arm}"
     log = out / f"{tag}-serve.log"
-    cmd = ["vllm", "serve", path, *SERVER_ARGS, "--port", str(PORT), *spec["args"]]
+    tp_args = ["--tensor-parallel-size", str(tp)] if tp > 1 else []
+    cmd = ["vllm", "serve", path, *SERVER_ARGS, "--port", str(PORT), *spec["args"], *tp_args]
     (out / f"{tag}-cmd.txt").write_text(shlex.join(cmd) + "\n")
     with open(log, "w") as f:
         server = subprocess.Popen(cmd, env=arm_env(arm, f"perf_{model}_{run}"), stdout=f,
@@ -191,7 +205,7 @@ def summarize(runs: list[dict[str, Any]], errors: list[str], out: Path) -> str:
     return md
 
 
-def write_setup(out: Path, models: list[str]) -> None:
+def write_setup(out: Path, models: list[str], tp: int = 1) -> None:
     """Record what this run measured, for the CI results issue (tools/ci/report.py)."""
     import importlib.metadata as md
 
@@ -203,16 +217,16 @@ def write_setup(out: Path, models: list[str]) -> None:
         except md.PackageNotFoundError:
             return None
 
-    gpus = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version",
-                           "--format=csv,noheader"], capture_output=True, text=True).stdout
-    rows = [[x.strip() for x in line.split(",")] for line in gpus.splitlines()]
+    tp_args = ["--tensor-parallel-size", str(tp)] if tp > 1 else []
     setup = {
         "kvcached_sha": os.environ.get("KVCACHED_SHA"),
-        "gpus": [dict(zip(("name", "memory", "driver"), r)) for r in rows if len(r) == 3],
+        "gpus": gpu_info(),
         "versions": {"vllm": version("vllm"), "kvcached": version("kvcached"),
-                     "torch": torch.__version__, "cuda": torch.version.cuda},
+                     "torch": torch.__version__, "cuda": torch.version.cuda,
+                     "hip": getattr(torch.version, "hip", None)},
         "models": {m: MODELS[m] for m in models},
-        "server": shlex.join(["vllm", "serve", "MODEL", *SERVER_ARGS, "--port", str(PORT)]),
+        "server": shlex.join(["vllm", "serve", "MODEL", *SERVER_ARGS, "--port", str(PORT),
+                              *tp_args]),
         "kvcached_env": {k: v for k, v in arm_env("kvcached", "PER_START").items()
                          if os.environ.get(k) != v},
         "bench": shlex.join(["vllm", "bench", "serve", "--model", "MODEL", *BENCH_ARGS,
@@ -229,18 +243,20 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--models", nargs="*", default=list(WEEKLY), choices=list(MODELS))
+    ap.add_argument("--tp", type=int, default=1,
+                    help="tensor-parallel size for vllm serve (default: 1)")
     ap.add_argument("--ready-timeout", type=float, default=1800)
     a = ap.parse_args()
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    write_setup(out, a.models)
+    write_setup(out, a.models, tp=a.tp)
     runs: list[dict[str, Any]] = []
     errors: list[str] = []
     for model in a.models:
         for run, arm in enumerate(ARMS):
             try:
-                runs.append(run_server(model, arm, run, out, a.ready_timeout))
+                runs.append(run_server(model, arm, run, out, a.ready_timeout, tp=a.tp))
             except Exception as e:
                 errors.append(f"{model} {arm} run {run}: {e}")
                 print(f"FAILED {errors[-1]}", flush=True)

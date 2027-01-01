@@ -23,7 +23,15 @@ from typing import Optional
 from e2e import client as cl
 from e2e.elastic import MIB, SEGMENT, Usage
 from e2e.matrix import Case, LimitTest
-from e2e.run import CaseResult, Container, Server, check_gpu_released, launch, stop_and_check
+from e2e.run import (
+    CaseResult,
+    Container,
+    Server,
+    check_gpu_released,
+    default_kv_layout,
+    launch,
+    stop_and_check,
+)
 
 FILL_REQUESTS = 24
 FILL_WORDS = 1500
@@ -90,7 +98,9 @@ def failures(results: list[cl.Result]) -> str:
 def run_limit(ct: Container, test: LimitTest, run_id: str, port: int,
               timeout: float) -> CaseResult:
     res = CaseResult(test.name)
-    case = Case(test.engine, test.model, "c1", tag="limit")
+    backend = getattr(ct, "backend", None)
+    kv_layout = test.layout or default_kv_layout(backend)
+    case = Case(test.engine, test.model, kv_layout, tag="limit")
     srv: Optional[Server] = None
     usage: Optional[Usage] = None
     try:
@@ -102,7 +112,7 @@ def run_limit(ct: Container, test: LimitTest, run_id: str, port: int,
             return res
         probes = cl.BASE_PROMPTS[:3]
         base = srv.client.run_phase("probe", probes, 32, 1)
-        usage = Usage(ct.gpu, (srv.ipc,))
+        usage = Usage(ct.gpu, (srv.ipc,), backend=backend)
         mem: dict[str, float] = {}
         res.log["memory_mib"] = mem
 
@@ -160,4 +170,5 @@ def run_limit(ct: Container, test: LimitTest, run_id: str, port: int,
             usage.stop()
         if srv is not None:
             stop_and_check(ct, srv, res, prefix=f"{case.name}_")
-        check_gpu_released(res, ct.gpus)
+        check_gpu_released(res, ct.gpus, backend=backend,
+                           ignore_pids=getattr(ct, "baseline_pids", ()))

@@ -17,16 +17,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import grp
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 # Import the sibling modules as the `e2e` package, as mypy and pytest see them.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,9 +40,256 @@ from e2e.matrix import ENGINES, FP8_KV, MODELS, PROFILES, Case, EngineSpec  # no
 DOCKER = shlex.split(os.environ.get("E2E_DOCKER", "docker"))
 OUT_IN_CONTAINER = "/e2e-out"
 SRC_IN_CONTAINER = "/opt/kvcached-src"
-ERROR_SIGNATURES = (r"Traceback \(most recent call last\)", r"CUDA error",
-                    r"illegal memory access", r"CUDA out of memory", r"Failed to patch",
+ERROR_SIGNATURES = (r"Traceback \(most recent call last\)", r"CUDA error", r"HIP error",
+                    r"illegal memory access", r"Memory access fault by GPU",
+                    r"CUDA out of memory", r"HIP out of memory", r"Failed to patch",
                     r"Error applying")
+
+
+def detect_gpu_backend() -> str:
+    """Detect whether this host manages NVIDIA ('cuda') or AMD ('rocm') GPUs."""
+    override = os.environ.get("E2E_GPU_BACKEND", "").strip().lower()
+    if override in ("cuda", "rocm"):
+        return override
+    if shutil.which("nvidia-smi"):
+        return "cuda"
+    if shutil.which("amd-smi") or shutil.which("rocm-smi") or Path("/dev/kfd").exists():
+        return "rocm"
+    return "cuda"
+
+
+def default_kv_layout(backend: Optional[str] = None) -> str:
+    """Default single-layout choice for elastic/limit/priority runs."""
+    return "c0" if (backend or detect_gpu_backend()) == "rocm" else "c1"
+
+
+def resolve_group_layouts(layouts: tuple[str, ...], backend: str,
+                          override: Optional[Sequence[str]] = None) -> tuple[str, ...]:
+    """Layouts a server group runs: explicit CLI override, ROCm non-contiguous
+    default ('c0'), or the profile's own layouts on CUDA."""
+    if override:
+        return tuple(dict.fromkeys(override))
+    if backend == "rocm":
+        return ("c0",)
+    return layouts
+
+
+def _rocm_gpu_indices(gpus: str) -> Optional[list[int]]:
+    if gpus == "all":
+        return None
+    return [int(x.strip()) for x in gpus.split(",") if x.strip()]
+
+
+def parse_rocm_hip_to_amdsmi_map(text: str) -> dict[int, int]:
+    """Map HIP/ROCr device ordinal (0..N-1, ordered by KFD node_id) to amd-smi's
+    PCI-BDF-ordered GPU index using `amd-smi list --json`."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    entries = data if isinstance(data, list) else (
+        data.get("gpu_data") if isinstance(data, dict) else None)
+    if not isinstance(entries, list):
+        return {}
+    rows: list[tuple[int, int, int]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        smi_gpu = entry.get("gpu")
+        node_id = entry.get("node_id")
+        part_id = entry.get("partition_id", 0)
+        if isinstance(smi_gpu, int) and isinstance(node_id, int):
+            rows.append((node_id, part_id if isinstance(part_id, int) else 0, smi_gpu))
+    if len(rows) != len(entries) or not rows:
+        return {}
+    rows.sort()
+    return {hip_idx: smi_gpu for hip_idx, (_, _, smi_gpu) in enumerate(rows)}
+
+
+_HIP_TO_AMDSMI_CACHE: Optional[dict[int, int]] = None
+
+
+def _kfd_hip_to_bdf_index_map() -> dict[int, int]:
+    """Fallback HIP-ordinal -> PCI-BDF-ordinal map from Linux KFD sysfs, used
+    inside ROCm containers that ship `rocm-smi` without `amd-smi`."""
+    nodes: list[tuple[int, str]] = []
+    for prop in sorted(Path("/sys/class/kfd/kfd/topology/nodes").glob("*/properties")):
+        try:
+            nid = int(prop.parent.name)
+            kv = dict(line.split() for line in prop.read_text().splitlines()
+                      if len(line.split()) == 2)
+            if int(kv.get("simd_count", 0)) <= 0:
+                continue
+            dom = int(kv.get("domain", 0))
+            loc = int(kv.get("location_id", 0))
+            bdf = f"{dom:04x}:{(loc >> 8) & 0xff:02x}:{(loc >> 3) & 0x1f:02x}.{loc & 0x7}"
+            nodes.append((nid, bdf))
+        except (OSError, ValueError):
+            continue
+    if not nodes:
+        return {}
+    bdf_to_smi = {bdf: idx for idx, bdf in enumerate(sorted(b for _, b in nodes))}
+    return {hip_idx: bdf_to_smi[bdf] for hip_idx, (_, bdf) in enumerate(sorted(nodes))}
+
+
+def hip_to_amdsmi_gpus(gpus: str) -> str:
+    """Translate comma-separated HIP device indices into amd-smi/rocm-smi BDF indices."""
+    global _HIP_TO_AMDSMI_CACHE
+    if gpus == "all":
+        return gpus
+    if _HIP_TO_AMDSMI_CACHE is None:
+        mapping: dict[int, int] = {}
+        if shutil.which("amd-smi"):
+            out = sh(["amd-smi", "list", "--json"])
+            if out.returncode == 0:
+                mapping = parse_rocm_hip_to_amdsmi_map(out.stdout.decode(errors="replace"))
+        if not mapping:
+            mapping = _kfd_hip_to_bdf_index_map()
+        _HIP_TO_AMDSMI_CACHE = mapping
+    indices = _rocm_gpu_indices(gpus) or []
+    return ",".join(str(_HIP_TO_AMDSMI_CACHE.get(i, i)) for i in indices)
+
+
+def size_to_mib(val: Any, default_unit: str = "MB") -> Optional[int]:
+    """Convert an amd-smi / rocm-smi memory field to integer MiB."""
+    if val is None:
+        return None
+    unit = default_unit
+    if isinstance(val, dict):
+        unit = str(val.get("unit") or default_unit)
+        val = val.get("value")
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or s.upper() == "N/A":
+            return None
+        m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z]*)$", s)
+        if not m:
+            return None
+        num = float(m.group(1))
+        if m.group(2):
+            unit = m.group(2)
+    elif isinstance(val, (int, float)):
+        num = float(val)
+    else:
+        return None
+    u = unit.strip().upper()
+    if u in ("B", "BYTE", "BYTES"):
+        return int(num) >> 20
+    if u in ("KB", "KIB"):
+        return int(num) >> 10
+    if u in ("GB", "GIB"):
+        return int(round(num * 1024))
+    return int(round(num))
+
+
+def parse_rocm_processes(text: str, gpus: str = "all") -> list[str]:
+    """Extract active compute PIDs on the selected GPUs from amd-smi or rocm-smi JSON."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    wanted = set(_rocm_gpu_indices(gpus) or ())
+    filter_gpus = gpus != "all"
+    pids: list[str] = []
+
+    def add_pid(raw: Any) -> None:
+        s = str(raw).strip()
+        if s.isdigit() and int(s) > 0 and s not in pids:
+            pids.append(s)
+
+    entries: Optional[list[Any]] = None
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        for key in ("gpu_process_info", "gpu_data"):
+            if isinstance(data.get(key), list):
+                entries = data[key]
+                break
+    if entries is not None:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            gpu_idx = entry.get("gpu")
+            if filter_gpus and isinstance(gpu_idx, int) and gpu_idx not in wanted:
+                continue
+            proc_list = entry.get("process_list")
+            items = proc_list if isinstance(proc_list, list) else [entry]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                info = item.get("process_info")
+                if isinstance(info, dict):
+                    add_pid(info.get("pid"))
+                else:
+                    add_pid(item.get("pid"))
+        return pids
+
+    if isinstance(data, dict) and isinstance(data.get("system"), dict):
+        # rocm-smi --showpidgpus --json: {"system": {"12345": ["0", "1"]}}
+        for raw_pid, pid_gpus in data["system"].items():
+            clean_pid = str(raw_pid).removeprefix("PID").strip()
+            if not clean_pid.isdigit():
+                continue
+            if filter_gpus and isinstance(pid_gpus, list):
+                used = {int(str(g).strip()) for g in pid_gpus if str(g).strip().isdigit()}
+                if not (used & wanted):
+                    continue
+            add_pid(clean_pid)
+    return pids
+
+
+def parse_rocm_gpu_info(text: str, gpus: str = "all",
+                        driver_fallback: str = "rocm") -> list[dict[str, str]]:
+    """Extract (name, memory, driver) rows from amd-smi static or rocm-smi JSON."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    indices = _rocm_gpu_indices(gpus)
+    by_idx: dict[int, dict[str, str]] = {}
+
+    entries: Optional[list[Any]] = None
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict) and isinstance(data.get("gpu_data"), list):
+        entries = data["gpu_data"]
+
+    if entries is not None:
+        for pos, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            raw_gpu = entry.get("gpu")
+            idx = raw_gpu if isinstance(raw_gpu, int) else pos
+            raw_asic = entry.get("asic")
+            asic = raw_asic if isinstance(raw_asic, dict) else {}
+            raw_vram = entry.get("vram")
+            vram = raw_vram if isinstance(raw_vram, dict) else {}
+            raw_drv = entry.get("driver")
+            drv = raw_drv if isinstance(raw_drv, dict) else {}
+            name = str(asic.get("market_name") or asic.get("name") or "AMD GPU").strip()
+            mib = size_to_mib(vram.get("size"))
+            mem = f"{mib} MiB" if mib is not None else "?"
+            driver = str(drv.get("version") or drv.get("driver_version")
+                         or driver_fallback).strip()
+            by_idx[idx] = {"name": name, "memory": mem, "driver": driver}
+    elif isinstance(data, dict):
+        raw_sys = data.get("system")
+        sys_info = raw_sys if isinstance(raw_sys, dict) else {}
+        driver = str(sys_info.get("Driver version") or driver_fallback).strip()
+        for key, card in data.items():
+            m = re.match(r"^card(\d+)$", str(key))
+            if not m or not isinstance(card, dict):
+                continue
+            idx = int(m.group(1))
+            name = str(card.get("Card series") or card.get("Card model")
+                       or card.get("Card SKU") or "AMD GPU").strip()
+            mib = size_to_mib(card.get("VRAM Total Memory (B)"), default_unit="B")
+            mem = f"{mib} MiB" if mib is not None else "?"
+            by_idx[idx] = {"name": name, "memory": mem, "driver": driver}
+
+    if indices is None:
+        return [by_idx[k] for k in sorted(by_idx)]
+    return [by_idx[i] for i in indices if i in by_idx]
 
 
 @dataclass
@@ -82,8 +332,19 @@ def gpu_select(gpus: str) -> list[str]:
     return [] if gpus == "all" else ["-i", gpus]
 
 
-def gpu_processes(gpus: str = "all") -> list[str]:
+def gpu_processes(gpus: str = "all", backend: Optional[str] = None) -> list[str]:
     """Compute processes on the GPUs a run uses."""
+    if (backend or detect_gpu_backend()) == "rocm":
+        if shutil.which("amd-smi"):
+            out = sh(["amd-smi", "process", "--json"])
+            if out.returncode == 0:
+                smi_gpus = hip_to_amdsmi_gpus(gpus)
+                return parse_rocm_processes(out.stdout.decode(errors="replace"), smi_gpus)
+        if shutil.which("rocm-smi"):
+            out = sh(["rocm-smi", "--showpidgpus", "--json"])
+            if out.returncode == 0:
+                return parse_rocm_processes(out.stdout.decode(errors="replace"), gpus)
+        return []
     out = sh(["nvidia-smi", *gpu_select(gpus), "--query-compute-apps=pid",
               "--format=csv,noheader"])
     return [x.strip() for x in out.stdout.decode().splitlines() if x.strip()]
@@ -102,16 +363,36 @@ for p in filter(str.isdigit, os.listdir("/proc")):
 sys.exit(1)' """
 
 
+def rocm_docker_args(gpus: str) -> list[str]:
+    """Docker arguments exposing ROCm KFD/DRI devices to a container."""
+    args = ["--device=/dev/kfd", "--device=/dev/dri", "--group-add", "video",
+            "--security-opt", "seccomp=unconfined"]
+    try:
+        # Pass the host's numeric render GID: container images may not list
+        # 'render' in their own /etc/group, which makes `--group-add render` fail.
+        args += ["--group-add", str(grp.getgrnam("render").gr_gid)]
+    except KeyError:
+        pass
+    if gpus != "all":
+        # Filter at the ROCr runtime layer so inside the container the selected
+        # host GPUs appear as 0, 1, ..., matching NVIDIA's --gpus device=...
+        args += ["-e", f"ROCR_VISIBLE_DEVICES={gpus}"]
+    return args
+
+
 class Container:
     """A long-lived engine container; servers run inside it via docker exec."""
 
     # Where out_dir is visible to the processes the servers run in.
     out_path = OUT_IN_CONTAINER
+    backend: str = "cuda"
+    baseline_pids: tuple[str, ...] = ()
 
     def __init__(self, engine: EngineSpec, name: str, gpus: str, out_dir: Path,
-                 hf_cache: Path) -> None:
+                 hf_cache: Path, backend: Optional[str] = None) -> None:
         self.engine = engine
         self.name = name
+        self.backend = backend or detect_gpu_backend()
         # The host GPUs of the run, comma-separated, or "all"; the container
         # sees only these. TP cases span them; the others use the first, on
         # which memory is sampled.
@@ -122,21 +403,34 @@ class Container:
         sh(DOCKER + ["rm", "-f", name])
         # --init reaps the engine's orphaned workers, so an exited server's
         # process group really disappears instead of lingering as zombies.
-        device = "all" if gpus == "all" else f'"device={gpus}"'
-        sh(DOCKER + ["run", "-d", "--init", "--name", name, "--gpus", device,
+        if self.backend == "rocm":
+            gpu_args = rocm_docker_args(gpus)
+        else:
+            device = "all" if gpus == "all" else f'"device={gpus}"'
+            gpu_args = ["--gpus", device]
+        sh(DOCKER + ["run", "-d", "--init", "--name", name, *gpu_args,
                      "--ipc=host", "--network=host", "-v", f"{hf_cache}:/root/.cache/huggingface",
                      "-v", f"{out_dir}:{OUT_IN_CONTAINER}", "-e", "HF_TOKEN",
                      "--entrypoint", "sleep", engine.image, "infinity"], check=True)
+
+    @property
+    def default_layout(self) -> str:
+        return default_kv_layout(self.backend)
 
     def host_gpu(self, i: int) -> str:
         """Host index of the run's i-th GPU, which the container sees as i."""
         return str(i) if self.gpus == "all" else self.gpus.split(",")[i]
 
+    def _visible_env(self, devices: str) -> dict[str, str]:
+        if getattr(self, "backend", "cuda") == "rocm":
+            return {"CUDA_VISIBLE_DEVICES": devices, "HIP_VISIBLE_DEVICES": devices}
+        return {"CUDA_VISIBLE_DEVICES": devices}
+
     def gpu_env(self, i: Optional[int] = None) -> dict[str, str]:
         """Environment that puts a server on the run's i-th GPU, or, with
         None, on all of the run's GPUs in their order. The container sees
         only the run's GPUs, as 0, 1, ...; a local server sees the host's."""
-        return {} if i is None else {"CUDA_VISIBLE_DEVICES": str(i)}
+        return {} if i is None else self._visible_env(str(i))
 
     def exec(self, script: str, timeout: Optional[float] = None,
              input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
@@ -162,7 +456,9 @@ class Container:
 rm -rf {SRC_IN_CONTAINER} && mkdir -p {SRC_IN_CONTAINER} && tar -x -C {SRC_IN_CONTAINER}
 cd {SRC_IN_CONTAINER}
 python3 -m pip install -q -r requirements.txt ninja
-export LIBRARY_PATH=/usr/local/cuda/lib64/stubs${{LIBRARY_PATH:+:$LIBRARY_PATH}}
+if [ -d /usr/local/cuda/lib64/stubs ]; then
+    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs${{LIBRARY_PATH:+:$LIBRARY_PATH}}
+fi
 python3 -m pip install . --no-build-isolation
 cd /tmp
 python3 {SRC_IN_CONTAINER}/tools/dev_copy_pth.py --check
@@ -219,7 +515,8 @@ python3 -c 'import kvcached, kvcached.vmm_ops; print("kvcached", kvcached.__file
                 "    except md.PackageNotFoundError:\n"
                 "        return None\n"
                 f"print(json.dumps({{'engine': v({self.engine.name!r}), 'kvcached': v('kvcached'), "
-                "'torch': torch.__version__, 'cuda': torch.version.cuda}))")
+                "'torch': torch.__version__, 'cuda': torch.version.cuda, "
+                "'hip': getattr(torch.version, 'hip', None)}}))")
         proc = self.exec(f"cd /tmp && python3 -c {shlex.quote(code)}", timeout=300)
         try:
             return json.loads(proc.stdout.decode().strip().splitlines()[-1])
@@ -243,17 +540,21 @@ class LocalHost(Container):
     """Run the servers directly on this machine, e.g. inside a sandbox built
     from the engine image, where there is no Docker."""
 
-    def __init__(self, engine: EngineSpec, name: str, gpus: str, out_dir: Path) -> None:
+    def __init__(self, engine: EngineSpec, name: str, gpus: str, out_dir: Path,
+                 backend: Optional[str] = None) -> None:
         self.engine = engine
         self.name = name
+        self.backend = backend or detect_gpu_backend()
         # A local server inherits this process's environment, so with --gpus
-        # all the run's GPUs are the ones an inherited CUDA_VISIBLE_DEVICES
+        # all the run's GPUs are the ones an inherited *_VISIBLE_DEVICES
         # exposes, not the host indices 0, 1, ... Resolving them here keeps
         # A (all of the run's GPUs), B (one of them), the memory sampler and
         # the ballast on the same host devices, whatever the run inherited.
         if gpus == "all":
-            inherited = [x.strip() for x in
-                         os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
+            env_keys = (("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+                        if self.backend == "rocm" else ("CUDA_VISIBLE_DEVICES",))
+            raw = next((os.environ[k] for k in env_keys if os.environ.get(k, "").strip()), "")
+            inherited = [x.strip() for x in raw.split(",") if x.strip()]
             if inherited:
                 gpus = ",".join(inherited)
         self.gpus = gpus
@@ -263,8 +564,8 @@ class LocalHost(Container):
 
     def gpu_env(self, i: Optional[int] = None) -> dict[str, str]:
         if i is None:
-            return {} if self.gpus == "all" else {"CUDA_VISIBLE_DEVICES": self.gpus}
-        return {"CUDA_VISIBLE_DEVICES": self.host_gpu(i)}
+            return {} if self.gpus == "all" else self._visible_env(self.gpus)
+        return self._visible_env(self.host_gpu(i))
 
     def exec(self, script: str, timeout: Optional[float] = None,
              input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
@@ -349,6 +650,11 @@ def parse_log(text: str, spec: EngineSpec) -> dict[str, Any]:
     # its physical page (vLLM); the native run must use the same block size.
     m = re.search(r"Setting attention block size to (\d+) tokens \(was (\d+)\) so the KV unit", text)
     info["block_size"] = (int(m.group(1)), int(m.group(2))) if m else None
+    # On ROCm, native ROCM_ATTN defaults to head-major LHBNC while kvcached
+    # selects block-major LBHNC/LBNHC; record the resolved layout so a
+    # single-layout group can run native on the same kernel path.
+    m_layout = re.search(r"Using ([A-Z]{5}) KV cache layout\.", text)
+    info["kv_cache_layout"] = m_layout.group(1) if m_layout else None
     info["errors"] = sorted({s for s in ERROR_SIGNATURES if re.search(s, text)})
     return info
 
@@ -431,11 +737,14 @@ def stop_and_check(ct: Container, srv: Server, res: CaseResult, prefix: str = ""
                 f"{log['kvcached_lines']} [kvcached] lines")
 
 
-def check_gpu_released(res: CaseResult, gpus: str) -> None:
+def check_gpu_released(res: CaseResult, gpus: str, backend: Optional[str] = None,
+                       ignore_pids: Sequence[str] = ()) -> None:
+    ignored = set(ignore_pids)
     deadline = time.time() + 60
-    while gpu_processes(gpus) and time.time() < deadline:
+    while [p for p in gpu_processes(gpus, backend=backend) if p not in ignored] \
+            and time.time() < deadline:
         time.sleep(2)
-    procs = gpu_processes(gpus)
+    procs = [p for p in gpu_processes(gpus, backend=backend) if p not in ignored]
     res.add("no_gpu_process_left", not procs, ", ".join(procs))
 
 
@@ -477,9 +786,10 @@ def apc_prompts_for(case: Case) -> list[str]:
 
 
 def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: float,
-                    extra_args: tuple[str, ...] = ()) -> CaseResult:
+                    extra_args: tuple[str, ...] = (),
+                    extra_env: Optional[dict[str, str]] = None) -> CaseResult:
     res = CaseResult(case.name)
-    srv = launch(ct, case, run_id, port, extra_args)
+    srv = launch(ct, case, run_id, port, extra_args, extra_env=extra_env)
     res.log["setup"] = srv.setup
     client = srv.client
     pid = srv.pid
@@ -501,7 +811,8 @@ def run_server_case(ct: Container, case: Case, run_id: str, port: int, timeout: 
         res.add("server_alive_after_load", ct.alive(pid))
 
     stop_and_check(ct, srv, res)
-    check_gpu_released(res, ct.gpus)
+    check_gpu_released(res, ct.gpus, backend=getattr(ct, "backend", None),
+                       ignore_pids=getattr(ct, "baseline_pids", ()))
     return res
 
 
@@ -555,11 +866,25 @@ def write_summary(out: Path, results: list[CaseResult]) -> bool:
     return ok
 
 
-def gpu_info(gpus: str = "all") -> list[dict[str, str]]:
+def gpu_info(gpus: str = "all", backend: Optional[str] = None) -> list[dict[str, str]]:
+    if (backend or detect_gpu_backend()) == "rocm":
+        if shutil.which("amd-smi"):
+            out = sh(["amd-smi", "static", "--asic", "--vram", "--driver", "--json"])
+            if out.returncode == 0:
+                smi_gpus = hip_to_amdsmi_gpus(gpus)
+                rows = parse_rocm_gpu_info(out.stdout.decode(errors="replace"), smi_gpus)
+                if rows:
+                    return rows
+        if shutil.which("rocm-smi"):
+            out = sh(["rocm-smi", "--showproductname", "--showmeminfo", "vram",
+                      "--showdriverversion", "--json"])
+            if out.returncode == 0:
+                return parse_rocm_gpu_info(out.stdout.decode(errors="replace"), gpus)
+        return []
     out = sh(["nvidia-smi", *gpu_select(gpus), "--query-gpu=name,memory.total,driver_version",
               "--format=csv,noheader"])
-    rows = [[x.strip() for x in line.split(",")] for line in out.stdout.decode().splitlines()]
-    return [dict(zip(("name", "memory", "driver"), row)) for row in rows if len(row) == 3]
+    rows_csv = [[x.strip() for x in line.split(",")] for line in out.stdout.decode().splitlines()]
+    return [dict(zip(("name", "memory", "driver"), row)) for row in rows_csv if len(row) == 3]
 
 
 def model_revision(hf_cache: Path, hf_id: str) -> Optional[str]:
@@ -582,7 +907,7 @@ def kvcached_sha(repo: Path) -> Optional[str]:
 
 def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, port: int,
                 gpus: str, engines: dict[str, dict[str, Any]],
-                results: list[CaseResult]) -> None:
+                results: list[CaseResult], backend: Optional[str] = None) -> None:
     """Record what this run tested, for the CI results issue (tools/ci/report.py)."""
     from e2e import elastic, limit, priority
 
@@ -593,7 +918,8 @@ def write_setup(out: Path, profile: str, sha: Optional[str], hf_cache: Path, por
         info.update(env=dict(ENGINES[engine].env),
                     server=shlex.join(server_argv(engine, "MODEL", (), port)))
     setup = {
-        "profile": profile, "kvcached_sha": sha, "gpus": gpu_info(gpus), "engines": engines,
+        "profile": profile, "kvcached_sha": sha,
+        "gpus": gpu_info(gpus, backend=backend), "engines": engines,
         "stop_signal": os.environ.get("E2E_STOP_SIGNAL", "INT"),
         "model_revisions": {h: model_revision(hf_cache, h) for h in sorted(hf_ids)},
         "workload": WORKLOAD, "checks": CHECKS,
@@ -671,6 +997,14 @@ def main() -> int:
                          "the containers see only these, and single-GPU servers use the first")
     ap.add_argument("--engines", nargs="*", help="subset of the profile's engines")
     ap.add_argument("--models", nargs="*", help="subset of the profile's models")
+    ap.add_argument("--layouts", nargs="+", choices=("c1", "c0"),
+                    help="override KV layouts (default: profile layouts on CUDA, c0 on ROCm)")
+    ap.add_argument("--tp", type=int,
+                    help="override tensor-parallel degree for server cases (e.g. 2, 4, 8)")
+    ap.add_argument("--vllm-image", default=os.environ.get("E2E_VLLM_IMAGE"),
+                    help="override vLLM container image (or set E2E_VLLM_IMAGE)")
+    ap.add_argument("--sglang-image", default=os.environ.get("E2E_SGLANG_IMAGE"),
+                    help="override SGLang container image (or set E2E_SGLANG_IMAGE)")
     ap.add_argument("--skip-elastic", action="store_true")
     ap.add_argument("--skip-limit", action="store_true")
     ap.add_argument("--skip-priority", action="store_true")
@@ -695,15 +1029,21 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     results: list[CaseResult] = []
 
+    backend = detect_gpu_backend()
+    baseline_pids = tuple(gpu_processes(a.gpus, backend=backend))
+    image_overrides = {"vllm": a.vllm_image, "sglang": a.sglang_image}
     engines = [e for e in profile.engines if not a.engines or e in a.engines]
     containers: dict[str, Container] = {}
     engine_info: dict[str, dict[str, Any]] = {}
     try:
         for engine in engines:
             spec = ENGINES[engine]
+            if image_overrides.get(engine):
+                spec = dataclasses.replace(spec, image=image_overrides[engine])
             name = f"kvcached-e2e-{engine}-{run_id}"
-            ct = (LocalHost(spec, name, a.gpus, out) if a.local
-                  else Container(spec, name, a.gpus, out, a.hf_cache))
+            ct = (LocalHost(spec, name, a.gpus, out, backend=backend) if a.local
+                  else Container(spec, name, a.gpus, out, a.hf_cache, backend=backend))
+            ct.baseline_pids = baseline_pids
             setup = CaseResult(f"{engine}-setup")
             try:
                 if not a.no_install:
@@ -752,34 +1092,54 @@ def main() -> int:
             host = containers.get(group.engine)
             if host is None or (a.models and group.model not in a.models):
                 continue
+            eff_group = dataclasses.replace(
+                group,
+                layouts=resolve_group_layouts(group.layouts, host.backend, a.layouts),
+                tp=a.tp if a.tp is not None else group.tp,
+            )
             block_size: Optional[tuple[int, int]] = None
+            kv_layout: Optional[str] = None
             done: dict[str, CaseResult] = {}
-            for case in group.cases():
+            for case in eff_group.cases():
                 extra: tuple[str, ...] = ()
+                extra_env: dict[str, str] = {}
                 note = ""
+                layout_note = ""
                 if not case.kvcached and block_size:
                     extra = ("--block-size", str(block_size[0]))
                     note = (f"native ran with kvcached's --block-size {block_size[0]}; "
                             f"its default is {block_size[1]}")
-                r = run_server_case(host, case, run_id, a.port, a.ready_timeout, extra)
+                if (not case.kvcached and kv_layout and host.backend == "rocm"
+                        and len(eff_group.layouts) == 1):
+                    extra_env["VLLM_KV_CACHE_LAYOUT"] = kv_layout
+                    layout_note = f"native ran with VLLM_KV_CACHE_LAYOUT={kv_layout} to match kvcached"
+                r = run_server_case(host, case, run_id, a.port, a.ready_timeout, extra,
+                                    extra_env=extra_env or None)
                 if note:
                     r.add("native_block_size_matched", True, note)
+                if layout_note:
+                    r.add("native_kv_layout_matched", True, layout_note)
                 if case.kvcached and block_size is None:
                     block_size = r.log.get(case.name, {}).get("block_size")
+                if case.kvcached and kv_layout is None:
+                    kv_layout = r.log.get(case.name, {}).get("kv_cache_layout")
                 done[case.name] = r
                 results.append(r)
-            native = done[[c for c in group.cases() if not c.kvcached][0].name]
-            for case in group.cases():
+            native = done[[c for c in eff_group.cases() if not c.kvcached][0].name]
+            for case in eff_group.cases():
                 if case.kvcached:
                     done[case.name].checks += compare_with_native(done[case.name], native)
                 report(done[case.name])
 
+        single_layout = a.layouts[0] if a.layouts else None
         if not a.skip_elastic:
             from e2e.elastic import run_elastic
             for pair in profile.elastic:
                 ct_a, ct_b = containers.get(pair.engine_a), containers.get(pair.engine_b)
                 if ct_a and ct_b:
-                    results.append(run_elastic(ct_a, ct_b, pair, run_id, a.port,
+                    eff_pair = (dataclasses.replace(pair, layout=single_layout)
+                                if single_layout else pair)
+                    results.append(run_elastic(ct_a, ct_b, eff_pair, run_id, a.port,
                                                a.ready_timeout, a.elastic_gpu_mib))
                     report(results[-1])
 
@@ -788,7 +1148,9 @@ def main() -> int:
             for prio in profile.priority:
                 ct_l, ct_h = containers.get(prio.engine_l), containers.get(prio.engine_h)
                 if ct_l and ct_h:
-                    results.append(run_priority(ct_l, ct_h, prio, run_id, a.port,
+                    eff_prio = (dataclasses.replace(prio, layout=single_layout)
+                                if single_layout else prio)
+                    results.append(run_priority(ct_l, ct_h, eff_prio, run_id, a.port,
                                                 a.ready_timeout, a.priority_gpu_mib))
                     report(results[-1])
 
@@ -798,14 +1160,16 @@ def main() -> int:
                 host = containers.get(test.engine)
                 if host is None or (a.models and test.model not in a.models):
                     continue
-                results.append(run_limit(host, test, run_id, a.port, a.ready_timeout))
+                eff_test = (dataclasses.replace(test, layout=single_layout)
+                            if single_layout else test)
+                results.append(run_limit(host, eff_test, run_id, a.port, a.ready_timeout))
                 report(results[-1])
     finally:
         for ct in containers.values():
             ct.remove()
 
     write_setup(out, a.profile, kvcached_sha(a.repo), a.hf_cache, a.port, a.gpus, engine_info,
-                results)
+                results, backend=backend)
     ok = write_summary(out, results)
     return 0 if ok else 1
 

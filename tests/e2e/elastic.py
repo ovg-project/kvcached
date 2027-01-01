@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import threading
@@ -36,7 +37,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from e2e import client as cl
 from e2e.matrix import BATCH_FLAG, ELASTIC_BATCH, Case, ElasticPair
@@ -47,8 +48,12 @@ from e2e.run import (
     Server,
     case_setup,
     check_gpu_released,
+    default_kv_layout,
+    detect_gpu_backend,
     gpu_info,
+    hip_to_amdsmi_gpus,
     launch,
+    size_to_mib,
     stop_and_check,
 )
 
@@ -102,11 +107,64 @@ CHECKS = {
 }
 
 
-def gpu_memory_mib(gpu: str) -> tuple[int, int]:
+def parse_rocm_memory_mib(text: str, gpu: str = "0") -> tuple[int, int]:
+    """Extract (used_mib, total_mib) for one GPU from amd-smi or rocm-smi JSON."""
+    data = json.loads(text)
+    target = int(gpu) if str(gpu).strip().isdigit() else 0
+    entries: Optional[list[Any]] = None
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict) and isinstance(data.get("gpu_data"), list):
+        entries = data["gpu_data"]
+    if entries is not None:
+        chosen = next((e for e in entries if isinstance(e, dict) and e.get("gpu") == target),
+                      entries[0] if len(entries) == 1 and isinstance(entries[0], dict) else None)
+        if isinstance(chosen, dict):
+            raw_mem = chosen.get("mem_usage")
+            mem = raw_mem if isinstance(raw_mem, dict) else {}
+            used = size_to_mib(mem.get("used_vram"))
+            total = size_to_mib(mem.get("total_vram"))
+            if used is not None and total is not None:
+                return used, total
+    if isinstance(data, dict):
+        card = data.get(f"card{target}")
+        if not isinstance(card, dict):
+            cards = [v for k, v in data.items()
+                     if str(k).startswith("card") and isinstance(v, dict)]
+            card = cards[0] if len(cards) == 1 else None
+        if isinstance(card, dict):
+            used = size_to_mib(card.get("VRAM Total Used Memory (B)"), default_unit="B")
+            total = size_to_mib(card.get("VRAM Total Memory (B)"), default_unit="B")
+            if used is not None and total is not None:
+                return used, total
+    raise ValueError(f"Could not parse ROCm VRAM usage for GPU {gpu}: {text[:200]!r}")
+
+
+def gpu_memory_mib(gpu: str, backend: Optional[str] = None) -> tuple[int, int]:
+    if (backend or detect_gpu_backend()) == "rocm":
+        smi_gpu = hip_to_amdsmi_gpus(str(gpu))
+        if shutil.which("amd-smi"):
+            out = subprocess.run(["amd-smi", "metric", "-g", smi_gpu, "--json"],
+                                 capture_output=True, text=True)
+            if out.returncode == 0:
+                return parse_rocm_memory_mib(out.stdout, smi_gpu)
+        out = subprocess.run(["rocm-smi", "-d", smi_gpu, "--showmeminfo", "vram", "--json"],
+                             capture_output=True, text=True)
+        return parse_rocm_memory_mib(out.stdout, smi_gpu)
     out = subprocess.run(["nvidia-smi", "-i", gpu, "--query-gpu=memory.used,memory.total",
                           "--format=csv,noheader,nounits"], capture_output=True, text=True)
     used, total = (int(x) for x in out.stdout.strip().split(","))
     return used, total
+
+
+def emulated_gpu_utilization(emulate_gpu_mib: int, total_mib: int,
+                             default_util: float = 0.95) -> str:
+    """Scale KVCACHED_GPU_UTILIZATION when ballast emulates a smaller GPU so the
+    5% headroom applies to `emulate_gpu_mib` instead of `total_mib` (on a 288 GiB
+    card, 5% of total VRAM is 14.4 GiB, which would swallow a 24 GiB slice)."""
+    reserve_mib = (1.0 - default_util) * emulate_gpu_mib
+    eff = max(default_util, min(0.999, 1.0 - reserve_mib / max(total_mib, 1)))
+    return f"{eff:.6f}"
 
 
 def read_segments(ipcs: Sequence[str], shm_dir: str = "/dev/shm") -> dict[str, int]:
@@ -133,9 +191,10 @@ def read_segments(ipcs: Sequence[str], shm_dir: str = "/dev/shm") -> dict[str, i
 class Usage:
     """Sample the servers' kvcached segments and the GPU's memory once a second."""
 
-    def __init__(self, gpu: str, ipcs: Sequence[str]) -> None:
+    def __init__(self, gpu: str, ipcs: Sequence[str], backend: Optional[str] = None) -> None:
         self.gpu = gpu
         self.ipcs = tuple(ipcs)
+        self.backend = backend
         self.samples: list[tuple[float, int, dict[str, int]]] = []
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -152,7 +211,7 @@ class Usage:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.samples.append((time.time(), gpu_memory_mib(self.gpu)[0],
+            self.samples.append((time.time(), gpu_memory_mib(self.gpu, backend=self.backend)[0],
                                  read_segments(self.ipcs)))
             time.sleep(1)
 
@@ -252,18 +311,24 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
     pair.gpu_b: B alone, and A with the rank it has there when it spans
     several GPUs."""
     res = CaseResult(pair.name)
-    if pair.gpu_b >= len(gpu_info(ct_a.gpus)):
+    backend = getattr(ct_a, "backend", None)
+    if pair.gpu_b >= len(gpu_info(ct_a.gpus, backend=backend)):
         res.add("gpus_available", False, f"B needs GPU {pair.gpu_b} of the run")
         return res
     gpu = ct_a.host_gpu(pair.gpu_b)
     ballast: Optional[str] = None
+    ballast_env: dict[str, str] = {}
     if emulate_gpu_mib:
-        _, total = gpu_memory_mib(gpu)
+        _, total = gpu_memory_mib(gpu, backend=backend)
         if total > emulate_gpu_mib:
             ballast = start_ballast(ct_a, total - emulate_gpu_mib, pair.gpu_b)
             res.log["ballast_mib"] = total - emulate_gpu_mib
-    case_a = Case(pair.engine_a, pair.model_a, "c1", tag="elastic", tp=pair.tp_a)
-    case_b = Case(pair.engine_b, pair.model_b, "c1", tag="elastic")
+            if "KVCACHED_GPU_UTILIZATION" not in os.environ:
+                ballast_env["KVCACHED_GPU_UTILIZATION"] = emulated_gpu_utilization(
+                    emulate_gpu_mib, total)
+    kv_layout = pair.layout or default_kv_layout(backend)
+    case_a = Case(pair.engine_a, pair.model_a, kv_layout, tag="elastic", tp=pair.tp_a)
+    case_b = Case(pair.engine_b, pair.model_b, kv_layout, tag="elastic")
     setup = {"kind": "elastic", "gpu": gpu, "batch": ELASTIC_BATCH,
              "a": case_setup(case_a), "b": case_setup(case_b)}
     res.log["setup"] = setup
@@ -273,9 +338,9 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
         # Start one after the other so the second sees the first's weights.
         # A's ranks take the run's GPUs in order; B sees only its own.
         for host, case, port, extra, env in ((ct_a, case_a, base_port + 1, pair.extra_args_a,
-                                              ct_a.gpu_env()),
+                                              {**ct_a.gpu_env(), **ballast_env}),
                                              (ct_b, case_b, base_port + 2, pair.extra_args_b,
-                                              ct_b.gpu_env(pair.gpu_b))):
+                                              {**ct_b.gpu_env(pair.gpu_b), **ballast_env})):
             batch = (BATCH_FLAG[case.engine], str(ELASTIC_BATCH))
             srv = launch(host, case, run_id, port, extra_args=(*batch, *extra), extra_env=env)
             setup["a" if case is case_a else "b"] = srv.setup
@@ -287,7 +352,7 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
         (_, a), (_, b) = started
         probes = cl.BASE_PROMPTS[:3]
         base = {s.ipc: s.client.run_phase("probe", probes, 32, 1) for _, s in started}
-        usage = Usage(gpu, (a.ipc, b.ipc))
+        usage = Usage(gpu, (a.ipc, b.ipc), backend=backend)
         mem: dict[str, float] = {}
         res.log["memory_mib"] = mem
         res.log["segments"] = read_segments((a.ipc, b.ipc))
@@ -301,7 +366,7 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
                 burst(srv, pool, 4, 1_000)
                 per_request[srv.ipc] = max(usage.peak(srv, t) - before, MIB) / 4
                 drain(usage, srv)
-            idle_gpu, total = gpu_memory_mib(gpu)
+            idle_gpu, total = gpu_memory_mib(gpu, backend=backend)
             free = (total - idle_gpu) * MIB
             # More than the batch limit would only queue.
             n = {s.ipc: min(math.ceil(TARGET * free / per_request[s.ipc]), ELASTIC_BATCH)
@@ -322,7 +387,7 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
 
             # 2. A gives its KV memory back.
             a_after = drain(usage, a)
-            mem["gpu_free_after_a"] = total - gpu_memory_mib(gpu)[0]
+            mem["gpu_free_after_a"] = total - gpu_memory_mib(gpu, backend=backend)[0]
             res.add("a_released_memory", a_after - a_idle < 0.5 * a_growth,
                     f"A still holds {(a_after - a_idle) / MIB:.0f} of the "
                     f"{a_growth / MIB:.0f} MiB it grew")
@@ -389,4 +454,5 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
             stop_and_check(host, srv, res, prefix=f"{srv.case.name}_")
         if ballast is not None:
             ct_a.stop_server(ballast)
-        check_gpu_released(res, ct_a.gpus)
+        check_gpu_released(res, ct_a.gpus, backend=backend,
+                           ignore_pids=getattr(ct_a, "baseline_pids", ()))

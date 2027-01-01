@@ -204,3 +204,21 @@ def test_case_flags_show_the_override_once():
     s = {"model_args": ["--dtype", "bfloat16", "--max-num-seqs", "32", "--trust-remote-code"],
          "extra_args": ["--max-num-seqs", "128"]}
     assert report.model_flags(s) == "`--dtype bfloat16 --trust-remote-code --max-num-seqs 128`"
+
+
+def test_engines_table_renders_rocm_version():
+    rocm_setup = {
+        "engines": {
+            "sglang": {
+                "image": "lmsysorg/sglang:v1.0.0-rocm700-mi35x",
+                "engine": "1.0.0",
+                "kvcached": "0.1.7",
+                "torch": "2.10.0+rocm7.0",
+                "cuda": None,
+                "hip": "7.0.51831",
+            }
+        }
+    }
+    table = "\n".join(report.engines_table(rocm_setup))
+    assert "ROCm 7.0.51831" in table
+    assert "CUDA" not in table
