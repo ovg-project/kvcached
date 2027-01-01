@@ -200,3 +200,266 @@ def test_worker_patch_adds_kvcached_empty_cache(monkeypatch):
     assert result["reserved_after_bytes"] == 3 * GIB
     assert result["allocated_bytes"] == 3 * GIB
     assert result["seconds"] >= 0
+
+
+def test_worker_empty_cache_recalibrates_budget_only_when_bytes_freed(monkeypatch):
+    import torch
+
+    from kvcached.integration.vllm import patches
+
+    reserved = {"bytes": 12 * GIB}
+    recalibrations: list[tuple[int, bool]] = []
+
+    def recalibrate(group_id: int = 0, wait: bool = False) -> bool:
+        recalibrations.append((group_id, wait))
+        return True
+
+    fake_vmm = types.SimpleNamespace(
+        kv_tensors_created=lambda: True,
+        recalibrate_physical_budget=recalibrate,
+    )
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", fake_vmm)
+    import kvcached
+
+    monkeypatch.setattr(kvcached, "vmm_ops", fake_vmm, raising=False)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: reserved["bytes"])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 4 * GIB)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def empty_cache():
+        reserved["bytes"] = 4 * GIB
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+
+    class Worker:
+        pass
+
+    gpu_worker_mod = types.ModuleType("mock_gpu_worker_recal")
+    setattr(gpu_worker_mod, "Worker", Worker)
+    assert patches.GPUWorkerPatch().patch_worker_empty_cache(gpu_worker_mod)
+    worker = Worker()
+
+    first = getattr(worker, "kvcached_empty_cache")()
+    assert first["reserved_before_bytes"] == 12 * GIB
+    assert first["reserved_after_bytes"] == 4 * GIB
+    assert recalibrations == [(0, True)]
+
+    second = getattr(worker, "kvcached_empty_cache")()
+    assert second["reserved_before_bytes"] == 4 * GIB
+    assert second["reserved_after_bytes"] == 4 * GIB
+    assert recalibrations == [(0, True)]
+
+
+def _build_shortfall_harness(monkeypatch, *, async_queue: bool = False):
+    from kvcached.integration.vllm import patches
+    from kvcached.utils import KVCachePoolExhausted
+
+    monkeypatch.setattr(patches, "enable_kvcached", lambda: True)
+    clock = {"now": 100.0}
+    monkeypatch.setattr(patches.time, "monotonic", lambda: clock["now"])
+
+    events: list[str] = []
+
+    class FakeKVManager:
+        def __init__(self) -> None:
+            self.defer_physical_release = async_queue
+            self.marker = 0
+            self.drained = 0
+            self.invalidated = 0
+            self._worker_growth = types.SimpleNamespace(missed_at=99.0)
+
+        def capture_physical_release_marker(self) -> int:
+            return self.marker
+
+        def release_retired_pages_through(self, marker: int) -> None:
+            if marker > self.drained:
+                events.append(f"unmap:{marker}")
+                self.drained = marker
+
+        def invalidate_physical_capacity(self) -> None:
+            events.append("invalidate")
+            self.invalidated += 1
+
+    kv_manager = FakeKVManager()
+
+    class Coordinator:
+        def __init__(self) -> None:
+            self.block_pool = types.SimpleNamespace(kv_cache_manager=kv_manager)
+            self.single_type_managers: list = []
+            self.next_need = 0
+            self.unmaterialized = False
+            self.exhaust = False
+            self.allocate_new_computed_blocks = lambda *_a, **_kw: None
+            self.allocate_new_blocks = lambda *_a, **_kw: None
+
+        def get_num_blocks_to_allocate(self, **_kwargs):
+            return self.next_need
+
+    class VllmKVCacheManager:
+        def __init__(self) -> None:
+            self.coordinator = Coordinator()
+            self.block_pool = self.coordinator.block_pool
+            self.free_blocks = 10
+
+        def allocate_slots(self, request, _num_tokens):
+            if self.coordinator.unmaterialized:
+                return None
+            need = self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id
+            )
+            if self.coordinator.exhaust:
+                raise KVCachePoolExhausted("physical pool exhausted")
+            if need > self.free_blocks:
+                return None
+            return ["blocks"]
+
+    class Scheduler:
+        def __init__(self) -> None:
+            self.kv_cache_manager = VllmKVCacheManager()
+            self.plan: list[tuple[int, int]] = []
+
+        def schedule(self):
+            need, scheduled_tokens = self.plan.pop(0)
+            self.kv_cache_manager.coordinator.next_need = need
+            self.kv_cache_manager.allocate_slots(
+                types.SimpleNamespace(request_id="req-1"), 1
+            )
+            return types.SimpleNamespace(
+                total_num_scheduled_tokens=scheduled_tokens
+            )
+
+    mgr_mod = types.ModuleType("vllm.v1.core.kv_cache_manager")
+    setattr(mgr_mod, "KVCacheManager", VllmKVCacheManager)
+    sched_mod = types.ModuleType("vllm.v1.core.sched.scheduler")
+    setattr(sched_mod, "Scheduler", Scheduler)
+    for patch, mod, fn_name in (
+        (patches.KVCacheManagerAllocateSlotsPatch(), mgr_mod, "patch_allocate_slots"),
+        (patches.SchedulerDemandPatch(), sched_mod, "patch_schedule"),
+    ):
+        monkeypatch.setattr(patch, "initialize_version_info", lambda: True)
+        patch.detected_version = None
+        assert getattr(patch, fn_name)(mod) is True
+
+    class EngineCore:
+        def __init__(self) -> None:
+            self.scheduler = Scheduler()
+            self.deferred_step = None
+            self._kvcached_control_managers = [kv_manager]
+            self.freed_bytes = 3 * GIB
+            self.rpc_calls: list[str] = []
+            self.model_executor = types.SimpleNamespace(
+                collective_rpc=self._collective_rpc
+            )
+
+        def _collective_rpc(self, method: str):
+            events.append(f"rpc:{method}")
+            self.rpc_calls.append(method)
+            return [
+                {
+                    "reserved_before_bytes": 4 * GIB,
+                    "reserved_after_bytes": 4 * GIB - self.freed_bytes,
+                }
+            ]
+
+        def step(self):
+            out = self.scheduler.schedule()
+            return {}, out.total_num_scheduled_tokens > 0
+
+        def step_with_batch_queue(self):
+            out = self.scheduler.schedule()
+            return {}, out.total_num_scheduled_tokens > 0
+
+    engine = EngineCore()
+    engine_mod = types.ModuleType("vllm.v1.engine.core")
+    setattr(engine_mod, "EngineCore", EngineCore)
+    engine_patch = patches.EngineCorePatch()
+    monkeypatch.setattr(engine_patch, "initialize_version_info", lambda: True)
+    engine_patch.detected_version = "0.30.0"
+    assert engine_patch.patch_engine_init(engine_mod) is True
+    assert engine_patch.patch_async_batch_lifetime(engine_mod) is True
+    return engine, kv_manager, clock, events
+
+
+def test_stalled_engine_reclaims_worker_cache_once_per_stall(monkeypatch):
+    engine, kv_manager, _clock, _events = _build_shortfall_harness(monkeypatch)
+    # Stalled with 0 scheduled tokens and an unfit waiting request (need=20 > 10).
+    engine.scheduler.plan = [(20, 0), (20, 0), (4, 64), (20, 0)]
+
+    engine.step()
+    assert engine.rpc_calls == ["kvcached_empty_cache"]
+    assert kv_manager.invalidated == 1
+    assert kv_manager._worker_growth.missed_at is None
+
+    # Still stalled before any new batch runs: must not spin on collective_rpc.
+    engine.step()
+    assert engine.rpc_calls == ["kvcached_empty_cache"]
+
+    # After a batch executes (64 tokens), a subsequent stall may reclaim once more.
+    engine.step()
+    assert engine.rpc_calls == ["kvcached_empty_cache"]
+    engine.step()
+    assert engine.rpc_calls == ["kvcached_empty_cache", "kvcached_empty_cache"]
+    assert kv_manager.invalidated == 2
+
+
+def test_post_prefill_decode_shortfall_reclaims_without_steady_decode_overhead(
+    monkeypatch,
+):
+    engine, kv_manager, clock, _events = _build_shortfall_harness(monkeypatch)
+    # Prefill burst (2048 tokens, fits), then decode (8 tokens) with a waiting
+    # request that misses KV capacity, followed by steady-state 8-token decode.
+    engine.scheduler.plan = [(4, 2048), (20, 8), (20, 8), (20, 8)]
+
+    engine.step()
+    assert engine.rpc_calls == []
+
+    clock["now"] += 2.0
+    engine.step()
+    assert engine.rpc_calls == ["kvcached_empty_cache"]
+    assert kv_manager.invalidated == 1
+
+    # Steady-state decode under saturation must not issue further empty_cache RPCs.
+    clock["now"] += 2.0
+    engine.step()
+    clock["now"] += 2.0
+    engine.step()
+    assert engine.rpc_calls == ["kvcached_empty_cache"]
+
+
+def test_async_queue_orders_reclaim_after_deferred_step_and_page_unmap(monkeypatch):
+    engine, kv_manager, _clock, events = _build_shortfall_harness(
+        monkeypatch, async_queue=True
+    )
+    coord = engine.scheduler.kv_cache_manager.coordinator
+    coord.exhaust = True
+    kv_manager.marker = 1
+    engine.scheduler.plan = [(4, 0)]
+
+    # While vLLM 0.36 defers structured-output sampling, neither page unmap nor
+    # collective_rpc may run.
+    engine.deferred_step = object()
+    engine.step_with_batch_queue()
+    assert events == []
+
+    # Next queue step clears deferred_step and runs unmap before empty_cache.
+    coord.exhaust = False
+    engine.deferred_step = None
+    engine.scheduler.plan = [(20, 0)]
+    engine.step_with_batch_queue()
+    assert events == ["unmap:1", "rpc:kvcached_empty_cache", "invalidate"]
+
+
+def test_non_capacity_allocate_slots_miss_does_not_trigger_reclaim(monkeypatch):
+    engine, _kv_manager, _clock, _events = _build_shortfall_harness(monkeypatch)
+    coord = engine.scheduler.kv_cache_manager.coordinator
+    # Step 1 records a normal allocation need that fits (no miss).
+    engine.scheduler.plan = [(4, 1024)]
+    engine.step()
+    assert engine.rpc_calls == []
+
+    # Step 2 returns None before get_num_blocks_to_allocate (e.g. unmaterialized hit).
+    coord.unmaterialized = True
+    engine.scheduler.plan = [(20, 0)]
+    engine.step()
+    assert engine.rpc_calls == []
