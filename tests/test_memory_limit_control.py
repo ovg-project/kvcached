@@ -630,6 +630,26 @@ def test_cli_prefix_retention_rejects_invalid_token_limit(controls, monkeypatch,
     assert all(state["revision"] == 0 for state in native.states.values())
 
 
+@pytest.mark.parametrize("argv", [
+    ["limit", "model", "1G"],
+    ["limit-percent", "model", "50"],
+    ["min", "model", "1G"],
+    ["priority", "model", "5"],
+    ["headroom", "model", "1G"],
+])
+def test_cli_exits_nonzero_when_rejected(controls, monkeypatch, argv):
+    from kvcached.cli import kvctl
+
+    _, native, _ = controls
+    native.states.pop("gpu-b")
+    monkeypatch.setattr("kvcached.cli.utils.get_total_gpu_memory", lambda: 1024**3)
+    monkeypatch.setattr(sys, "argv", ["kvctl", *argv])
+    with pytest.raises(SystemExit) as error:
+        kvctl.main()
+
+    assert error.value.code == 1
+
+
 def test_interactive_prefix_retention_reports_missing_tokens(monkeypatch, capsys):
     from kvcached.cli import kvctl
 
