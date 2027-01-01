@@ -2350,6 +2350,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                     # before returning, so install the logical fallback first.
                     self.store_dtype = dtype
                     self._packed_kv_width: Optional[int] = None
+                    self._kvcached_kv_layout = "NHD"
                     self._requires_dense_kv = False
                     if hasattr(MHATokenToKVPool, "_kv_tokens_per_row"):
                         try:
@@ -2476,6 +2477,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             "ElasticMHATokenToKVPool only supports the NHD, HND, "
                             f"and vectorized_5d KV cache layouts, got {raw_layout!r}."
                         )
+                    self._kvcached_kv_layout = resolved_layout
 
                     total_slots = self.size + self.page_size
                     if resolved_layout != "NHD":
@@ -2638,8 +2640,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             device=self.device)
 
                 def _init_kv_copy_and_warmup(self):
-                    raw_layout = str(getattr(self, "kv_cache_layout", "nhd") or "nhd").lower()
-                    if getattr(self, "use_hnd", False) or raw_layout in ("hnd", "vectorized_5d"):
+                    if self._kvcached_kv_layout in ("HND", "VECTORIZED_5D"):
                         # Block-outermost layouts move token slots by (page, offset)
                         # indexing in move_kv_cache rather than flat row strides.
                         self._kv_copy_config = None
@@ -2681,8 +2682,8 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                         torch.cuda.current_stream(self.k_buffer[0].device).synchronize()
 
                 def move_kv_cache(self, tgt_loc, src_loc):
-                    raw_layout = str(getattr(self, "kv_cache_layout", "nhd") or "nhd").lower()
-                    if getattr(self, "use_hnd", False) or raw_layout in ("hnd", "vectorized_5d"):
+                    resolved_layout = getattr(self, "_kvcached_kv_layout", "NHD")
+                    if resolved_layout in ("HND", "VECTORIZED_5D"):
                         if self.layer_num == 0 or tgt_loc.numel() == 0:
                             return
                         oob = getattr(mem_pool_mod, "maybe_detect_oob", None)
@@ -2692,7 +2693,7 @@ class ElasticMemoryPoolPatch(VersionAwarePatch, BasePatch):
                             oob(src_loc, 0, size_limit, "move_kv_cache src_loc")
                         pages_t, offs_t = tgt_loc // self.page_size, tgt_loc % self.page_size
                         pages_s, offs_s = src_loc // self.page_size, src_loc % self.page_size
-                        if getattr(self, "use_hnd", False) or raw_layout == "hnd":
+                        if resolved_layout == "HND":
                             for kb, vb in zip(self.k_buffer, self.v_buffer):
                                 kb[pages_t, :, offs_t, :] = kb[pages_s, :, offs_s, :]
                                 vb[pages_t, :, offs_t, :] = vb[pages_s, :, offs_s, :]

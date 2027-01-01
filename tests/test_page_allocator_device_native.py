@@ -174,10 +174,22 @@ torch.cuda.set_device(dev_idx)
 native.init_kvcached(device, page, True, ipc)
 pool = None
 tensors = []
+extra_tensors = []
 try:
+    # Switch the caller thread to device 0 after init_kvcached and verify that
+    # primary and lazy secondary group creation preserve the caller's device.
+    torch.cuda.set_device(0)
     tensors = native.create_kv_tensors(
         4 * page, 2, device, 2, 2, 0, False, page, True
     )
+    assert torch.cuda.current_device() == 0
+    assert tensors[0].device == torch.device(device)
+    extra_tensors = native.create_kv_tensors(
+        2 * page, 2, device, 1, 2, 1, False, page, True
+    )
+    assert torch.cuda.current_device() == 0
+    assert extra_tensors[0].device == torch.device(device)
+    torch.cuda.set_device(dev_idx)
     # Map page 0 from a fresh thread whose default HIP device is 0, and verify
     # PageAllocator's C++ prealloc worker on page 1 as well.
     bg_dev = []
@@ -220,6 +232,7 @@ finally:
         pool = None
     torch.cuda.synchronize(dev_idx)
     tensors.clear()
+    extra_tensors.clear()
     native.shutdown_kvcached()
 '''
 

@@ -546,12 +546,13 @@ def test_seam_layout_pins_quant_adjacent_attributes(elastic_env):
     assert pool.dq_v_buffer is None
 
 
-@pytest.mark.parametrize("layout,expected_k,expected_v", [
-    ("hnd", (3, 2, 16, 8), (3, 2, 16, 8)),
-    ("vectorized_5d", (3, 2, 1, 16, 8), (3, 2, 2, 8, 8)),
+@pytest.mark.parametrize("layout,dtype,head_dim,expected_k,expected_v", [
+    ("hnd", torch.float16, 8, (3, 2, 16, 8), (3, 2, 16, 8)),
+    ("vectorized_5d", torch.float16, 8, (3, 2, 1, 16, 8), (3, 2, 2, 8, 8)),
+    ("vectorized_5d", torch.float8_e4m3fn, 32, (3, 2, 2, 16, 16), (3, 2, 1, 32, 16)),
 ])
 def test_seam_layout_supports_hnd_and_vectorized_5d(
-    interleaved_elastic_env, layout, expected_k, expected_v
+    interleaved_elastic_env, layout, dtype, head_dim, expected_k, expected_v
 ):
     module = _inject_mha(SeamMHATokenToKVPool)
 
@@ -559,7 +560,7 @@ def test_seam_layout_supports_hnd_and_vectorized_5d(
     # layouts switch their group to per-layer dense buffers and slice dim 0
     # to (size + page_size) // page_size (= 3 pages for size=32, page_size=16).
     pool = module.ElasticMHATokenToKVPool(
-        32, 16, torch.float16, 2, 8, 2, "cpu", False, kv_cache_layout=layout
+        32, 16, dtype, 2, head_dim, 2, "cpu", False, kv_cache_layout=layout
     )
 
     assert interleaved_elastic_env["alloc_kv_cache"]["kv_layout"] == layout.upper()
@@ -731,6 +732,62 @@ def test_interfaces_alloc_kv_cache_hnd_and_vectorized_5d_shapes_and_offsets(
     assert [tuple(t.shape) for t in v_5d] == [(1024, 4, 2, 32, 8)] * 2
     assert all(t.is_contiguous() for t in (*k_5d, *v_5d))
     assert v_5d[0].storage_offset() == (4 * 1024 * 1024) // 2
+
+    # 1-byte FP8 storage (X = 16 // 1 = 16, page_size=16, head_dim=32):
+    # 4 MiB per plane / (16 * 4 * 32 * 1 = 2048 B/block) = 2048 blocks.
+    k_fp8, v_fp8 = kvi.alloc_kv_cache(
+        (64, 4, 32),
+        torch.float8_e4m3fn,
+        "cuda:0",
+        2,
+        page_size=16,
+        kv_layout="VECTORIZED_5D",
+        per_layer=True,
+    )
+    assert [tuple(t.shape) for t in k_fp8] == [(2048, 4, 2, 16, 16)] * 2
+    assert [tuple(t.shape) for t in v_fp8] == [(2048, 4, 1, 32, 16)] * 2
+    assert all(t.is_contiguous() for t in (*k_fp8, *v_fp8))
+    assert v_fp8[0].storage_offset() == 4 * 1024 * 1024
+
+
+def test_rank_groups_tolerates_uninitialized_sglang_1x_getters(monkeypatch):
+    from kvcached.integration.sglang import rank_groups
+
+    def raise_runtime():
+        raise RuntimeError("ParallelContext not published yet")
+
+    def raise_value():
+        raise ValueError("parallel group not initialized")
+
+    fake_ctx = types.SimpleNamespace(get_parallel=raise_runtime)
+    fake_ps = types.SimpleNamespace(
+        get_attn_tp_group=raise_runtime,
+        get_attn_cp_group=raise_value,
+        get_pipeline_model_parallel_world_size=raise_value,
+        get_pp_group=raise_runtime,
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", fake_ctx)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.distributed.parallel_state", fake_ps
+    )
+
+    token = rank_groups.pool_runner.set(
+        types.SimpleNamespace(
+            ps=None,
+            dp_rank=3,
+            server_args=types.SimpleNamespace(
+                dp_size=4, enable_dp_attention=False
+            ),
+        )
+    )
+    try:
+        assert rank_groups.independent_replica() == 3
+    finally:
+        rank_groups.pool_runner.reset(token)
+
+    assert rank_groups.queue_cpu_groups() == []
+    assert rank_groups.pipeline_stages() == 1
+    assert rank_groups.pp_cpu_group() is None
 
 
 def test_seam_layout_rejects_quantized_recipes(elastic_env):

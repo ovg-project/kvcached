@@ -20,18 +20,18 @@ def independent_replica() -> int:
     if runner is None:  # Standalone allocator, even if SGLang is imported.
         return 0
     parallel = getattr(runner, "ps", None)  # 0.5.16 through 0.5.20
-    if parallel is None:
-        context = sys.modules.get("sglang.srt.runtime_context")
-        get_parallel = getattr(context, "get_parallel", None)
-        if get_parallel is not None:
-            parallel = get_parallel()
-    if parallel is not None:
-        try:
+    try:
+        if parallel is None:
+            context = sys.modules.get("sglang.srt.runtime_context")
+            get_parallel = getattr(context, "get_parallel", None)
+            if get_parallel is not None:
+                parallel = get_parallel()
+        if parallel is not None:
             if parallel.dp_size > 1 and parallel.attn_dp_size == 1:
                 return int(parallel.dp_rank or 0)
             return 0
-        except (AttributeError, AssertionError, RuntimeError, ValueError):
-            pass
+    except (AttributeError, AssertionError, RuntimeError, ValueError):
+        pass
     # Earlier runners store the attention width in runner.dp_size.
     args = getattr(runner, "server_args", None)
     if args is not None and args.dp_size > 1 and not args.enable_dp_attention:
