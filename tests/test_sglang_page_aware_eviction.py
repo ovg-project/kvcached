@@ -7,6 +7,7 @@ import types
 from array import array
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -727,6 +728,26 @@ def test_selector_converts_multi_token_logical_pages_to_block_ids(monkeypatch):
     }
     assert selection.token_count == 8
     assert concatenated_elements == [len(block_ids)]
+
+
+def test_selector_stops_at_budget_on_a_deep_prefix():
+    # Each node is the only live block on its page. Only the leaf fits.
+    cache, _, nodes = _make_cache([i * BLOCKS_PER_PAGE for i in range(1, 33)])
+    cache.root_node.children = {BLOCKS_PER_PAGE: nodes[0]}
+    for parent, child in zip(nodes, nodes[1:]):
+        parent.children = {int(child.value[0]): child}
+        child.parent = parent
+    cache.evictable_leaves = {nodes[-1]}
+
+    _select_page_aware_plan(cache, token_budget=1)
+    index = cache._kvcached_radix_block_index
+    with patch.object(index, "node_lock_ref", wraps=index.node_lock_ref) as visit:
+        selection = _select_page_aware_plan(cache, token_budget=1)
+
+    assert selection.suffix_plans == [(nodes[-1], 0)]
+    assert selection.token_count == 1
+    # Two nodes suffice to reject each over-budget candidate.
+    assert visit.call_count <= 2 * len(nodes) + 1
 
 
 def test_selector_token_reads_scale_with_independent_pages(monkeypatch):
