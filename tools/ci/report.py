@@ -33,9 +33,11 @@ REPO_URL = "https://github.com/ovg-project/kvcached"
 # Sections of the issue description, in this order, one per workflow.
 SECTIONS = ("weekly", "perf")
 TITLES = {"basic": "Basic correctness", "weekly": "Weekly correctness",
+          "multirank": "Multi-rank correctness (two GPUs)",
           "smoke": "Smoke correctness", "perf": "Weekly performance"}
 SCHEDULES = {"weekly": "Saturdays at 12:00 UTC", "perf": "Sundays at 10:00 UTC"}
 WORKFLOWS = {"weekly": "gpu-correctness.yml", "smoke": "gpu-correctness.yml",
+             "multirank": "gpu-correctness.yml",
              "perf": "gpu-perf-weekly.yml"}
 ENGINE_NAMES = {"vllm": "vLLM", "sglang": "SGLang"}
 LAYOUTS = {"c1": "kvcached, contiguous", "c0": "kvcached, non-contiguous", None: "native"}
@@ -139,6 +141,10 @@ def engines_table(setup: dict[str, Any]) -> list[str]:
 def env_lines(setup: dict[str, Any]) -> list[str]:
     """How every server of an engine is started, and what kvcached and
     native cases add to that."""
+    if setup.get("profile") == "multirank":
+        # The PP launcher and NCCL settings vary by topology even with the
+        # same KV layout. Preserve the command recorded for each server.
+        return [f"- {case['name']}\n  `{case['cmd']}`" for case in setup.get("cases", [])]
     lines = []
     cases = (setup.get("cases", []) + [s[k] for s in setup.get("elastic", []) for k in "ab"]
              + setup.get("limit", [])
@@ -362,7 +368,7 @@ def correctness_comment(profile: str, dirs: list[Path], args: argparse.Namespace
                   for name in missing] + [""]
     lines += failed_cases(summary, setup) if failed else [f"All {len(cases)} cases passed."]
     lines += token_mismatches(summary)
-    if args.pr:
+    if args.pr or profile == "multirank":
         # The pull request may change the cases, so its setup is its own.
         section = correctness_section(profile, setup, args).split("\n", 2)[2]
         lines += ["", "<details><summary>Setup of every case</summary>", "", section.strip(),
@@ -537,7 +543,7 @@ def main() -> int:
         return 0
     if a.cmd == "correctness":
         a.comment.write_text(correctness_comment(a.profile, a.results, a))
-        setups = [(part_name(d), load(d / "setup.json")) for d in a.results]
+        setups = [(part_name(d), load(d / "setup.json") or {}) for d in a.results]
         # Only a complete run describes the setup; otherwise keep the last one.
         section = (correctness_section(a.profile, merge_setups(setups), a)
                    if all(s for _, s in setups) else None)
