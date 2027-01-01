@@ -222,7 +222,14 @@ def test_worker_empty_cache_recalibrates_budget_only_when_bytes_freed(monkeypatc
     monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", fake_vmm)
     import kvcached
 
+    fake_interfaces = types.SimpleNamespace(
+        _kvcached_initialized=True,
+        _created_kv_tensor_capacity={},
+    )
     monkeypatch.setattr(kvcached, "vmm_ops", fake_vmm, raising=False)
+    monkeypatch.setitem(
+        sys.modules, "kvcached.integration.vllm.interfaces", fake_interfaces
+    )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: reserved["bytes"])
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 4 * GIB)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
@@ -250,6 +257,34 @@ def test_worker_empty_cache_recalibrates_budget_only_when_bytes_freed(monkeypatc
     assert second["reserved_after_bytes"] == 4 * GIB
     assert recalibrations == [(0, True)]
 
+    # Below min_reclaimable_bytes, live serving skips synchronize/empty_cache;
+    # non-zero created group_ids recalibrate without touching group 0.
+    sync_calls: list[str] = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: sync_calls.append("sync"))
+    skipped = getattr(worker, "kvcached_empty_cache")(2 * 1024 * 1024)
+    assert skipped["reserved_after_bytes"] == 4 * GIB
+    assert sync_calls == []
+
+    reserved["bytes"] = 8 * GIB
+    fake_interfaces._created_kv_tensor_capacity = {3: {"num_blocks": 16}}
+    monkeypatch.setattr(
+        fake_vmm,
+        "kv_tensors_created",
+        lambda: (_ for _ in ()).throw(AssertionError("should not probe group 0")),
+    )
+    third = getattr(worker, "kvcached_empty_cache")(2 * 1024 * 1024)
+    assert third["reserved_after_bytes"] == 4 * GIB
+    assert sync_calls == ["sync"]
+    assert recalibrations == [(0, True), (3, True)]
+
+    # Uninitialized fallback workers never probe global_allocator(0).
+    reserved["bytes"] = 8 * GIB
+    fake_interfaces._created_kv_tensor_capacity = {}
+    fake_interfaces._kvcached_initialized = False
+    fourth = getattr(worker, "kvcached_empty_cache")()
+    assert fourth["reserved_after_bytes"] == 4 * GIB
+    assert recalibrations == [(0, True), (3, True)]
+
 
 def _build_shortfall_harness(monkeypatch, *, async_queue: bool = False):
     from kvcached.integration.vllm import patches
@@ -264,10 +299,18 @@ def _build_shortfall_harness(monkeypatch, *, async_queue: bool = False):
     class FakeKVManager:
         def __init__(self) -> None:
             self.defer_physical_release = async_queue
+            self.in_shrink = False
+            self.free_virtual_pages = 16
+            self.page_allocator = types.SimpleNamespace(
+                get_num_free_pages=lambda: self.free_virtual_pages
+            )
             self.marker = 0
             self.drained = 0
             self.invalidated = 0
             self._worker_growth = types.SimpleNamespace(missed_at=99.0)
+            self._runtime_control = types.SimpleNamespace(
+                current=({"available_bytes": 0},)
+            )
 
         def capture_physical_release_marker(self) -> int:
             return self.marker
@@ -317,6 +360,7 @@ def _build_shortfall_harness(monkeypatch, *, async_queue: bool = False):
     class Scheduler:
         def __init__(self) -> None:
             self.kv_cache_manager = VllmKVCacheManager()
+            self.running: list = []
             self.plan: list[tuple[int, int]] = []
 
         def schedule(self):
@@ -352,9 +396,10 @@ def _build_shortfall_harness(monkeypatch, *, async_queue: bool = False):
                 collective_rpc=self._collective_rpc
             )
 
-        def _collective_rpc(self, method: str):
+        def _collective_rpc(self, method: str, *, args=()):
             events.append(f"rpc:{method}")
             self.rpc_calls.append(method)
+            assert args == (patches.PAGE_SIZE,)
             return [
                 {
                     "reserved_before_bytes": 4 * GIB,
@@ -390,6 +435,7 @@ def test_stalled_engine_reclaims_worker_cache_once_per_stall(monkeypatch):
     assert engine.rpc_calls == ["kvcached_empty_cache"]
     assert kv_manager.invalidated == 1
     assert kv_manager._worker_growth.missed_at is None
+    assert kv_manager._runtime_control.current == ()
 
     # Still stalled before any new batch runs: must not spin on collective_rpc.
     engine.step()
@@ -460,6 +506,60 @@ def test_non_capacity_allocate_slots_miss_does_not_trigger_reclaim(monkeypatch):
 
     # Step 2 returns None before get_num_blocks_to_allocate (e.g. unmaterialized hit).
     coord.unmaterialized = True
+    engine.scheduler.plan = [(20, 0)]
+    engine.step()
+    assert engine.rpc_calls == []
+
+
+def test_inflight_batch_queue_zero_token_slot_does_not_spin_reclaim(monkeypatch):
+    engine, _kv_manager, clock, _events = _build_shortfall_harness(
+        monkeypatch, async_queue=True
+    )
+    engine.batch_queue = [object()]
+    engine.scheduler.running = [object()]
+
+    # Microbatch 0 schedules 64 decode tokens; microbatch 1 schedules 0 tokens
+    # while microbatch 0 is still in flight and a waiting request misses KV.
+    # Only the one-time cold-start warmup seed (256) may reclaim; subsequent
+    # 64 -> 0 decode cycles must not fire even after the 1s cooldown elapses.
+    engine.scheduler.plan = [
+        (4, 64),
+        (20, 0),
+        (4, 64),
+        (20, 0),
+        (4, 64),
+        (20, 0),
+    ]
+    for _ in range(6):
+        clock["now"] += 2.0
+        engine.step_with_batch_queue()
+    assert engine.rpc_calls == ["kvcached_empty_cache"]
+
+    # After a >=256-token prefill microbatch, an in-flight queue slot obeys the
+    # 1s cooldown instead of firing on every microbatch cycle.
+    engine.scheduler.plan = [(4, 512), (20, 0), (4, 512), (20, 0)]
+    engine.step_with_batch_queue()
+    clock["now"] += 2.0
+    engine.step_with_batch_queue()
+    assert len(engine.rpc_calls) == 2
+
+    clock["now"] += 0.02
+    engine.step_with_batch_queue()
+    engine.step_with_batch_queue()
+    assert len(engine.rpc_calls) == 2
+
+
+def test_logical_limit_bound_pool_skips_worker_empty_cache(monkeypatch):
+    engine, kv_manager, _clock, _events = _build_shortfall_harness(monkeypatch)
+    # Pool is capped by kvctl limit / virtual quota (0 free virtual pages):
+    # freeing PyTorch cache cannot grant new KV pages.
+    kv_manager.free_virtual_pages = 0
+    engine.scheduler.plan = [(20, 0)]
+    engine.step()
+    assert engine.rpc_calls == []
+
+    kv_manager.free_virtual_pages = 8
+    kv_manager.in_shrink = True
     engine.scheduler.plan = [(20, 0)]
     engine.step()
     assert engine.rpc_calls == []

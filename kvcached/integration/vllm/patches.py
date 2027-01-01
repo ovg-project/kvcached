@@ -11,6 +11,7 @@ import functools
 import inspect
 import math
 import os
+import sys
 import threading
 import time
 import types
@@ -38,6 +39,7 @@ from kvcached.prefix_cache_retention import (
     _read_prefix_cache_retention_update,
 )
 from kvcached.utils import (
+    PAGE_SIZE,
     KVCachedConfigError,
     KVCachePoolExhausted,
     get_kvcached_logger,
@@ -112,9 +114,22 @@ def _invalidate_manager_physical_capacity(manager: Any) -> None:
     growth = getattr(manager, "_worker_growth", None)
     if growth is not None:
         growth.missed_at = None
+    control = getattr(manager, "_runtime_control", None)
+    if control is not None and hasattr(control, "current"):
+        control.current = ()
     invalidate = getattr(manager, "invalidate_physical_capacity", None)
     if callable(invalidate):
         invalidate()
+
+
+def _can_grow_physically(manager: Any) -> bool:
+    if bool(getattr(manager, "in_shrink", False)):
+        return False
+    page_allocator = getattr(manager, "page_allocator", None)
+    get_free = getattr(page_allocator, "get_num_free_pages", None)
+    if callable(get_free) and int(get_free()) <= 0:
+        return False
+    return True
 
 
 def _reclaim_worker_cache_if_needed(engine_core: Any) -> None:
@@ -134,12 +149,17 @@ def _reclaim_worker_cache_if_needed(engine_core: Any) -> None:
     if vllm_manager is None or not getattr(vllm_manager, "_kvcached_reclaim_pending", False):
         return
     primary = _get_vllm_kv_cache_manager(engine_core)
-    if primary is None:
+    if primary is None or not _can_grow_physically(primary):
         vllm_manager._kvcached_reclaim_pending = False
         return
     scheduled_tokens = int(getattr(vllm_manager, "_kvcached_last_scheduled_tokens", 0) or 0)
+    in_flight = bool(getattr(scheduler, "running", None)) or (
+        _batch_queue_size(getattr(engine_core, "batch_queue", None)) > 0
+    )
     now = time.monotonic()
-    if scheduled_tokens > 0 and now < getattr(engine_core, "_kvcached_next_empty_cache_ts", 0.0):
+    if (scheduled_tokens > 0 or in_flight) and now < getattr(
+        engine_core, "_kvcached_next_empty_cache_ts", 0.0
+    ):
         vllm_manager._kvcached_reclaim_pending = False
         return
     vllm_manager._kvcached_reclaim_pending = False
@@ -150,7 +170,7 @@ def _reclaim_worker_cache_if_needed(engine_core: Any) -> None:
     engine_core._kvcached_next_empty_cache_ts = now + _EMPTY_CACHE_RECLAIM_COOLDOWN_S
     vllm_manager._kvcached_peak_tokens = scheduled_tokens
     try:
-        responses = collective_rpc("kvcached_empty_cache")
+        responses = collective_rpc("kvcached_empty_cache", args=(PAGE_SIZE,))
     except Exception as error:
         logger.warning(
             "Could not release worker PyTorch cache after KV capacity miss: %s",
@@ -3230,11 +3250,24 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
             self.logger.debug("Worker.kvcached_empty_cache already added")
             return True
 
-        def kvcached_empty_cache(self) -> dict[str, float]:
+        def kvcached_empty_cache(
+            self, min_reclaimable_bytes: int = 0
+        ) -> dict[str, float]:
             import torch
 
             reserved_before = torch.cuda.memory_reserved()
+            allocated_before = torch.cuda.memory_allocated()
             start = time.perf_counter()
+            if (
+                min_reclaimable_bytes > 0
+                and reserved_before - allocated_before < min_reclaimable_bytes
+            ):
+                return {
+                    "reserved_before_bytes": reserved_before,
+                    "reserved_after_bytes": reserved_before,
+                    "allocated_bytes": allocated_before,
+                    "seconds": time.perf_counter() - start,
+                }
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             reserved_after = torch.cuda.memory_reserved()
@@ -3242,10 +3275,30 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
                 try:
                     from kvcached import vmm_ops
 
-                    if vmm_ops.kv_tensors_created():
-                        vmm_ops.recalibrate_physical_budget(group_id=0, wait=True)
-                except Exception:
-                    pass
+                    vllm_interfaces = sys.modules.get(
+                        "kvcached.integration.vllm.interfaces"
+                    )
+                    created_groups = tuple(
+                        getattr(
+                            vllm_interfaces, "_created_kv_tensor_capacity", ()
+                        )
+                    )
+                    if created_groups:
+                        vmm_ops.recalibrate_physical_budget(
+                            group_id=created_groups[0], wait=True
+                        )
+                    elif (
+                        bool(getattr(vllm_interfaces, "_kvcached_initialized", False))
+                        and vmm_ops.kv_tensors_created()
+                    ):
+                        vmm_ops.recalibrate_physical_budget(
+                            group_id=0, wait=True
+                        )
+                except Exception as error:
+                    logger.debug(
+                        "Skipped KV budget recalibration after empty_cache: %s",
+                        error,
+                    )
             return {
                 "reserved_before_bytes": reserved_before,
                 "reserved_after_bytes": reserved_after,
@@ -3973,8 +4026,9 @@ class SchedulerDemandPatch(VersionAwarePatch, BasePatch):
                     missed_kv = int(manager._kvcached_step_need or 0) > 0 or bool(
                         getattr(manager, "_kvcached_pool_exhausted", False)
                     )
+                    has_running = bool(getattr(self, "running", None))
                     if missed_kv and (
-                        (scheduled_tokens == 0 and peak_tokens > 0)
+                        (scheduled_tokens == 0 and peak_tokens > 0 and not has_running)
                         or peak_tokens
                         >= max(_EMPTY_CACHE_RECLAIM_MIN_PEAK_TOKENS, scheduled_tokens * 2)
                     ):
