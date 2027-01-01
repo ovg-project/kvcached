@@ -95,11 +95,17 @@ def healthy() -> bool:
 
 def gpu_used_mib(gpu: Optional[str] = None) -> int:
     if gpu is None:
-        for key in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
-            raw = os.environ.get(key, "").strip()
-            if raw:
-                gpu = raw.split(",")[0].strip()
-                break
+        rocr_raw = os.environ.get("ROCR_VISIBLE_DEVICES", "").strip()
+        rocr = [x.strip() for x in rocr_raw.split(",") if x.strip()]
+        hip_raw = (os.environ.get("HIP_VISIBLE_DEVICES", "").strip()
+                   or os.environ.get("CUDA_VISIBLE_DEVICES", "").strip())
+        hip = [x.strip() for x in hip_raw.split(",") if x.strip()]
+        if rocr and hip:
+            gpu = rocr[int(hip[0])] if hip[0].isdigit() and int(hip[0]) < len(rocr) else hip[0]
+        elif hip:
+            gpu = hip[0]
+        elif rocr:
+            gpu = rocr[0]
     try:
         return gpu_memory_mib(gpu or "0")[0]
     except Exception:

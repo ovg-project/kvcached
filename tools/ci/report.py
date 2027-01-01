@@ -462,7 +462,7 @@ def perf_section(results: Path, args: argparse.Namespace) -> Optional[str]:
         f"{WORKFLOWS['perf']})) on {gpus_line(setup.get('gpus', []))}, "
         f"{sandbox.get('cpu', '?')} CPUs, {sandbox.get('memory_gb', '?')} GB, image "
         f"`{sandbox.get('image', '?')}` (" + ", ".join(
-            f"{'CUDA' if k == 'cuda' else k} {v}" for k, v in versions.items() if v)
+            f"{ {'cuda': 'CUDA', 'hip': 'ROCm'}.get(k, k) } {v}" for k, v in versions.items() if v)
         + "). kvcached is installed from the latest main.",
         "",
         "vLLM runs with its default configuration, Inductor included. Native and kvcached "

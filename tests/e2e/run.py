@@ -335,15 +335,15 @@ def gpu_select(gpus: str) -> list[str]:
 def gpu_processes(gpus: str = "all", backend: Optional[str] = None) -> list[str]:
     """Compute processes on the GPUs a run uses."""
     if (backend or detect_gpu_backend()) == "rocm":
+        smi_gpus = hip_to_amdsmi_gpus(gpus)
         if shutil.which("amd-smi"):
             out = sh(["amd-smi", "process", "--json"])
             if out.returncode == 0:
-                smi_gpus = hip_to_amdsmi_gpus(gpus)
                 return parse_rocm_processes(out.stdout.decode(errors="replace"), smi_gpus)
         if shutil.which("rocm-smi"):
             out = sh(["rocm-smi", "--showpidgpus", "--json"])
             if out.returncode == 0:
-                return parse_rocm_processes(out.stdout.decode(errors="replace"), gpus)
+                return parse_rocm_processes(out.stdout.decode(errors="replace"), smi_gpus)
         return []
     out = sh(["nvidia-smi", *gpu_select(gpus), "--query-compute-apps=pid",
               "--format=csv,noheader"])
@@ -550,11 +550,27 @@ class LocalHost(Container):
         # exposes, not the host indices 0, 1, ... Resolving them here keeps
         # A (all of the run's GPUs), B (one of them), the memory sampler and
         # the ballast on the same host devices, whatever the run inherited.
+        self._rocr_visible: list[str] = []
+        if self.backend == "rocm":
+            rocr_raw = os.environ.get("ROCR_VISIBLE_DEVICES", "").strip()
+            self._rocr_visible = [x.strip() for x in rocr_raw.split(",") if x.strip()]
         if gpus == "all":
-            env_keys = (("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
-                        if self.backend == "rocm" else ("CUDA_VISIBLE_DEVICES",))
-            raw = next((os.environ[k] for k in env_keys if os.environ.get(k, "").strip()), "")
-            inherited = [x.strip() for x in raw.split(",") if x.strip()]
+            if self.backend == "rocm":
+                hip_raw = (os.environ.get("HIP_VISIBLE_DEVICES", "").strip()
+                           or os.environ.get("CUDA_VISIBLE_DEVICES", "").strip())
+                hip = [x.strip() for x in hip_raw.split(",") if x.strip()]
+                if self._rocr_visible and hip:
+                    inherited = [
+                        self._rocr_visible[int(h)]
+                        if h.isdigit() and int(h) < len(self._rocr_visible)
+                        else h
+                        for h in hip
+                    ]
+                else:
+                    inherited = hip or list(self._rocr_visible)
+            else:
+                cuda_raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+                inherited = [x.strip() for x in cuda_raw.split(",") if x.strip()]
             if inherited:
                 gpus = ",".join(inherited)
         self.gpus = gpus
@@ -562,10 +578,20 @@ class LocalHost(Container):
         self.out_dir = out_dir
         self.out_path = str(out_dir)
 
+    def _remap_for_rocr(self, devices: str) -> str:
+        if not self._rocr_visible:
+            return devices
+        mapped = [
+            str(self._rocr_visible.index(d)) if d in self._rocr_visible else d
+            for d in (x.strip() for x in devices.split(","))
+            if d
+        ]
+        return ",".join(mapped)
+
     def gpu_env(self, i: Optional[int] = None) -> dict[str, str]:
         if i is None:
-            return {} if self.gpus == "all" else self._visible_env(self.gpus)
-        return self._visible_env(self.host_gpu(i))
+            return {} if self.gpus == "all" else self._visible_env(self._remap_for_rocr(self.gpus))
+        return self._visible_env(self._remap_for_rocr(self.host_gpu(i)))
 
     def exec(self, script: str, timeout: Optional[float] = None,
              input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
@@ -868,10 +894,10 @@ def write_summary(out: Path, results: list[CaseResult]) -> bool:
 
 def gpu_info(gpus: str = "all", backend: Optional[str] = None) -> list[dict[str, str]]:
     if (backend or detect_gpu_backend()) == "rocm":
+        smi_gpus = hip_to_amdsmi_gpus(gpus)
         if shutil.which("amd-smi"):
             out = sh(["amd-smi", "static", "--asic", "--vram", "--driver", "--json"])
             if out.returncode == 0:
-                smi_gpus = hip_to_amdsmi_gpus(gpus)
                 rows = parse_rocm_gpu_info(out.stdout.decode(errors="replace"), smi_gpus)
                 if rows:
                     return rows
@@ -879,7 +905,7 @@ def gpu_info(gpus: str = "all", backend: Optional[str] = None) -> list[dict[str,
             out = sh(["rocm-smi", "--showproductname", "--showmeminfo", "vram",
                       "--showdriverversion", "--json"])
             if out.returncode == 0:
-                return parse_rocm_gpu_info(out.stdout.decode(errors="replace"), gpus)
+                return parse_rocm_gpu_info(out.stdout.decode(errors="replace"), smi_gpus)
         return []
     out = sh(["nvidia-smi", *gpu_select(gpus), "--query-gpu=name,memory.total,driver_version",
               "--format=csv,noheader"])
@@ -1030,7 +1056,8 @@ def main() -> int:
     results: list[CaseResult] = []
 
     backend = detect_gpu_backend()
-    baseline_pids = tuple(gpu_processes(a.gpus, backend=backend))
+    # ROCm hosts share /dev/kfd across containers; CUDA CI runners stay strict.
+    baseline_pids = tuple(gpu_processes(a.gpus, backend=backend)) if backend == "rocm" else ()
     image_overrides = {"vllm": a.vllm_image, "sglang": a.sglang_image}
     engines = [e for e in profile.engines if not a.engines or e in a.engines]
     containers: dict[str, Container] = {}

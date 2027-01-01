@@ -702,6 +702,62 @@ def test_rocm_visible_devices_and_docker_args(tmp_path, monkeypatch):
     assert "ROCR_VISIBLE_DEVICES=4,5" in args_subset
     assert all(not a.startswith("ROCR_VISIBLE_DEVICES=") for a in rocm_docker_args("all"))
 
+    # Inherited ROCR_VISIBLE_DEVICES remaps child HIP ordinals to 0..N-1 while
+    # keeping host GPU indices for host-level SMI queries.
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,5")
+    rocr_local = LocalHost(ENGINES["sglang"], "x", "all", tmp_path, backend="rocm")
+    assert rocr_local.gpus == "4,5"
+    assert rocr_local.host_gpu(1) == "5"
+    assert rocr_local.gpu_env(1) == {"CUDA_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "1"}
+    assert rocr_local.gpu_env() == {"CUDA_VISIBLE_DEVICES": "0,1", "HIP_VISIBLE_DEVICES": "0,1"}
+
+
+def test_rocm_smi_fallback_maps_hip_indices_to_bdf_cards(monkeypatch):
+    import e2e.run as run_mod
+
+    monkeypatch.setattr(run_mod.shutil, "which", lambda cmd: "/usr/bin/rocm-smi" if cmd == "rocm-smi" else None)
+    monkeypatch.setattr(run_mod, "hip_to_amdsmi_gpus", lambda g: "3" if g == "0" else g)
+
+    vram_bytes = str(288 * 1024**3)
+    rocm_info = json.dumps({
+        "system": {"Driver version": "6.10.5"},
+        "card0": {"Card series": "Wrong Card", "VRAM Total Memory (B)": vram_bytes},
+        "card3": {"Card series": "AMD Instinct MI355X", "VRAM Total Memory (B)": vram_bytes},
+    }).encode()
+    rocm_pids = json.dumps({
+        "system": {"PID1111": ["0"], "PID3333": ["3"]}
+    }).encode()
+
+    def fake_sh(cmd, **_kw):
+        out = rocm_pids if "--showpidgpus" in cmd else rocm_info
+        return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+    monkeypatch.setattr(run_mod, "sh", fake_sh)
+    assert run_mod.gpu_processes("0", backend="rocm") == ["3333"]
+    assert run_mod.gpu_info("0", backend="rocm")[0]["name"] == "AMD Instinct MI355X"
+
+    import importlib.util
+    from pathlib import Path
+
+    perf_spec = importlib.util.spec_from_file_location(
+        "ci_perf_mod", Path(__file__).resolve().parents[1] / "benchmarks" / "ci" / "perf.py"
+    )
+    assert perf_spec is not None and perf_spec.loader is not None
+    perf_mod = importlib.util.module_from_spec(perf_spec)
+    perf_spec.loader.exec_module(perf_mod)
+    queried: list[str] = []
+
+    def fake_mem(gpu: str) -> tuple[int, int]:
+        queried.append(gpu)
+        return 1234, 294912
+
+    monkeypatch.setattr(perf_mod, "gpu_memory_mib", fake_mem)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,5")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert perf_mod.gpu_used_mib() == 1234
+    assert queried == ["5"]
+
 
 def test_parse_rocm_gpu_info_handles_amd_smi_and_rocm_smi():
     from e2e.run import parse_rocm_gpu_info
