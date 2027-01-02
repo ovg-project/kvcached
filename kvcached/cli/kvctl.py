@@ -563,14 +563,15 @@ def main():
     sub.add_parser('shell', help='Start interactive shell')
 
     args = parser.parse_args()
+    result = None
 
     if args.command == 'list':
         cmd_list(args.ipc or None, json_out=args.json,
                  include_inactive=args.all, details=args.details)
     elif args.command == 'limit':
-        cmd_limit(args.ipc, args.size)
+        result = cmd_limit(args.ipc, args.size)
     elif args.command == 'limit-percent':
-        cmd_limit_percent(args.ipc, args.percent)
+        result = cmd_limit_percent(args.ipc, args.percent)
     elif args.command == 'prefix-retention':
         try:
             accepted = cmd_prefix_retention(args.ipc, args.tokens)
@@ -579,11 +580,11 @@ def main():
         if not accepted:
             sys.exit(1)
     elif args.command == 'min':
-        cmd_min(args.ipc, args.size)
+        result = cmd_min(args.ipc, args.size)
     elif args.command == 'priority':
-        cmd_priority(args.ipc, args.priority)
+        result = cmd_priority(args.ipc, args.priority)
     elif args.command == 'headroom':
-        cmd_headroom(args.ipc, args.size)
+        result = cmd_headroom(args.ipc, args.size)
     elif args.command == 'watch':
         cmd_watch(args.interval, args.ipc if args.ipc else None)
     elif args.command == 'kvtop':
@@ -595,6 +596,9 @@ def main():
         interactive_shell()
     else:
         parser.print_help()
+
+    if result is not None and not result['accepted']:
+        sys.exit(1)
 
 
 if __name__ == '__main__':
