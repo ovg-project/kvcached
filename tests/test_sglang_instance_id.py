@@ -5,7 +5,7 @@
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -754,6 +754,8 @@ def test_internal_state_reports_offload_tags(nested):
         def get_internal_state(self, recv_req):
             return SimpleNamespace(internal_state={"load": 1})
 
-    assert SchedulerMemoryStatePatch().apply(SimpleNamespace(Scheduler=Scheduler))
+    module = ModuleType("scheduler")
+    setattr(module, "Scheduler", Scheduler)
+    assert SchedulerMemoryStatePatch().apply(module)
     state = Scheduler().get_internal_state(None).internal_state
     assert state == {"load": 1, "offload_tags": ["kv_cache", "weights"]}
