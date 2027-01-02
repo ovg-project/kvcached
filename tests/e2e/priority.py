@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shlex
 import statistics
 import time
@@ -43,6 +44,7 @@ from e2e.elastic import (
     Usage,
     burst,
     drain,
+    emulated_gpu_utilization,
     gpu_memory_mib,
     start_ballast,
 )
@@ -55,6 +57,7 @@ from e2e.run import (
     Server,
     case_setup,
     check_gpu_released,
+    default_kv_layout,
     gpu_info,
     launch,
     stop_and_check,
@@ -347,18 +350,24 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
     """Server L runs in ct_l and server H in ct_h, both on the run's GPU
     pair.gpu, where memory is sampled."""
     res = CaseResult(pair.name)
-    if pair.gpu >= len(gpu_info(ct_l.gpus)):
+    backend = getattr(ct_l, "backend", None)
+    if pair.gpu >= len(gpu_info(ct_l.gpus, backend=backend)):
         res.add("gpus_available", False, f"the case needs GPU {pair.gpu} of the run")
         return res
     gpu = ct_l.host_gpu(pair.gpu)
     ballast: Optional[str] = None
+    ballast_env: dict[str, str] = {}
     if emulate_gpu_mib:
-        _, total = gpu_memory_mib(gpu)
+        _, total = gpu_memory_mib(gpu, backend=backend)
         if total > emulate_gpu_mib:
             ballast = start_ballast(ct_l, total - emulate_gpu_mib, pair.gpu)
             res.log["ballast_mib"] = total - emulate_gpu_mib
-    case_l = Case(pair.engine_l, pair.model_l, "c1", tag="priority-lo")
-    case_h = Case(pair.engine_h, pair.model_h, "c1", tag="priority-hi")
+            if "KVCACHED_GPU_UTILIZATION" not in os.environ:
+                ballast_env["KVCACHED_GPU_UTILIZATION"] = emulated_gpu_utilization(
+                    emulate_gpu_mib, total)
+    kv_layout = pair.layout or default_kv_layout(backend)
+    case_l = Case(pair.engine_l, pair.model_l, kv_layout, tag="priority-lo")
+    case_h = Case(pair.engine_h, pair.model_h, kv_layout, tag="priority-hi")
     setup: dict[str, Any] = {"kind": "priority", "gpu": gpu, "batch": ELASTIC_BATCH,
                              "priorities": {"l": PRIORITY_L, "h": PRIORITY_H},
                              "l": case_setup(case_l), "h": case_setup(case_h)}
@@ -372,9 +381,9 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
         # decide how much its idle cache holds.
         for host, case, port, extra, env in (
                 (ct_l, case_l, base_port + 1, pair.extra_args_l,
-                 {**ct_l.gpu_env(pair.gpu), "KVCACHED_MAX_CACHED_TOKENS": "-1"}),
+                 {**ct_l.gpu_env(pair.gpu), **ballast_env, "KVCACHED_MAX_CACHED_TOKENS": "-1"}),
                 (ct_h, case_h, base_port + 2, pair.extra_args_h,
-                 ct_h.gpu_env(pair.gpu))):
+                 {**ct_h.gpu_env(pair.gpu), **ballast_env})):
             batch = (BATCH_FLAG[case.engine], str(ELASTIC_BATCH))
             srv = launch(host, case, run_id, port, extra_args=(*batch, *extra),
                          extra_env=env)
@@ -392,7 +401,7 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
                 return res
         probes = cl.BASE_PROMPTS[:3]
         base = {s.ipc: s.client.run_phase("probe", probes, 32, 1) for _, s in started}
-        usage = Usage(gpu, (low.ipc, high.ipc))
+        usage = Usage(gpu, (low.ipc, high.ipc), backend=backend)
         mem: dict[str, float] = {}
         res.log["memory_mib"] = mem
         lat: dict[str, dict[str, float]] = {}
@@ -414,7 +423,7 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
             drain(usage, high)
 
             # 1. L fills most of the free memory with prefix cache and idles.
-            idle_gpu, total = gpu_memory_mib(gpu)
+            idle_gpu, total = gpu_memory_mib(gpu, backend=backend)
             free = (total - idle_gpu) * MIB
             l_idle = usage.used(low)
             n_fill = min(math.ceil(TARGET * free / per_fill), FILL_CAP)
@@ -434,7 +443,7 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
                 log_path = ct.out_dir / case.name / "serve.log"
                 res.log[f"{name}_log_burst_offset"] = (log_path.stat().st_size
                                                        if log_path.exists() else 0)
-            burst_gpu, _ = gpu_memory_mib(gpu)
+            burst_gpu, _ = gpu_memory_mib(gpu, backend=backend)
             free_at_burst = (total - burst_gpu) * MIB
             l_at_burst = usage.used(low)
             h_idle = usage.used(high)
@@ -491,4 +500,5 @@ def run_priority(ct_l: Container, ct_h: Container, pair: PriorityPair, run_id: s
             stop_and_check(host, srv, res, prefix=f"{srv.case.name}_")
         if ballast is not None:
             ct_l.stop_server(ballast)
-        check_gpu_released(res, ct_l.gpus)
+        check_gpu_released(res, ct_l.gpus, backend=backend,
+                           ignore_pids=getattr(ct_l, "baseline_pids", ()))

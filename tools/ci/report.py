@@ -129,7 +129,8 @@ def engines_table(setup: dict[str, Any]) -> list[str]:
     for name, info in setup.get("engines", {}).items():
         digest = info.get("digest") or ""
         digest = f" (`{digest.split('@')[-1][:19]}…`)" if "@" in digest else ""
-        labels = {"engine": name, "kvcached": "kvcached", "torch": "torch", "cuda": "CUDA"}
+        labels = {"engine": name, "kvcached": "kvcached", "torch": "torch",
+                  "cuda": "CUDA", "hip": "ROCm"}
         versions = ", ".join(f"{label} {info[k]}" for k, label in labels.items() if info.get(k))
         lines.append(f"| {ENGINE_NAMES.get(name, name)} | `{info.get('image', '?')}`{digest} "
                      f"| {versions} |")
@@ -461,7 +462,7 @@ def perf_section(results: Path, args: argparse.Namespace) -> Optional[str]:
         f"{WORKFLOWS['perf']})) on {gpus_line(setup.get('gpus', []))}, "
         f"{sandbox.get('cpu', '?')} CPUs, {sandbox.get('memory_gb', '?')} GB, image "
         f"`{sandbox.get('image', '?')}` (" + ", ".join(
-            f"{'CUDA' if k == 'cuda' else k} {v}" for k, v in versions.items() if v)
+            f"{ {'cuda': 'CUDA', 'hip': 'ROCm'}.get(k, k) } {v}" for k, v in versions.items() if v)
         + "). kvcached is installed from the latest main.",
         "",
         "vLLM runs with its default configuration, Inductor included. Native and kvcached "

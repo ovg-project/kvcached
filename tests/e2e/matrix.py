@@ -209,6 +209,7 @@ class ElasticPair:
     extra_args_b: tuple[str, ...] = ()
     tp_a: int = 1
     gpu_b: int = 0
+    layout: Optional[str] = None
 
     @property
     def name(self) -> str:
@@ -234,6 +235,7 @@ class PriorityPair:
     extra_args_l: tuple[str, ...] = ()
     extra_args_h: tuple[str, ...] = ()
     gpu: int = 0
+    layout: Optional[str] = None
 
     @property
     def name(self) -> str:
@@ -250,6 +252,7 @@ class LimitTest:
     """
     engine: str
     model: str
+    layout: Optional[str] = None
 
     @property
     def name(self) -> str:

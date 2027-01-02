@@ -204,3 +204,37 @@ def test_case_flags_show_the_override_once():
     s = {"model_args": ["--dtype", "bfloat16", "--max-num-seqs", "32", "--trust-remote-code"],
          "extra_args": ["--max-num-seqs", "128"]}
     assert report.model_flags(s) == "`--dtype bfloat16 --trust-remote-code --max-num-seqs 128`"
+
+
+def test_engines_table_renders_rocm_version(tmp_path):
+    rocm_setup = {
+        "engines": {
+            "sglang": {
+                "image": "lmsysorg/sglang:v1.0.0-rocm700-mi35x",
+                "engine": "1.0.0",
+                "kvcached": "0.1.7",
+                "torch": "2.10.0+rocm7.0",
+                "cuda": None,
+                "hip": "7.0.51831",
+            }
+        }
+    }
+    table = "\n".join(report.engines_table(rocm_setup))
+    assert "ROCm 7.0.51831" in table
+    assert "CUDA" not in table
+
+    (tmp_path / "perf").mkdir()
+    (tmp_path / "perf" / "setup.json").write_text(json.dumps({
+        "gpus": [{"name": "AMD Instinct MI355X", "memory": "294912 MiB", "driver": "6.10.5"}],
+        "versions": {"vllm": "0.36.0", "torch": "2.11.0+rocm7.0", "cuda": None, "hip": "7.0.51831"},
+        "arms": ["native", "kvcached"],
+        "models": {},
+        "concurrency": {},
+        "kvcached_env": {},
+    }))
+    (tmp_path / "perf" / "summary.json").write_text(
+        json.dumps({"table": [], "runs": [], "errors": []})
+    )
+    perf_md = report.perf_section(tmp_path, args())
+    assert perf_md is not None and "ROCm 7.0.51831" in perf_md
+    assert "hip 7.0.51831" not in perf_md

@@ -651,3 +651,237 @@ def test_retention_check_fails_when_the_probe_times_out(tmp_path):
     setup, log = _retention_check(tmp_path, Hung(None))
     assert not setup.checks[-1].ok and "timed out" in setup.checks[-1].detail
     assert log is None
+
+
+def test_detect_gpu_backend_and_default_layouts(monkeypatch):
+    import e2e.run as run_mod
+
+    monkeypatch.setenv("E2E_GPU_BACKEND", "rocm")
+    assert run_mod.detect_gpu_backend() == "rocm"
+    assert run_mod.default_kv_layout() == "c0"
+
+    monkeypatch.setenv("E2E_GPU_BACKEND", "cuda")
+    assert run_mod.detect_gpu_backend() == "cuda"
+    assert run_mod.default_kv_layout() == "c1"
+
+    monkeypatch.delenv("E2E_GPU_BACKEND", raising=False)
+    monkeypatch.setattr(
+        run_mod.shutil, "which", lambda cmd: "/usr/bin/amd-smi" if cmd == "amd-smi" else None
+    )
+    assert run_mod.detect_gpu_backend() == "rocm"
+
+    # ROCm defaults server groups to non-contiguous c0 unless --layouts overrides it.
+    assert run_mod.resolve_group_layouts(("c1", "c0"), "rocm") == ("c0",)
+    assert run_mod.resolve_group_layouts(("c1",), "rocm") == ("c0",)
+    assert run_mod.resolve_group_layouts(("c1", "c0"), "rocm", ("c1", "c0")) == ("c1", "c0")
+    assert run_mod.resolve_group_layouts(("c1", "c0"), "cuda") == ("c1", "c0")
+
+
+def test_rocm_visible_devices_and_docker_args(tmp_path, monkeypatch):
+    from e2e.run import Container, LocalHost, rocm_docker_args
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "4,5,6,7")
+    local = LocalHost(ENGINES["sglang"], "x", "all", tmp_path, backend="rocm")
+    assert local.gpus == "4,5,6,7"
+    assert local.gpu == "4"
+    assert local.host_gpu(2) == "6"
+    assert local.gpu_env(2) == {"CUDA_VISIBLE_DEVICES": "6", "HIP_VISIBLE_DEVICES": "6"}
+    assert local.gpu_env() == {"CUDA_VISIBLE_DEVICES": "4,5,6,7", "HIP_VISIBLE_DEVICES": "4,5,6,7"}
+    assert local.default_layout == "c0"
+
+    docker = Container.__new__(Container)
+    docker.gpus = "4,5"
+    docker.backend = "rocm"
+    assert docker.gpu_env(1) == {"CUDA_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "1"}
+    assert docker.gpu_env() == {}
+
+    args_subset = rocm_docker_args("4,5")
+    assert "--device=/dev/kfd" in args_subset and "--device=/dev/dri" in args_subset
+    assert "ROCR_VISIBLE_DEVICES=4,5" in args_subset
+    assert all(not a.startswith("ROCR_VISIBLE_DEVICES=") for a in rocm_docker_args("all"))
+
+    # Inherited ROCR_VISIBLE_DEVICES remaps child HIP ordinals to 0..N-1 while
+    # keeping host GPU indices for host-level SMI queries.
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,5")
+    rocr_local = LocalHost(ENGINES["sglang"], "x", "all", tmp_path, backend="rocm")
+    assert rocr_local.gpus == "4,5"
+    assert rocr_local.host_gpu(1) == "5"
+    assert rocr_local.gpu_env(1) == {"CUDA_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "1"}
+    assert rocr_local.gpu_env() == {"CUDA_VISIBLE_DEVICES": "0,1", "HIP_VISIBLE_DEVICES": "0,1"}
+
+
+def test_rocm_smi_fallback_maps_hip_indices_to_bdf_cards(monkeypatch):
+    import e2e.run as run_mod
+
+    monkeypatch.setattr(run_mod.shutil, "which", lambda cmd: "/usr/bin/rocm-smi" if cmd == "rocm-smi" else None)
+    monkeypatch.setattr(run_mod, "hip_to_amdsmi_gpus", lambda g: "3" if g == "0" else g)
+
+    vram_bytes = str(288 * 1024**3)
+    rocm_info = json.dumps({
+        "system": {"Driver version": "6.10.5"},
+        "card0": {"Card series": "Wrong Card", "VRAM Total Memory (B)": vram_bytes},
+        "card3": {"Card series": "AMD Instinct MI355X", "VRAM Total Memory (B)": vram_bytes},
+    }).encode()
+    rocm_pids = json.dumps({
+        "system": {"PID1111": ["0"], "PID3333": ["3"]}
+    }).encode()
+
+    def fake_sh(cmd, **_kw):
+        out = rocm_pids if "--showpidgpus" in cmd else rocm_info
+        return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+    monkeypatch.setattr(run_mod, "sh", fake_sh)
+    assert run_mod.gpu_processes("0", backend="rocm") == ["3333"]
+    assert run_mod.gpu_info("0", backend="rocm")[0]["name"] == "AMD Instinct MI355X"
+
+    import importlib.util
+    from pathlib import Path
+
+    perf_spec = importlib.util.spec_from_file_location(
+        "ci_perf_mod", Path(__file__).resolve().parents[1] / "benchmarks" / "ci" / "perf.py"
+    )
+    assert perf_spec is not None and perf_spec.loader is not None
+    perf_mod = importlib.util.module_from_spec(perf_spec)
+    perf_spec.loader.exec_module(perf_mod)
+    queried: list[str] = []
+
+    def fake_mem(gpu: str) -> tuple[int, int]:
+        queried.append(gpu)
+        return 1234, 294912
+
+    monkeypatch.setattr(perf_mod, "gpu_memory_mib", fake_mem)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "4,5")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert perf_mod.gpu_used_mib() == 1234
+    assert queried == ["5"]
+
+
+def test_parse_rocm_gpu_info_handles_amd_smi_and_rocm_smi():
+    from e2e.run import parse_rocm_gpu_info
+
+    amd_smi_json = json.dumps({
+        "gpu_data": [
+            {
+                "gpu": i,
+                "asic": {"market_name": "AMD Instinct MI355X"},
+                "vram": {"size": {"value": 294912, "unit": "MB"}},
+                "driver": {"version": "6.10.5-rocm7.0"},
+            }
+            for i in range(8)
+        ]
+    })
+    all_rows = parse_rocm_gpu_info(amd_smi_json, "all")
+    assert len(all_rows) == 8
+    assert all_rows[0] == {
+        "name": "AMD Instinct MI355X",
+        "memory": "294912 MiB",
+        "driver": "6.10.5-rocm7.0",
+    }
+    subset = parse_rocm_gpu_info(amd_smi_json, "6,2")
+    assert len(subset) == 2
+
+    vram_bytes = str(288 * 1024**3)
+    rocm_smi_json = json.dumps({
+        "system": {"Driver version": "6.8.5"},
+        "card0": {"Card series": "AMD Instinct MI355X", "VRAM Total Memory (B)": vram_bytes},
+        "card1": {"Card series": "AMD Instinct MI355X", "VRAM Total Memory (B)": vram_bytes},
+    })
+    assert parse_rocm_gpu_info(rocm_smi_json, "1") == [{
+        "name": "AMD Instinct MI355X",
+        "memory": "294912 MiB",
+        "driver": "6.8.5",
+    }]
+
+
+def test_parse_rocm_processes_handles_amd_smi_and_rocm_smi():
+    from e2e.run import parse_rocm_processes
+
+    amd_smi_v6 = json.dumps([
+        {"gpu": 0, "process_list": ["No running processes detected"]},
+        {"gpu": 1, "process_list": [{"process_info": {"pid": 4100, "name": "python3"}}]},
+        {"gpu": 2, "process_list": [{"process_info": {"pid": 5200, "name": "sglang"}}]},
+    ])
+    assert parse_rocm_processes(amd_smi_v6, "all") == ["4100", "5200"]
+    assert parse_rocm_processes(amd_smi_v6, "0") == []
+    assert parse_rocm_processes(amd_smi_v6, "2,0") == ["5200"]
+
+    amd_smi_v7 = json.dumps({
+        "gpu_process_info": [
+            {"gpu": 3, "process_info": {"pid": 7777, "name": "vllm"}},
+            {"gpu": 4, "process_info": {"pid": "N/A"}},
+        ]
+    })
+    assert parse_rocm_processes(amd_smi_v7, "3") == ["7777"]
+    assert parse_rocm_processes(amd_smi_v7, "4") == []
+
+    rocm_smi_pids = json.dumps({
+        "system": {"PID8888": ["1", "2"], "9999": ["5"], "No KFD PIDs currently running": []}
+    })
+    assert parse_rocm_processes(rocm_smi_pids, "2,3") == ["8888"]
+    assert parse_rocm_processes(rocm_smi_pids, "all") == ["8888", "9999"]
+
+
+def test_parse_rocm_memory_mib_handles_amd_smi_and_rocm_smi():
+    from e2e.elastic import parse_rocm_memory_mib
+
+    amd_smi_metric = json.dumps({
+        "gpu_data": [{
+            "gpu": 3,
+            "mem_usage": {
+                "total_vram": {"value": 294912, "unit": "MB"},
+                "used_vram": {"value": 42500, "unit": "MB"},
+            },
+        }]
+    })
+    assert parse_rocm_memory_mib(amd_smi_metric, "3") == (42500, 294912)
+
+    rocm_smi_mem = json.dumps({
+        "card3": {
+            "VRAM Total Memory (B)": str(294912 << 20),
+            "VRAM Total Used Memory (B)": str(12345 << 20),
+        }
+    })
+    assert parse_rocm_memory_mib(rocm_smi_mem, "3") == (12345, 294912)
+
+
+def test_parse_log_catches_hip_and_rocm_fault_signatures():
+    log = VLLM_LOG + "\nUsing LBHNC KV cache layout.\nHIP out of memory\nMemory access fault by GPU node-1\n"
+    info = parse_log(log, ENGINES["vllm"])
+    assert info["kv_cache_layout"] == "LBHNC"
+    assert info["errors"] == ["HIP out of memory", "Memory access fault by GPU"]
+
+
+def test_check_gpu_released_ignores_preexisting_baseline_pids(monkeypatch):
+    import e2e.run as run_mod
+
+    monkeypatch.setattr(run_mod, "gpu_processes", lambda gpus, backend=None: ["933214"])
+    monkeypatch.setattr(run_mod.time, "sleep", lambda s: None)
+    res = CaseResult("x")
+    run_mod.check_gpu_released(res, "all", backend="rocm", ignore_pids=("933214",))
+    assert res.ok and res.checks[-1].name == "no_gpu_process_left"
+
+
+def test_rocm_hip_to_amdsmi_map_and_emulated_utilization():
+    from e2e.elastic import emulated_gpu_utilization
+    from e2e.run import parse_rocm_hip_to_amdsmi_map
+
+    # Exact 8x MI355X topology where amd-smi orders by PCI BDF and HIP by KFD node_id.
+    mi355x_list = json.dumps([
+        {"gpu": 0, "bdf": "0000:05:00.0", "node_id": 3, "partition_id": 0},
+        {"gpu": 1, "bdf": "0000:15:00.0", "node_id": 5, "partition_id": 0},
+        {"gpu": 2, "bdf": "0000:65:00.0", "node_id": 4, "partition_id": 0},
+        {"gpu": 3, "bdf": "0000:75:00.0", "node_id": 2, "partition_id": 0},
+        {"gpu": 4, "bdf": "0000:85:00.0", "node_id": 7, "partition_id": 0},
+        {"gpu": 5, "bdf": "0000:95:00.0", "node_id": 9, "partition_id": 0},
+        {"gpu": 6, "bdf": "0000:e5:00.0", "node_id": 8, "partition_id": 0},
+        {"gpu": 7, "bdf": "0000:f5:00.0", "node_id": 6, "partition_id": 0},
+    ])
+    assert parse_rocm_hip_to_amdsmi_map(mi355x_list) == {
+        0: 3, 1: 0, 2: 2, 3: 1, 4: 7, 5: 4, 6: 6, 7: 5,
+    }
+    # 24,000 MiB emulated slice on a 294,896 MiB MI355X preserves a 1,200 MiB (5%) reserve.
+    util = float(emulated_gpu_utilization(24_000, 294_896))
+    assert round((1.0 - util) * 294_896) == 1_200
