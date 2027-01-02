@@ -11,6 +11,7 @@ import functools
 import inspect
 import math
 import os
+import sys
 import threading
 import time
 import types
@@ -38,6 +39,7 @@ from kvcached.prefix_cache_retention import (
     _read_prefix_cache_retention_update,
 )
 from kvcached.utils import (
+    PAGE_SIZE,
     KVCachedConfigError,
     KVCachePoolExhausted,
     get_kvcached_logger,
@@ -97,11 +99,102 @@ def _release_retired_pages_if_idle(engine_core: Any, manager: Any) -> None:
         manager.release_retired_pages_through(marker)
 
 
+_EMPTY_CACHE_RECLAIM_MIN_PEAK_TOKENS = 256
+_EMPTY_CACHE_RECLAIM_COOLDOWN_S = 1.0
+
+
 def _get_vllm_kv_cache_manager(engine_core: Any) -> Any:
     scheduler = getattr(engine_core, "scheduler", None)
     vllm_manager = getattr(scheduler, "kv_cache_manager", None)
     block_pool = getattr(vllm_manager, "block_pool", None)
     return getattr(block_pool, "kv_cache_manager", None)
+
+
+def _invalidate_manager_physical_capacity(manager: Any) -> None:
+    growth = getattr(manager, "_worker_growth", None)
+    if growth is not None:
+        growth.missed_at = None
+    control = getattr(manager, "_runtime_control", None)
+    if control is not None and hasattr(control, "current"):
+        control.current = ()
+    invalidate = getattr(manager, "invalidate_physical_capacity", None)
+    if callable(invalidate):
+        invalidate()
+
+
+def _can_grow_physically(manager: Any) -> bool:
+    if bool(getattr(manager, "in_shrink", False)):
+        return False
+    page_allocator = getattr(manager, "page_allocator", None)
+    get_free = getattr(page_allocator, "get_num_free_pages", None)
+    if callable(get_free) and int(get_free()) <= 0:
+        return False
+    return True
+
+
+def _reclaim_worker_cache_if_needed(engine_core: Any) -> None:
+    """Return unused worker PyTorch allocator cache after a KV capacity miss.
+
+    PyTorch frees cached segments only when one of its own allocations fails,
+    whereas kvcached maps KV pages directly through driver VMM calls. After a
+    prefill burst, unused segments held in the workers' PyTorch allocator can
+    starve or deadlock KV page growth on the same engine.
+    """
+    if not enable_kvcached():
+        return
+    if getattr(engine_core, "deferred_step", None) is not None:
+        return
+    scheduler = getattr(engine_core, "scheduler", None)
+    vllm_manager = getattr(scheduler, "kv_cache_manager", None)
+    if vllm_manager is None or not getattr(vllm_manager, "_kvcached_reclaim_pending", False):
+        return
+    primary = _get_vllm_kv_cache_manager(engine_core)
+    if primary is None or not _can_grow_physically(primary):
+        vllm_manager._kvcached_reclaim_pending = False
+        return
+    scheduled_tokens = int(getattr(vllm_manager, "_kvcached_last_scheduled_tokens", 0) or 0)
+    in_flight = bool(getattr(scheduler, "running", None)) or (
+        _batch_queue_size(getattr(engine_core, "batch_queue", None)) > 0
+    )
+    now = time.monotonic()
+    if (scheduled_tokens > 0 or in_flight) and now < getattr(
+        engine_core, "_kvcached_next_empty_cache_ts", 0.0
+    ):
+        vllm_manager._kvcached_reclaim_pending = False
+        return
+    vllm_manager._kvcached_reclaim_pending = False
+    executor = getattr(engine_core, "model_executor", None)
+    collective_rpc = getattr(executor, "collective_rpc", None)
+    if not callable(collective_rpc):
+        return
+    engine_core._kvcached_next_empty_cache_ts = now + _EMPTY_CACHE_RECLAIM_COOLDOWN_S
+    vllm_manager._kvcached_peak_tokens = scheduled_tokens
+    try:
+        responses = collective_rpc("kvcached_empty_cache", args=(PAGE_SIZE,))
+    except Exception as error:
+        logger.warning(
+            "Could not release worker PyTorch cache after KV capacity miss: %s",
+            error,
+        )
+        return
+    freed_bytes = max(
+        (
+            int(resp.get("reserved_before_bytes", 0)) - int(resp.get("reserved_after_bytes", 0))
+            for resp in (responses or ())
+            if isinstance(resp, Mapping)
+        ),
+        default=0,
+    )
+    if freed_bytes > 0:
+        managers = list(getattr(engine_core, "_kvcached_control_managers", ()) or ())
+        if primary not in managers:
+            managers.append(primary)
+        for mgr in managers:
+            _invalidate_manager_physical_capacity(mgr)
+        logger.info(
+            "Released %.1f MiB from worker PyTorch cache after KV capacity miss",
+            freed_bytes / (1 << 20),
+        )
 
 
 def _release_after_recovery(engine_core: Any) -> None:
@@ -1773,12 +1866,17 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
         EngineCore._kvcached_install_ordered_unmap = _kvcached_install_ordered_unmap
         EngineCore._kvcached_start_limit_watch = _kvcached_start_limit_watch
 
-        def wrap_step(original: Callable[..., Any]) -> Callable[..., Any]:
+        def wrap_step(
+            original: Callable[..., Any], *, reclaim_after_step: bool
+        ) -> Callable[..., Any]:
             @wraps(original)
             def wrapped(engine_self: Any, *args: Any, **kwargs: Any) -> Any:
                 if enable_kvcached():
                     _apply_prefix_cache_retention_update(_read_prefix_cache_retention_update(throttle=True))
-                return original(engine_self, *args, **kwargs)
+                result = original(engine_self, *args, **kwargs)
+                if reclaim_after_step:
+                    _reclaim_worker_cache_if_needed(engine_self)
+                return result
 
             return wrapped
 
@@ -1788,7 +1886,9 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
             if original_step is None or self._is_already_patched(original_step, marker):
                 continue
 
-            wrapped_step = wrap_step(original_step)
+            wrapped_step = wrap_step(
+                original_step, reclaim_after_step=(name == "step")
+            )
             self._mark_as_patched(wrapped_step, marker)
             setattr(EngineCore, name, wrapped_step)
         return True
@@ -1810,7 +1910,9 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
         def _patched_step_with_batch_queue(self, *args: Any, **kwargs: Any):
             manager = _get_vllm_kv_cache_manager(self)
             if manager is None or not getattr(manager, "defer_physical_release", False):
-                return original_step(self, *args, **kwargs)
+                result = original_step(self, *args, **kwargs)
+                _reclaim_worker_cache_if_needed(self)
+                return result
 
             result = original_step(self, *args, **kwargs)
             # With overlapping requests vLLM 0.36 can defer sampling across
@@ -1821,6 +1923,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
             # has crossed the ordered barrier; no batch countdown is needed.
             marker = manager.capture_physical_release_marker()
             manager.release_retired_pages_through(marker)
+            _reclaim_worker_cache_if_needed(self)
             return result
 
         self._mark_as_patched(
@@ -3147,16 +3250,58 @@ class GPUWorkerPatch(VersionAwarePatch, BasePatch):
             self.logger.debug("Worker.kvcached_empty_cache already added")
             return True
 
-        def kvcached_empty_cache(self) -> dict[str, float]:
+        def kvcached_empty_cache(
+            self, min_reclaimable_bytes: int = 0
+        ) -> dict[str, float]:
             import torch
 
             reserved_before = torch.cuda.memory_reserved()
+            allocated_before = torch.cuda.memory_allocated()
             start = time.perf_counter()
+            if (
+                min_reclaimable_bytes > 0
+                and reserved_before - allocated_before < min_reclaimable_bytes
+            ):
+                return {
+                    "reserved_before_bytes": reserved_before,
+                    "reserved_after_bytes": reserved_before,
+                    "allocated_bytes": allocated_before,
+                    "seconds": time.perf_counter() - start,
+                }
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
+            reserved_after = torch.cuda.memory_reserved()
+            if reserved_after < reserved_before and enable_kvcached():
+                try:
+                    from kvcached import vmm_ops
+
+                    vllm_interfaces = sys.modules.get(
+                        "kvcached.integration.vllm.interfaces"
+                    )
+                    created_groups = tuple(
+                        getattr(
+                            vllm_interfaces, "_created_kv_tensor_capacity", ()
+                        )
+                    )
+                    if created_groups:
+                        vmm_ops.recalibrate_physical_budget(
+                            group_id=created_groups[0], wait=True
+                        )
+                    elif (
+                        bool(getattr(vllm_interfaces, "_kvcached_initialized", False))
+                        and vmm_ops.kv_tensors_created()
+                    ):
+                        vmm_ops.recalibrate_physical_budget(
+                            group_id=0, wait=True
+                        )
+                except Exception as error:
+                    logger.debug(
+                        "Skipped KV budget recalibration after empty_cache: %s",
+                        error,
+                    )
             return {
                 "reserved_before_bytes": reserved_before,
-                "reserved_after_bytes": torch.cuda.memory_reserved(),
+                "reserved_after_bytes": reserved_after,
                 "allocated_bytes": torch.cuda.memory_allocated(),
                 "seconds": time.perf_counter() - start,
             }
@@ -3821,6 +3966,8 @@ class SchedulerDemandPatch(VersionAwarePatch, BasePatch):
             if not enable_kvcached() or manager is None:
                 return original_schedule(self, *args, **kwargs)
             manager._kvcached_step_need = None
+            manager._kvcached_pool_exhausted = False
+            manager._kvcached_reclaim_pending = False
             pool = getattr(manager, "block_pool", None)
             begin = getattr(pool, "begin_demand_step", None)
             if begin is not None:
@@ -3862,6 +4009,30 @@ class SchedulerDemandPatch(VersionAwarePatch, BasePatch):
             try:
                 output = original_schedule(self, *args, **kwargs)
                 include_preemptions(self, output)
+                scheduled_tokens = getattr(output, "total_num_scheduled_tokens", None)
+                if isinstance(scheduled_tokens, int):
+                    peak_tokens = max(
+                        int(
+                            getattr(
+                                manager,
+                                "_kvcached_peak_tokens",
+                                _EMPTY_CACHE_RECLAIM_MIN_PEAK_TOKENS,
+                            )
+                        ),
+                        scheduled_tokens,
+                    )
+                    manager._kvcached_peak_tokens = peak_tokens
+                    manager._kvcached_last_scheduled_tokens = scheduled_tokens
+                    missed_kv = int(manager._kvcached_step_need or 0) > 0 or bool(
+                        getattr(manager, "_kvcached_pool_exhausted", False)
+                    )
+                    has_running = bool(getattr(self, "running", None))
+                    if missed_kv and (
+                        (scheduled_tokens == 0 and peak_tokens > 0 and not has_running)
+                        or peak_tokens
+                        >= max(_EMPTY_CACHE_RECLAIM_MIN_PEAK_TOKENS, scheduled_tokens * 2)
+                    ):
+                        manager._kvcached_reclaim_pending = True
                 return output
             finally:
                 self._kvcached_priority_preempted_ids = set()
@@ -3949,6 +4120,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
                 from kvcached.integration.vllm.allocation_attempt import AllocationAttempt
 
                 _record_blocks_to_allocate(coordinator)
+                coordinator._kvcached_last_need = None
                 attempt = getattr(self, "_kvcached_allocation_attempt", None)
                 if attempt is None:
                     attempt = AllocationAttempt(coordinator)
@@ -3958,6 +4130,7 @@ class KVCacheManagerAllocateSlotsPatch(VersionAwarePatch, BasePatch):
             try:
                 result = original_allocate_slots(self, *args, **kwargs)
             except KVCachePoolExhausted as exhausted:
+                self._kvcached_pool_exhausted = True
                 if attempt is not None:
                     attempt.rollback()
                     if dense is not None:
