@@ -135,6 +135,7 @@ class CoordinationFixture(ContextTestCase):
             token_to_kv_pool_allocator: Any
             req_to_token_pool: Any
             capacity_check: Any
+            decode_allocate: Any = None
 
             def __init__(self, reqs, name="DECODE", capacity=True):
                 self.reqs = reqs
@@ -163,6 +164,8 @@ class CoordinationFixture(ContextTestCase):
             def prepare_for_decode(self):
                 if getattr(self, "prepare_error", False):
                     raise RuntimeError("simulated decode allocation failure")
+                if self.decode_allocate is not None:
+                    self.decode_allocate()
 
         class Adder:
             memory_budget: Any

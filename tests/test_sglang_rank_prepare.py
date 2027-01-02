@@ -196,3 +196,127 @@ def test_peer_decode_shortfall_releases_reservations_and_recovers(failing_rank):
 
 def test_decode_reservation_rollback_failure_stops_every_rank():
     decode_case(rollback_error=True)
+
+
+@pytest.mark.parametrize("helper", ["decode_alloc_lens", "decode_alloc_targets"])
+@pytest.mark.parametrize("scenario", [
+    "retry", "exhausted", "different_reserve", "changed_before_prepare", "rollback_error",
+])
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_mtp_window(monkeypatch, helper, scenario, tp_size):
+    mtp_case(monkeypatch, consensus.ThreadWorld(tp_size), tp_size, helper, scenario)
+
+
+def mtp_case(monkeypatch, world, tp_size, helper, scenario):
+    from importlib import import_module
+
+    from test_sglang_dsv4_native_backing import DecodeChild, DecodeComposite
+
+    case = consensus.CoordinationTests()
+    case.setUp()
+    try:
+        failing_rank = tp_size - 1
+        torch: Any = sys.modules["torch"]
+        torch.distributed.all_gather_object = world.gather
+        torch.tensor = lambda values, **_: Tensor(values)
+        torch.int64 = object()
+
+        def targets(reqs, *, page_size):
+            assert page_size == 4
+            starts = [r.kv.kv_allocated_len for r in reqs]
+            return starts, [8] * len(reqs), sum(8 - n for n in starts)
+
+        # The two SGLang releases expose the same bounds under different names.
+        sizing = NS(**{helper: targets})
+        monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache", NS(allocation_sizing=sizing))
+        config = import_module(consensus.package.__name__ + ".config")
+        monkeypatch.setattr(config, "dsv4_mtp_settings", lambda tp, pp: (1, 2))
+
+        def extend(child, last_loc, *, prefix_lens_cpu=None, seq_lens_cpu=None):
+            page = child.choices.pop(0)
+            child.live.add(page)
+            return Tensor(range(page * 4, page * 4 + 4))
+
+        def allocate(composite):
+            for child in (composite.full_attn_allocator, composite.swa_attn_allocator):
+                child.alloc_extend(last_loc=Tensor([]), prefix_lens_cpu=Tensor([4]), seq_lens_cpu=Tensor([8]))
+
+        monkeypatch.setattr(DecodeChild, "alloc_extend", extend)
+        monkeypatch.setattr(DecodeComposite, "alloc_extend", allocate)
+        owners = [decode_setup() for _ in range(tp_size)]
+        for _, backing in owners:
+            backing.manager.invalidate_physical_capacity = lambda: None
+        acquire = owners[failing_rank][1].acquire
+
+        def reject(pages):
+            if scenario in ("retry", "exhausted", "rollback_error") and 3 in pages:
+                if scenario == "retry":
+                    owners[failing_rank][1].acquire = acquire
+                return False
+            return acquire(pages)
+
+        owners[failing_rank][1].acquire = reject
+        if scenario == "rollback_error":
+            def fail_release(pages):
+                raise RuntimeError("MTP reservation rollback failed")
+
+            owners[0][1].release = fail_release
+
+        def worker(rank):
+            allocator, backing = owners[rank]
+            scheduler: Any = case.Scheduler(rank, 65536)
+            scheduler.tp_group = NS(world_size=tp_size, rank_in_group=rank, ranks=list(range(tp_size)))
+            scheduler.ps.tp_size = tp_size
+            scheduler.token_to_kv_pool_allocator = allocator
+            scheduler.spec_algorithm = NS(name="EAGLE", is_none=lambda: False)
+            req = consensus.Req("mtp", tokens=3, host=0)
+            req.kv.kv_allocated_len = 8 if scenario == "different_reserve" and rank == failing_rank else 4
+            batch = case.Batch([req])
+            batch.token_to_kv_pool_allocator = allocator
+
+            def check_capacity():
+                ok = allocator.check_decode_capacity(num_tokens=8 - req.kv.kv_allocated_len)
+                if scenario == "changed_before_prepare" and rank == failing_rank:
+                    req.kv.kv_committed_len += 1
+                return ok
+
+            batch.capacity_check = check_capacity
+            scheduler.get_new_batch_prefill = lambda running: None
+            scheduler._kvcached_coordinate_ranks = True
+
+            def decode_allocate():
+                # Both SGLang releases call alloc_extend during EAGLE preparation.
+                if req.kv.kv_allocated_len < 8:
+                    assert backing.live == {1, 3}
+                    allocator.alloc_extend()
+                    req.kv.kv_allocated_len = 8
+
+            batch.decode_allocate = decode_allocate
+            try:
+                plan = scheduler.get_next_batch_to_run(batch, None)
+                if scenario == "exhausted":
+                    assert plan.batch_to_run is None and batch.checks == 2
+                    return
+                assert scenario == "retry" and batch.checks == 2
+                assert plan.batch_to_run is batch and backing.live == {1, 3}
+                scheduler.run_batch(batch)
+                req.kv.kv_committed_len += 2
+                assert scheduler.get_next_batch_to_run(batch, None).batch_to_run is batch
+                assert backing.live == {1, 3}
+                assert len(backing.manager.claims) == (2 if rank == failing_rank else 3)
+            finally:
+                if scenario not in ("rollback_error", "retry"):
+                    assert backing.live == {1}
+
+        results = world.run(worker)
+        if scenario == "rollback_error":
+            for error in results:
+                assert isinstance(error, consensus.coord.RankConsensusError), results
+                assert "MTP reservation rollback failed" in str(error)
+            return
+        if scenario in ("different_reserve", "changed_before_prepare"):
+            assert all(isinstance(r, consensus.coord.RankConsensusError) for r in results), results
+        else:
+            assert results == [None] * tp_size, results
+    finally:
+        case.doCleanups()

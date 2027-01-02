@@ -422,3 +422,56 @@ def test_dsa_hooks_bind_mla_and_index_on_each_rank(runtime, monkeypatch, model_t
         assert all(call.kwargs["world_size"] == 2 for call in setup.call_args_list)
         assert create_mla.call_count == create_index.call_count == 2
         assert backing.manager.page_allocator.start_prealloc_thread.call_count == 2
+
+
+@pytest.mark.parametrize("tp,pp,version,override,managed", [
+    (2, 1, "1.0.0", {}, True),
+    (2, 1, "1.0.1", {}, True),
+    (2, 1, "0.5.20", {}, False),
+    (2, 1, "1.0.1rc1", {}, False),
+    (4, 1, "1.0.0", {}, True),
+    (4, 1, "1.0.1", {}, True),
+    (8, 1, "1.0.1", {}, True),
+    (2, 2, "1.0.1", {}, False),
+    (2, 1, "1.0.0", {"speculative_algorithm": "EAGLE3"}, False),
+    (2, 1, "1.0.1", {"speculative_eagle_topk": 2}, False),
+    (2, 1, "1.0.1", {"speculative_adaptive": True}, False),
+    (2, 1, "1.0.1", {"speculative_draft_model_path": "other"}, False),
+    (2, 1, "1.0.0", {"speculative_draft_model_revision": "other"}, False),
+])
+def test_dsv4_mtp_pool_selection(runtime, monkeypatch, tp, pp, version, override, managed):
+    from test_sglang_dsv4_kv_pool_patch import FakeTensor, _load_modules, _make_dsv4_module
+
+    from kvcached.integration.sglang.scheduler import rank_coordination
+    from kvcached.integration.version_utils import VersionManager
+
+    interfaces, patches, _ = _load_modules(monkeypatch)
+    monkeypatch.setattr(VersionManager.get_instance(), "detect_version", lambda _: version)
+    ctx = sys.modules["sglang.srt.runtime_context"]
+    monkeypatch.setattr(ctx, "get_model", lambda: NS(model_path="v4", revision="main"), raising=False)
+    runtime["parallel"].pp_size = pp
+    runtime["parallel"].tp_size = tp
+    runtime["parallel"].dp_size = 1
+    spec = runtime["spec"]
+    spec.speculative_algorithm = "EAGLE"
+    spec.speculative_eagle_topk = 1
+    spec.speculative_num_draft_tokens = 4
+    spec.speculative_num_steps = 3
+    spec.speculative_draft_model_path = "v4"
+    spec.speculative_draft_model_revision = "main"
+    spec.enable_multi_layer_eagle = spec.speculative_adaptive = False
+    vars(spec).update(override)
+    assert config.rank_coordination_fallback_reason()  # Other pool types stay native.
+    distributed = sys.modules["sglang.srt.distributed"]
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(distributed, "get_pipeline_model_parallel_world_size", lambda: pp)
+    monkeypatch.setattr(rank_coordination, "_PATCHED", True)
+    monkeypatch.setattr(interfaces, "init_kvcached", lambda **kwargs: None)
+    allocate = Mock(return_value=([FakeTensor(), FakeTensor()], []))
+    monkeypatch.setattr(interfaces, "alloc_dsv4_swa_cache", allocate)
+    monkeypatch.setattr(patches, "_new_tp_scoped_kvcached_allocator", lambda *a, **kw: object())
+    module = _make_dsv4_module()
+    assert patches.DeepSeekV4KVPoolPatch().inject_dsv4_swa_pool(module)
+    pool = module.DeepSeekV4TokenToKVPool()
+    assert (pool._kvcached_dsv4_native_reason is None) == managed
+    assert bool(getattr(pool.swa_kv_pool, "_kvcached_managed", False)) == allocate.called == managed

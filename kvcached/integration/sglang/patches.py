@@ -3968,7 +3968,7 @@ def _dsv4_native_backing_reason() -> Optional[str]:
 
     if not installed():
         return "rank coordination hooks are unavailable"
-    return rank_coordination_fallback_reason()
+    return rank_coordination_fallback_reason(dsv4_topology=(tp_size, pp_size))
 
 
 def _new_tp_scoped_kvcached_allocator(

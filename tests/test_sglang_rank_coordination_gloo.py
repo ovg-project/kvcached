@@ -122,7 +122,7 @@ def check_startup(rank, startup):
 
 def _exercise(rank):
     from test_sglang_rank_coordination import Req, coord, mode
-    from test_sglang_rank_prepare import decode_case, preparation_case
+    from test_sglang_rank_prepare import decode_case, mtp_case, preparation_case
 
     world = ProcessWorld(rank, dist.group.WORLD)
     startup = NS(ps=NS(tp_size=4, pp_size=1, tp_rank=rank, pp_rank=0), tp_cpu_group=dist.group.WORLD)
@@ -143,6 +143,9 @@ def _exercise(rank):
     for failed_rank in (0, 3):
         decode_case(world, failing_rank=failed_rank)
     decode_case(world, rollback_error=True)
+    for scenario in ("retry", "exhausted", "different_reserve", "changed_before_prepare", "rollback_error"):
+        with pytest.MonkeyPatch.context() as mp_ctx:
+            mtp_case(mp_ctx, world, 4, "decode_alloc_targets", scenario)
 
     runtime = coord.RankCoordinator(
         NS(

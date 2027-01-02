@@ -63,6 +63,21 @@ def _request_state(reqs):
             for req in reqs]
 
 
+def _mtp_window(batch, indices):
+    """Use the same page-rounded bounds as SGLang's EAGLE decode allocation."""
+    from sglang.srt.mem_cache import allocation_sizing
+
+    # SGLang 1.0.1 renamed the helper when ordinary decode began using it too.
+    targets = getattr(allocation_sizing, "decode_alloc_targets", None)
+    if targets is None:
+        targets = allocation_sizing.decode_alloc_lens
+    requests = [batch.reqs[i] for i in indices]
+    page_size = batch.token_to_kv_pool_allocator.page_size
+    allocated, ends, _ = targets(requests, page_size=page_size)
+    return [(str(req.rid), req.kv.kv_committed_len, start, end)
+            for req, start, end in zip(requests, allocated, ends, strict=True)]
+
+
 class RankCoordinator:
     def __init__(self, scheduler):
         self.scheduler = scheduler
@@ -117,8 +132,21 @@ class RankCoordinator:
         if bool(getattr(scheduler, "enable_dp_attention", False)):
             error = "rank coordination requires attention-DP disabled"
         spec = getattr(scheduler, "spec_algorithm", None)
-        if spec is not None and (not spec.is_none()):
-            error = "rank coordination requires non-speculative generation"
+        self.mtp = None
+        self.mtp_window = None
+        if spec is not None and not spec.is_none():
+            from .config import dsv4_mtp_settings
+            from .pipeline import managed_dsv4_allocator
+
+            try:
+                if (getattr(spec, "name", None) == "EAGLE" and managed_dsv4_allocator(scheduler) is not None
+                        and callable(getattr(scheduler.token_to_kv_pool_allocator,
+                                             "_kvcached_release_decode_reservation", None))):
+                    self.mtp = dsv4_mtp_settings(self.tp_size, self.pp_size)
+                if self.mtp is None:
+                    error = "rank coordination requires non-speculative generation or supported DeepSeek-V4 MTP"
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
         if any(
             (
                 getattr(scheduler, name, None)
@@ -139,8 +167,8 @@ class RankCoordinator:
             and (not set(cp.ranks) <= set(self.group.ranks))
         ):
             error = "instance TP consensus must contain every CP rank"
-        topology = self.exchange("init", (self.tp_size, self.pp_size, self.rank), error=error)
-        expected = [(self.tp_size, self.pp_size, rank) for rank in range(self.size)]
+        topology = self.exchange("init", (self.tp_size, self.pp_size, self.rank, self.mtp), error=error)
+        expected = [(self.tp_size, self.pp_size, rank, self.mtp) for rank in range(self.size)]
         if topology != expected:
             raise RankConsensusError(f"invalid TP/PP rank layout: {topology}")
         if self.rank == 0:
@@ -558,6 +586,8 @@ class RankCoordinator:
         if error is None:
             try:
                 signature = batch_signature(batch)
+                if self.mtp and signature and batch.forward_mode.is_decode():
+                    signature["allocated"] = [req.kv.kv_allocated_len for req in batch.reqs]
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         tp_only = self.pp_size > 1 and stage == "forward"
@@ -914,6 +944,7 @@ def patch_rank_coordination(scheduler_module) -> bool:
             return original_next(self, running_batch, last_batch)
         runtime.start(running_batch, last_batch)
         token = _ACTIVE.set(runtime)
+        selected = False
         try:
             try:
                 with runtime.capacity_context():
@@ -924,9 +955,22 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 runtime.selected(None, error=f"{type(exc).__name__}: {exc}")
                 raise
             runtime.selected(result.batch_to_run)
+            selected = True
             return result
         finally:
             _ACTIVE.reset(token)
+            if runtime.mtp:
+                # Native alloc_extend consumes the claimed pages. On an early
+                # exit only unused reservations are still held here.
+                runtime.mtp_window = None
+                try:
+                    self.token_to_kv_pool_allocator._kvcached_release_decode_reservation()
+                except Exception:
+                    if selected:
+                        raise
+                    # A failed rollback poisons the allocator. Keep the original
+                    # consensus error visible on this rank as well as its peers.
+                    LOG.exception("Failed to release MTP reservation during scheduler error handling")
             index = getattr(getattr(self, "token_to_kv_pool_allocator", None), "_pipeline_index", None)
             if index is not None:
                 index.release_pipeline_decode()
@@ -1439,22 +1483,23 @@ def patch_rank_coordination(scheduler_module) -> bool:
         previous = None
         recounted = False
         while True:
-            local, error = (False, None)
+            local, error, ids = False, None, None
             try:
+                indices = range(len(self.reqs)) if selected_indices is None else selected_indices
+                ids = _mtp_window(self, indices) if runtime.mtp else [str(self.reqs[i].rid) for i in indices]
                 local = original_check(self, selected_indices=selected_indices)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
-            indices = range(len(self.reqs)) if selected_indices is None else selected_indices
-            ids = [str(self.reqs[i].rid) for i in indices]
             states = runtime.exchange(
                 "decode_capacity", {"ids": ids, "can_run": bool(local),
                                     "retry_eviction": getattr(allocator, "_kvcached_decode_eviction_tokens", 0),
                                     "budget_miss": getattr(allocator, "_kvcached_decode_budget_miss", False) is True},
                 error=error
             )
-            if any((s["ids"] != states[0]["ids"] for s in states[1:])):
-                raise RankConsensusError(f"decode retraction membership differs: {states}")
-            accepted = all((s["can_run"] for s in states))
+            mismatch = any(s["ids"] != states[0]["ids"] for s in states[1:])
+            accepted = not mismatch and all(s["can_run"] for s in states)
+            if runtime.mtp:
+                runtime.mtp_window = ids if accepted else None
             if not accepted:
                 rollback_error = None
                 try:
@@ -1464,9 +1509,13 @@ def patch_rank_coordination(scheduler_module) -> bool:
                 except Exception as exc:
                     rollback_error = f"{type(exc).__name__}: {exc}"
                 runtime.exchange("decode_capacity.release", True, error=rollback_error)
+                if mismatch:
+                    raise RankConsensusError(f"decode retraction membership or MTP window differs: {states}")
             remaining = max(s.get("retry_eviction", 0) for s in states)
             retry_eviction = remaining and (previous is None or remaining < previous)
-            stale_budget = not recounted and any(s.get("budget_miss", False) for s in states)
+            # Give the same MTP batch one retry after every peer has returned its
+            # tentative pages. A persistent shortfall goes to native retraction.
+            stale_budget = not recounted and (runtime.mtp is not None or any(s.get("budget_miss") for s in states))
             if not accepted and (retry_eviction or stale_budget):
                 # Refresh once for a stale admission snapshot. Further passes
                 # require measurable progress evicting unlocked prefixes.
@@ -1552,7 +1601,17 @@ def patch_rank_coordination(scheduler_module) -> bool:
                     runtime.defer_prefill(name + ".allocation", states)
                     raise PrefillPrepareDeferred()
             else:
-                runtime.agree(name + ".enter", [str(r.rid) for r in self.reqs])
+                if runtime.mtp and name == "prepare_decode":
+                    error = None
+                    try:
+                        window = _mtp_window(self, range(len(self.reqs)))
+                        if window != runtime.mtp_window:
+                            error = "MTP window changed after decode admission"
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                    runtime.agree(name + ".enter", runtime.mtp_window, error=error)
+                else:
+                    runtime.agree(name + ".enter", [str(r.rid) for r in self.reqs])
             error, result = (None, None)
             try:
                 result = original(self, *args, **kwargs)
