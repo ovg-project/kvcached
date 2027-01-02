@@ -5117,7 +5117,9 @@ class SchedulerMemoryStatePatch(BasePatch):
         @functools.wraps(original)
         def _patched(owner, recv_req):
             result = original(owner, recv_req)
-            result.internal_state["offload_tags"] = sorted(owner.weight_updater.offload_tags)
+            # Before 0.5.13 the tags live on the scheduler itself.
+            tags = getattr(owner, "weight_updater", owner).offload_tags
+            result.internal_state["offload_tags"] = sorted(tags)
             return result
 
         self._mark_as_patched(_patched)

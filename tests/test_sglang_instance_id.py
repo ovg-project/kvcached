@@ -15,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from test_controller_errors import _frontend, _post, frontend_module
 
 from kvcached.integration.sglang.instance_id import INSTANCE_HEADER, _route_path, patch_http_server
+from kvcached.integration.sglang.patches import SchedulerMemoryStatePatch
 
 
 @pytest.mark.parametrize("root,path,expected", [
@@ -738,3 +739,21 @@ async def test_slow_state_probe_is_not_cancelled_and_a_later_call_works():
     finally:
         release.set()
         first.cancel()
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["sglang-0.5.12", "sglang-0.5.13"])
+def test_internal_state_reports_offload_tags(nested):
+    class Scheduler:
+        def __init__(self):
+            tags = {"weights", "kv_cache"}
+            if nested:
+                self.weight_updater = SimpleNamespace(offload_tags=tags)
+            else:
+                self.offload_tags = tags
+
+        def get_internal_state(self, recv_req):
+            return SimpleNamespace(internal_state={"load": 1})
+
+    assert SchedulerMemoryStatePatch().apply(SimpleNamespace(Scheduler=Scheduler))
+    state = Scheduler().get_internal_state(None).internal_state
+    assert state == {"load": 1, "offload_tags": ["kv_cache", "weights"]}
