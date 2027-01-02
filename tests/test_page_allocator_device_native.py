@@ -135,6 +135,108 @@ def test_ordinary_alloc_waiting_for_trimmed_page(tmp_path):
                    env=env, check=True, timeout=30)
 
 
+def test_hip_background_map_triton_pointer_access(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() or not torch.version.hip or torch.cuda.device_count() < 2:
+        pytest.skip("two visible ROCm HIP devices and Triton required")
+    script = tmp_path / "hip_bg_triton.py"
+    script.write_text(_HIP_BG_TRITON, encoding="utf-8")
+    env = dict(os.environ, ENABLE_KVCACHED="false", KVCACHED_AUTOPATCH="0",
+               KVCACHED_MIN_RESERVED_PAGES="1", KVCACHED_MAX_RESERVED_PAGES="1",
+               KVCACHED_PHYSICAL_GROWTH_LOCK_DIR=str(tmp_path))
+    result = subprocess.run([sys.executable, str(script), str(tmp_path / "pool")],
+                            env=env, capture_output=True, text=True, check=False, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+_HIP_BG_TRITON = r'''
+import sys
+import threading
+import time
+import torch
+import triton
+import triton.language as tl
+from kvcached import vmm_ops as native
+
+
+@triton.jit
+def _add_one_kernel(ptr):
+    val = tl.load(ptr)
+    tl.store(ptr, val + 1.0)
+
+
+ipc = sys.argv[1]
+page = 2 * 1024**2
+dev_idx = torch.cuda.device_count() - 1
+device = f"cuda:{dev_idx}"
+torch.cuda.set_device(dev_idx)
+native.init_kvcached(device, page, True, ipc)
+pool = None
+tensors = []
+extra_tensors = []
+try:
+    # Switch the caller thread to device 0 after init_kvcached and verify that
+    # primary and lazy secondary group creation preserve the caller's device.
+    torch.cuda.set_device(0)
+    tensors = native.create_kv_tensors(
+        4 * page, 2, device, 2, 2, 0, False, page, True
+    )
+    assert torch.cuda.current_device() == 0
+    assert tensors[0].device == torch.device(device)
+    extra_tensors = native.create_kv_tensors(
+        2 * page, 2, device, 1, 2, 1, False, page, True
+    )
+    assert torch.cuda.current_device() == 0
+    assert extra_tensors[0].device == torch.device(device)
+    torch.cuda.set_device(dev_idx)
+    # Map page 0 from a fresh thread whose default HIP device is 0, and verify
+    # PageAllocator's C++ prealloc worker on page 1 as well.
+    bg_dev = []
+
+    def bg_map():
+        before = torch.cuda.current_device()
+        ok = native.map_to_kv_tensors([0], 0)
+        after = torch.cuda.current_device()
+        bg_dev.append((ok, before, after))
+
+    th = threading.Thread(target=bg_map)
+    th.start()
+    th.join(timeout=10)
+    assert not th.is_alive() and bg_dev == [(True, 0, 0)], bg_dev
+
+    pool = native.PageAllocator(
+        2, 2 * page, page, contiguous_layout=False,
+        enable_page_prealloc=True, num_kv_buffers=2, group_id=0, ipc_name=ipc,
+    )
+    pool.start_prealloc_thread()
+    deadline = time.monotonic() + 5
+    while pool.get_num_reserved_pages() < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert pool.get_num_reserved_pages() >= 1
+
+    view = tensors[0].view(torch.float32)
+    view[:16].fill_(41.0)
+    _add_one_kernel[(1,)](view)
+    page1_ele = page // 4
+    view[page1_ele:page1_ele + 16].fill_(99.0)
+    _add_one_kernel[(1,)](view[page1_ele:])
+    torch.cuda.synchronize(dev_idx)
+    assert view[0].item() == 42.0
+    assert view[page1_ele].item() == 100.0
+finally:
+    if pool is not None:
+        pool.stop_prealloc_thread()
+        pool.trim()
+        pool.release_shared_segment()
+        pool = None
+    torch.cuda.synchronize(dev_idx)
+    tensors.clear()
+    extra_tensors.clear()
+    native.shutdown_kvcached()
+'''
+
+
 _TRIM_WAITER = r'''
 import sys
 from concurrent.futures import ThreadPoolExecutor, TimeoutError

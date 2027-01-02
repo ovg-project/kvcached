@@ -101,7 +101,7 @@ _restore_replica: Optional[Callable[[], None]] = None
 # reported record cannot drift apart. SUPPORTED_KV_LAYOUTS is enforced for
 # MHA/GQA only; the MLA path ignores the layout argument.
 SUPPORTED_ATTENTION_TYPES = ("MHA", "GQA", "MLA")
-SUPPORTED_KV_LAYOUTS = ("NHD",)
+SUPPORTED_KV_LAYOUTS = ("NHD", "HND", "VECTORIZED_5D")
 
 
 def per_layer_layout_available() -> bool:
@@ -371,6 +371,35 @@ def alloc_kv_cache(
     # SGLang named it "page" to be consistent with PagedAttention. But we call
     # it "block" to distinguish a KV cache block and a physical memory page.
     block_size = page_size
+    dense_per_layer = per_layer or not _contiguous_layout
+    vector_x = 0
+    if not is_mla and kv_layout != "NHD":
+        if len(kvcache_shape) != 3:
+            raise ValueError(
+                f"KV layout {kv_layout} expects a 3D (num_tokens, head_num, head_dim) "
+                f"kvcache_shape, got {kvcache_shape}"
+            )
+        if block_size <= 0 or requested_num_tokens % block_size != 0:
+            raise ValueError(
+                f"KV layout {kv_layout} requires num_tokens ({requested_num_tokens}) "
+                f"divisible by page_size ({block_size})"
+            )
+        if not dense_per_layer:
+            raise ValueError(
+                f"KV layout {kv_layout} requires per_layer=True or "
+                "KVCACHED_CONTIGUOUS_LAYOUT=false"
+            )
+        if kv_layout == "VECTORIZED_5D":
+            if dtype.itemsize <= 0 or 16 % dtype.itemsize != 0:
+                raise ValueError(
+                    f"KV layout VECTORIZED_5D does not support dtype {dtype}"
+                )
+            vector_x = 16 // dtype.itemsize
+            if block_size % vector_x != 0 or kvcache_shape[2] % vector_x != 0:
+                raise ValueError(
+                    f"KV layout VECTORIZED_5D requires page_size ({block_size}) and "
+                    f"head_dim ({kvcache_shape[2]}) divisible by {vector_x}"
+                )
     block_mem_size = block_size * math.prod(kvcache_shape[1:]) * dtype.itemsize
     physical_page_size = get_page_size_for_block(block_mem_size, PAGE_SIZE)
 
@@ -429,25 +458,45 @@ def alloc_kv_cache(
 
     k_tensors, v_tensors = [], []
 
-    if per_layer or not _contiguous_layout:
+    if dense_per_layer:
         # In the per-layer FTensors, K occupies [0, v_offset) and V
         # occupies [v_offset, 2*v_offset) where v_offset equals
-        # gpu_mem_bytes_per_layer_k_or_v.  A plain contiguous view would
-        # place V at num_blocks_per_layer * block_mem_size, which differs
-        # from v_offset when block_mem_size does not evenly divide
-        # gpu_mem_bytes_per_layer_k_or_v.  Use as_strided so the K/V
-        # dimension stride matches the real V offset.
+        # gpu_mem_bytes_per_layer_k_or_v. Slice K from 0 and V from
+        # v_offset_eles so each plane stays dense while respecting the real
+        # V offset and any layout-specific K/V shape difference.
+        if kv_layout == "HND":
+            k_shape: Tuple[int, ...] = (
+                num_blocks_per_layer,
+                kvcache_shape[1],
+                block_size,
+                kvcache_shape[2],
+            )
+            v_shape: Tuple[int, ...] = k_shape
+        elif kv_layout == "VECTORIZED_5D":
+            k_shape = (
+                num_blocks_per_layer,
+                kvcache_shape[1],
+                kvcache_shape[2] // vector_x,
+                block_size,
+                vector_x,
+            )
+            v_shape = (
+                num_blocks_per_layer,
+                kvcache_shape[1],
+                block_size // vector_x,
+                kvcache_shape[2],
+                vector_x,
+            )
+        else:
+            k_shape = tuple(actual_kvcache_shape)
+            v_shape = k_shape
         v_offset_eles = gpu_mem_bytes_per_layer_k_or_v // dtype.itemsize
-        kv_shape = [num_k_or_v] + list(actual_kvcache_shape)
-        strides = [0] * len(kv_shape)
-        strides[-1] = 1
-        for i in range(len(kv_shape) - 2, 0, -1):
-            strides[i] = strides[i + 1] * kv_shape[i + 1]
-        strides[0] = v_offset_eles
+        k_eles = math.prod(k_shape)
+        v_eles = math.prod(v_shape)
         for t in raw_kv_tensors:
-            kv = torch.as_strided(t.view(dtype=dtype), kv_shape, strides)
-            k_tensors.append(kv[0])
-            v_tensors.append(kv[1])
+            flat = t.view(dtype=dtype)
+            k_tensors.append(flat[:k_eles].view(k_shape))
+            v_tensors.append(flat[v_offset_eles : v_offset_eles + v_eles].view(v_shape))
     else:
         contiguous_shape = (num_tokens, num_layers, num_k_or_v, *actual_kvcache_shape[1:])
         num_eles = math.prod(contiguous_shape)

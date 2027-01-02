@@ -93,12 +93,16 @@ def _make_elastic_env(monkeypatch, interleaved):
         calls["alloc_kv_cache"] = kwargs
         shape = tuple(kwargs["kvcache_shape"])
         num_layers = kwargs["num_layers"]
+        kv_layout = kwargs.get("kv_layout", "NHD")
+        page_size = kwargs.get("page_size", 1)
+        per_layer = bool(kwargs.get("per_layer", False))
+        use_interleaved = interleaved and not per_layer
 
-        def make_buffer():
-            return torch.zeros(shape, dtype=kwargs["dtype"])
+        def make_buffer(buf_shape=shape):
+            return torch.zeros(buf_shape, dtype=kwargs["dtype"])
 
         if kwargs["attention_type"] == "MLA":
-            if interleaved:
+            if use_interleaved:
                 # interfaces.py contiguous layout for MLA: one
                 # (tokens, layers, *rest) buffer, per-layer views.
                 big = torch.zeros((shape[0], num_layers) + shape[1:],
@@ -108,7 +112,23 @@ def _make_elastic_env(monkeypatch, interleaved):
                 calls["mla_buffers"] = [
                     make_buffer() for _ in range(num_layers)]
             return calls["mla_buffers"]
-        if interleaved:
+        if kv_layout == "HND":
+            assert not use_interleaved
+            # Return extra backing blocks to verify _create_buffers_elastic slices to rows.
+            blocks = shape[0] // page_size + 4
+            k_shape: tuple[int, ...] = (blocks, shape[1], page_size, shape[2])
+            v_shape: tuple[int, ...] = k_shape
+            k_buffers = [make_buffer(k_shape) for _ in range(num_layers)]
+            v_buffers = [make_buffer(v_shape) for _ in range(num_layers)]
+        elif kv_layout == "VECTORIZED_5D":
+            assert not use_interleaved
+            x = 16 // kwargs["dtype"].itemsize
+            blocks = shape[0] // page_size + 4
+            k_shape = (blocks, shape[1], shape[2] // x, page_size, x)
+            v_shape = (blocks, shape[1], page_size // x, shape[2], x)
+            k_buffers = [make_buffer(k_shape) for _ in range(num_layers)]
+            v_buffers = [make_buffer(v_shape) for _ in range(num_layers)]
+        elif use_interleaved:
             # Mirror the interfaces.py contiguous layout: one
             # (tokens, layers, 2, *rest) buffer, per-layer K/V views
             # strided across tokens.
@@ -526,12 +546,248 @@ def test_seam_layout_pins_quant_adjacent_attributes(elastic_env):
     assert pool.dq_v_buffer is None
 
 
-@pytest.mark.parametrize("layout", ["hnd", "vectorized_5d"])
-def test_seam_layout_rejects_non_nhd_layouts(elastic_env, layout):
+@pytest.mark.parametrize("layout,dtype,head_dim,expected_k,expected_v", [
+    ("hnd", torch.float16, 8, (3, 2, 16, 8), (3, 2, 16, 8)),
+    ("vectorized_5d", torch.float16, 8, (3, 2, 1, 16, 8), (3, 2, 2, 8, 8)),
+    ("vectorized_5d", torch.float8_e4m3fn, 32, (3, 2, 2, 16, 16), (3, 2, 1, 32, 16)),
+])
+def test_seam_layout_supports_hnd_and_vectorized_5d(
+    interleaved_elastic_env, layout, dtype, head_dim, expected_k, expected_v
+):
     module = _inject_mha(SeamMHATokenToKVPool)
 
-    with pytest.raises(NotImplementedError, match="NHD"):
-        _make_mha_pool(module, kv_cache_layout=layout)
+    # Even when KVCACHED_CONTIGUOUS_LAYOUT is active, paged block-outermost
+    # layouts switch their group to per-layer dense buffers and slice dim 0
+    # to (size + page_size) // page_size (= 3 pages for size=32, page_size=16).
+    pool = module.ElasticMHATokenToKVPool(
+        32, 16, dtype, 2, head_dim, 2, "cpu", False, kv_cache_layout=layout
+    )
+
+    assert interleaved_elastic_env["alloc_kv_cache"]["kv_layout"] == layout.upper()
+    assert interleaved_elastic_env["alloc_kv_cache"]["per_layer"] is True
+    assert interleaved_elastic_env["get_kv_cache_manager"][1]["per_layer"] is True
+    assert [tuple(t.shape) for t in pool.k_buffer] == [expected_k, expected_k]
+    assert [tuple(t.shape) for t in pool.v_buffer] == [expected_v, expected_v]
+    assert all(t.is_contiguous() for t in (*pool.k_buffer, *pool.v_buffer))
+
+
+@pytest.mark.parametrize("layout", ["hnd", "vectorized_5d"])
+def test_seam_layout_moves_kv_for_hnd_and_vectorized_5d(elastic_env, layout):
+    module = _inject_mha(SeamMHATokenToKVPool)
+    size, page_size, heads, head_dim, layers = 32, 16, 2, 16, 2
+    pool = module.ElasticMHATokenToKVPool(
+        size,
+        page_size,
+        torch.float16,
+        heads,
+        head_dim,
+        layers,
+        "cpu",
+        False,
+        kv_cache_layout=layout,
+        enable_kv_cache_copy=True,
+    )
+    assert pool._kv_copy_config is None
+    assert pool.native_warmup_calls == 0
+
+    total_slots = size + page_size
+    x = 16 // torch.float16.itemsize
+    k_linear = [
+        torch.arange(
+            total_slots * heads * head_dim, dtype=torch.float16
+        ).reshape(total_slots, heads, head_dim)
+        + layer * 100
+        for layer in range(layers)
+    ]
+    v_linear = [
+        torch.arange(
+            total_slots * heads * head_dim, dtype=torch.float16
+        ).reshape(total_slots, heads, head_dim)
+        + layer * 200
+        + 50
+        for layer in range(layers)
+    ]
+    for layer in range(layers):
+        for slot in range(total_slots):
+            p, off = divmod(slot, page_size)
+            if layout == "hnd":
+                pool.k_buffer[layer][p, :, off, :] = k_linear[layer][slot]
+                pool.v_buffer[layer][p, :, off, :] = v_linear[layer][slot]
+            else:
+                pool.k_buffer[layer][p, :, :, off, :] = k_linear[layer][slot].view(
+                    heads, head_dim // x, x
+                )
+                pool.v_buffer[layer][p, :, off // x, :, off % x] = v_linear[layer][slot]
+
+    src = torch.tensor([3, 19, 35], dtype=torch.int64)
+    tgt = torch.tensor([19, 41, 2], dtype=torch.int64)
+    for layer in range(layers):
+        k_linear[layer][tgt] = k_linear[layer][src]
+        v_linear[layer][tgt] = v_linear[layer][src]
+
+    pool.move_kv_cache(tgt, src)
+
+    for layer in range(layers):
+        for slot in range(total_slots):
+            p, off = divmod(slot, page_size)
+            if layout == "hnd":
+                got_k = pool.k_buffer[layer][p, :, off, :]
+                got_v = pool.v_buffer[layer][p, :, off, :]
+            else:
+                got_k = pool.k_buffer[layer][p, :, :, off, :].reshape(heads, head_dim)
+                got_v = pool.v_buffer[layer][p, :, off // x, :, off % x]
+            torch.testing.assert_close(got_k, k_linear[layer][slot])
+            torch.testing.assert_close(got_v, v_linear[layer][slot])
+
+    with pytest.raises(ValueError, match="move_kv_cache src_loc"):
+        pool.move_kv_cache(tgt[:1], torch.tensor([-1]))
+
+
+def test_seam_layout_rejects_unknown_or_misaligned_layouts(elastic_env):
+    from kvcached.utils import KVCachedConfigError
+
+    module = _inject_mha(SeamMHATokenToKVPool)
+
+    with pytest.raises(NotImplementedError, match="vectorized_5d"):
+        _make_mha_pool(module, kv_cache_layout="unknown_4d")
+
+    # vectorized_5d with fp16 needs X = 8, so page_size=4 / head_dim=4 is invalid.
+    with pytest.raises(KVCachedConfigError, match="divisible by 8"):
+        _make_mha_pool(module, kv_cache_layout="vectorized_5d")
+
+    # Unaligned total slots (size=10, page_size=8 -> 18 % 8 != 0).
+    with pytest.raises(KVCachedConfigError, match="divisible by page_size"):
+        module.ElasticMHATokenToKVPool(
+            10, 8, torch.float16, 2, 16, 2, "cpu", False, kv_cache_layout="hnd"
+        )
+
+
+def test_interfaces_alloc_kv_cache_hnd_and_vectorized_5d_shapes_and_offsets(
+    monkeypatch,
+):
+    import importlib
+    from unittest import mock
+
+    monkeypatch.setitem(sys.modules, "kvcached.vmm_ops", mock.MagicMock())
+    monkeypatch.setitem(sys.modules, "posix_ipc", mock.MagicMock())
+    monkeypatch.delitem(sys.modules, "kvcached.integration.sglang.interfaces", raising=False)
+    kvi = importlib.import_module("kvcached.integration.sglang.interfaces")
+
+    page_bytes = 2 * 1024 * 1024
+    # Simulate 16 MiB total GPU memory across 2 layers and K+V (= 4 MiB per layer K or V).
+    monkeypatch.setattr(kvi, "_kvcached_initialized", True)
+    monkeypatch.setattr(kvi, "_contiguous_layout", True)
+    monkeypatch.setattr(kvi, "PAGE_SIZE", page_bytes)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: types.SimpleNamespace(total_memory=16 * 1024 * 1024),
+    )
+    monkeypatch.setattr(kvi, "resolve_gpu_device_index", lambda _dev: 0)
+    monkeypatch.setattr(
+        kvi,
+        "create_kv_tensors",
+        lambda size_bytes, _itemsize, _dev, num_layers, **_kw: [
+            torch.zeros(size_bytes, dtype=torch.uint8) for _ in range(num_layers)
+        ],
+    )
+
+    # Without per_layer=True under _contiguous_layout=True, HND and VECTORIZED_5D reject.
+    with pytest.raises(ValueError, match="per_layer=True"):
+        kvi.alloc_kv_cache(
+            (64, 4, 16), torch.float16, "cuda:0", 2, page_size=16, kv_layout="HND"
+        )
+
+    # 4 MiB per plane / (16 * 4 * 16 * 2 = 2048 B/block) = 2048 blocks.
+    k_hnd, v_hnd = cast_kv = kvi.alloc_kv_cache(
+        (64, 4, 16),
+        torch.float16,
+        "cuda:0",
+        2,
+        page_size=16,
+        kv_layout="HND",
+        per_layer=True,
+    )
+    assert isinstance(cast_kv, tuple)
+    assert [tuple(t.shape) for t in k_hnd] == [(2048, 4, 16, 16)] * 2
+    assert [tuple(t.shape) for t in v_hnd] == [(2048, 4, 16, 16)] * 2
+    assert all(t.is_contiguous() for t in (*k_hnd, *v_hnd))
+    assert k_hnd[0].storage_offset() == 0
+    assert v_hnd[0].storage_offset() == (4 * 1024 * 1024) // 2
+
+    # Asymmetric head_dim (32) vs page_size (16) with fp16 (X=8):
+    # 4 MiB per plane / (16 * 4 * 32 * 2 = 4096 B/block) = 1024 blocks.
+    k_5d, v_5d = kvi.alloc_kv_cache(
+        (64, 4, 32),
+        torch.float16,
+        "cuda:0",
+        2,
+        page_size=16,
+        kv_layout="VECTORIZED_5D",
+        per_layer=True,
+    )
+    assert isinstance(k_5d, list) and isinstance(v_5d, list)
+    assert [tuple(t.shape) for t in k_5d] == [(1024, 4, 4, 16, 8)] * 2
+    assert [tuple(t.shape) for t in v_5d] == [(1024, 4, 2, 32, 8)] * 2
+    assert all(t.is_contiguous() for t in (*k_5d, *v_5d))
+    assert v_5d[0].storage_offset() == (4 * 1024 * 1024) // 2
+
+    # 1-byte FP8 storage (X = 16 // 1 = 16, page_size=16, head_dim=32):
+    # 4 MiB per plane / (16 * 4 * 32 * 1 = 2048 B/block) = 2048 blocks.
+    k_fp8, v_fp8 = kvi.alloc_kv_cache(
+        (64, 4, 32),
+        torch.float8_e4m3fn,
+        "cuda:0",
+        2,
+        page_size=16,
+        kv_layout="VECTORIZED_5D",
+        per_layer=True,
+    )
+    assert [tuple(t.shape) for t in k_fp8] == [(2048, 4, 2, 16, 16)] * 2
+    assert [tuple(t.shape) for t in v_fp8] == [(2048, 4, 1, 32, 16)] * 2
+    assert all(t.is_contiguous() for t in (*k_fp8, *v_fp8))
+    assert v_fp8[0].storage_offset() == 4 * 1024 * 1024
+
+
+def test_rank_groups_tolerates_uninitialized_sglang_1x_getters(monkeypatch):
+    from kvcached.integration.sglang import rank_groups
+
+    def raise_runtime():
+        raise RuntimeError("ParallelContext not published yet")
+
+    def raise_value():
+        raise ValueError("parallel group not initialized")
+
+    fake_ctx = types.SimpleNamespace(get_parallel=raise_runtime)
+    fake_ps = types.SimpleNamespace(
+        get_attn_tp_group=raise_runtime,
+        get_attn_cp_group=raise_value,
+        get_pipeline_model_parallel_world_size=raise_value,
+        get_pp_group=raise_runtime,
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", fake_ctx)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.distributed.parallel_state", fake_ps
+    )
+
+    token = rank_groups.pool_runner.set(
+        types.SimpleNamespace(
+            ps=None,
+            dp_rank=3,
+            server_args=types.SimpleNamespace(
+                dp_size=4, enable_dp_attention=False
+            ),
+        )
+    )
+    try:
+        assert rank_groups.independent_replica() == 3
+    finally:
+        rank_groups.pool_runner.reset(token)
+
+    assert rank_groups.queue_cpu_groups() == []
+    assert rank_groups.pipeline_stages() == 1
+    assert rank_groups.pp_cpu_group() is None
 
 
 def test_seam_layout_rejects_quantized_recipes(elastic_env):
