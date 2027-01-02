@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import aiohttp
 from sleep_manager import SleepManager
 from traffic_monitor import TrafficMonitor
+from utils import run_to_completion
 
 from kvcached.utils import get_kvcached_logger
 
@@ -278,8 +279,11 @@ class LLMRouter:
                 logger.info(
                     f"Model {model_name} is sleeping, attempting to wake up for request"
                 )
-                wakeup_success = await self.sleep_manager.handle_model_wakeup_on_request(
-                    model_name)
+                # Other requests need the wake too, and an SGLang wake cut off
+                # halfway starts over, so it outlives this client.
+                wakeup_success = await run_to_completion(
+                    self.sleep_manager.handle_model_wakeup_on_request(
+                        model_name))
         except asyncio.CancelledError:
             self.traffic_monitor.record_request_end(
                 request_stats, success=False, error_message="Request cancelled")
