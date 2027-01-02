@@ -22,10 +22,15 @@
 
 namespace kvcached {
 namespace {
-constexpr uint64_t kMagic = 0x4b56425544473134ULL;
+// Older writers treat every nonzero ready state as elastic and could lower a
+// fixed pool's grant ceiling. Keep a single protocol per live GPU epoch.
+constexpr uint64_t kMagic = 0x4b56425544473135ULL;
 constexpr uint64_t kSampleIntervalNs = 1000000000ULL;
 constexpr size_t kInstances = 128;
 constexpr size_t kPools = 1024;
+// Control registration has three states: unready, elastic, and fixed.
+// A fixed pool cannot reduce its native ID range even temporarily.
+constexpr uint64_t kReadyFixed = 2;
 constexpr size_t kName = 192;
 constexpr off_t kPoolLeaseStart = 3;
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr),
@@ -1145,13 +1150,19 @@ void GpuBudget::configure_control_pool(size_t slot, uint64_t capacity,
   pool.can_shrink = can_shrink;
 }
 
-void GpuBudget::ready_control_pool(size_t slot) {
+void GpuBudget::ready_control_pool(size_t slot, bool fixed_capacity) {
   Locked lock(*this);
   (void)snapshot_locked(slot);
   auto &pool = shared_->pools[slot];
   if (!pool.page_bundle)
     throw std::runtime_error("KV control pool has no geometry");
-  pool.ready = 1;
+  if (fixed_capacity &&
+      (pool.can_shrink ||
+       shared_->instances[pool.instance].limit < pool.capacity))
+    throw std::runtime_error("incompatible fixed-capacity KV pool");
+  if (pool.ready && (pool.ready == kReadyFixed) != fixed_capacity)
+    throw std::runtime_error("KV control capabilities are already frozen");
+  pool.ready = fixed_capacity ? kReadyFixed : 1;
 }
 
 InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
@@ -1219,6 +1230,7 @@ InstanceControl GpuBudget::control_state_locked(size_t instance, size_t slot,
       state.page_bundle_bytes = pool.page_bundle;
       state.minimum_bytes = pool.minimum;
       state.can_shrink = pool.can_shrink;
+      state.fixed_capacity = pool.ready == kReadyFixed;
       state.ready = pool.ready;
     }
     if (pool.failed && pool.failed_revision == entry.limit_revision) {
@@ -1294,17 +1306,23 @@ GpuBudget::publish_control_locked(size_t instance, const ControlUpdate &update,
   if (!revision && entry.has_revision && entry.revision == UINT64_MAX)
     return rejected("revision_exhausted");
   uint64_t capacity = 0, participants = 0;
+  bool fixed_capacity = false;
   for (const auto &pool : shared_->pools) {
     if (!pool.owner || pool.instance != instance)
       continue;
     if (!pool.ready || !pool.page_bundle)
       return rejected("not_ready");
+    fixed_capacity |= pool.ready == kReadyFixed;
     capacity = add(capacity, pool.capacity);
     ++participants;
   }
   if (!participants || !capacity ||
       (entry.participants && participants != entry.participants))
     return rejected("unavailable");
+  // Reject before changing any pool target, limit or revision. Merely
+  // deferring shrink would still cap physical grants for valid native IDs.
+  if (fixed_capacity && bytes < capacity)
+    return rejected("unsupported");
   // Only max gives the engines something to execute. Policy writes preserve
   // the executing revision, including reports arriving after this write.
   const bool retarget = update.limit_bytes || !entry.participants;
@@ -1535,7 +1553,7 @@ bool GpuBudget::set_control_can_shrink(size_t slot, bool can_shrink) {
   Locked lock(*this);
   (void)snapshot_locked(slot);
   auto &pool = shared_->pools[slot];
-  if (!pool.ready)
+  if (!pool.ready || (pool.ready == kReadyFixed && can_shrink))
     return false;
   pool.can_shrink = can_shrink;
   return true;

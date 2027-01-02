@@ -33,6 +33,7 @@ from kvcached.integration.version_utils import (
     VersionRange,
     version_range,
 )
+from kvcached.integration.vllm import offload_pins
 from kvcached.prefix_cache_retention import (
     _apply_prefix_cache_retention_update,
     _read_prefix_cache_retention_update,
@@ -1347,6 +1348,8 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
     target_module = "vllm.v1.engine.core"
     target_class = "EngineCore"
     patch_name = "engine_core"
+    offload_hooks = offload_pins
+    publish_idle_stats: Callable[[Any], None] | None = None
 
     def apply(self, engine_mod: types.ModuleType) -> bool:
         # Initialize version info
@@ -1371,6 +1374,8 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
 
         original_init = EngineCore.__init__
         detected_version = self.detected_version
+        offload = self.offload_hooks
+        publish_idle_stats = self.publish_idle_stats
         # With the unified planner every rank, including the scheduler,
         # receives the maximum stage stride for native CPU offload sizing.
         if not hasattr(engine_mod, "plan_kv_cache"):
@@ -1525,9 +1530,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                 # Before 0.29 OffloadingConnector allocates cross-layer KV
                 # tensors outside kvcached's VMM path (issue #267); from 0.29
                 # its copies need the pins installed below. Reject the rest.
-                from kvcached.integration.vllm.offload_pins import check_offloading_config
-
-                check_offloading_config(vllm_config, detected_version)
+                offload.check_offloading_config(vllm_config, detected_version)
                 # Reject a partial integration before either allocator or the
                 # native executor starts. vLLM can select V1 automatically.
                 if detected_version and VersionRange(">=0.29.0").contains(detected_version):
@@ -1606,9 +1609,7 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                         manager.defer_physical_release = primary.defer_physical_release
                         if hasattr(primary, "physical_release_barrier"):
                             manager.physical_release_barrier = primary.physical_release_barrier
-                from kvcached.integration.vllm.offload_pins import install_offload_copy_pins
-
-                install_offload_copy_pins(self, primary)
+                offload.install_offload_copy_pins(self, primary)
                 self._kvcached_start_limit_watch()
             return result
 
@@ -1712,6 +1713,11 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
                             patch_logger.warning(
                                 "Could not post KV reclaimable levels: %s", error)
                 _publish_kv_cache_events_if_idle(engine_core)
+                if publish_idle_stats is not None:
+                    try:
+                        publish_idle_stats(engine_core)
+                    except Exception:
+                        patch_logger.warning("Could not publish idle pool metrics", exc_info=True)
 
             stop = threading.Event()
 

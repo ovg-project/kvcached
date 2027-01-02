@@ -576,8 +576,8 @@ def _start_worker_listener_thread(
                                                       msg.get("expected_participants", 0),
                                                       msg.get("startup_pages", 0),
                                                       msg.get("reserve_null", False),
-                                                      **({"minimum_pages": msg["minimum_pages"]}
-                                                         if msg.get("minimum_pages") else {}))
+                                                      **{key: msg[key] for key in ("minimum_pages", "fixed_capacity")
+                                                         if msg.get(key)})
                     send_msg(conn, {"status": "success", "control": state})
                 elif msg["cmd"] == "ack_instance_control":
                     from kvcached import _C  # type: ignore[attr-defined]
@@ -956,7 +956,7 @@ def broadcast_kv_tensors_created(tp_size: int, pp_rank: int = 0, group_id: int =
 
 async def _control_workers(tp_size: int, pp_rank: int, group_id: int,
                            configure=None, acknowledgements=None, expected_participants=0, startup_pages=0, reserve_null=False,
-                           minimum_pages=0):
+                           minimum_pages=0, fixed_capacity=False):
     targets = [(stage, rank) for stage in _target_pp_ranks(pp_rank)
                for rank in range(tp_size)]
     messages = []
@@ -966,6 +966,8 @@ async def _control_workers(tp_size: int, pp_rank: int, group_id: int,
                              "configure": configure, "expected_participants": expected_participants,
                              "startup_pages": startup_pages, "reserve_null": reserve_null,
                              "minimum_pages": minimum_pages})
+            if fixed_capacity:
+                messages[-1]["fixed_capacity"] = True
         else:
             messages.append({"cmd": "ack_instance_control", "group_id": group_id,
                              "generation": acknowledgements[(stage, rank)][0],
@@ -989,7 +991,7 @@ async def _control_workers(tp_size: int, pp_rank: int, group_id: int,
 
 def control_workers(tp_size: int, pp_rank: int, group_id: int,
                     configure=None, acknowledgements=None, expected_participants=0, startup_pages=0, reserve_null=False,
-                    minimum_pages=0):
+                    minimum_pages=0, fixed_capacity=False):
     return asyncio.run(_control_workers(tp_size, pp_rank, group_id,
                                        configure, acknowledgements, expected_participants, startup_pages, reserve_null,
-                                       minimum_pages))
+                                       minimum_pages, fixed_capacity))

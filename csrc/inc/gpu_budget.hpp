@@ -36,6 +36,7 @@ struct InstanceControl {
   uint64_t page_bundle_bytes = 0;
   uint64_t minimum_bytes = 0;
   bool can_shrink = false;
+  bool fixed_capacity = false;
   bool ready = false;
   uint64_t participants = 0;
   uint64_t registered_participants = 0;
@@ -292,7 +293,7 @@ public:
                               uint64_t page_bundle, bool can_shrink,
                               uint64_t expected_participants = 0,
                               uint64_t minimum_pages = 0);
-  void ready_control_pool(size_t slot);
+  void ready_control_pool(size_t slot, bool fixed_capacity = false);
   // Whether a ready pool can shrink now. An engine that can no longer evict
   // what a lower max needs clears it, so the max reports unsupported and
   // only caps growth; setting it again resumes the shrink.
