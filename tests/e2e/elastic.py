@@ -174,6 +174,16 @@ def burst(srv: Server, pool: ThreadPoolExecutor, n: int, seed: int) -> list[cl.R
     return [f.result() for f in futures]
 
 
+def wait_for_growth(usage: Usage, srv: Server, baseline: int, target: float) -> int:
+    """Return the sample that triggered B's load, even if A frees pages immediately after."""
+    deadline = time.monotonic() + 120
+    while True:
+        held = usage.used(srv) - baseline
+        if held >= target or time.monotonic() >= deadline:
+            return held
+        time.sleep(1)
+
+
 def drain(usage: Usage, srv: Server, timeout: float = 60) -> int:
     """Reset the server's prefix cache, so that finished requests hold no KV,
     and wait until its usage stops falling; return it."""
@@ -348,12 +358,10 @@ def run_elastic(ct_a: Container, ct_b: Container, pair: ElasticPair, run_id: str
             contention_start = log_a.stat().st_size if log_a.exists() else 0
             fa = pool.submit(burst, a, pool, n[a.ipc], 30_000)
             if pair.tp_a > 1:
-                deadline = time.time() + 120
-                while usage.used(a) - a_after < 0.5 * a_growth and time.time() < deadline:
-                    time.sleep(1)
-                held = usage.used(a) - a_after
+                target = 0.5 * a_growth
+                held = wait_for_growth(usage, a, a_after, target)
                 mem["a_held_at_b_load"] = held / MIB
-                res.add("a_held_at_b_load", held >= 0.5 * a_growth,
+                res.add("a_held_at_b_load", held >= target,
                         f"A held {held / MIB:.0f} of the {a_growth / MIB:.0f} MiB it grew "
                         "when B's load landed")
                 results = burst(b, pool, n[b.ipc], 40_000)

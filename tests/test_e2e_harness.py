@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 import types
+from unittest.mock import Mock
 
 import pytest
 from e2e import client as cl
@@ -80,6 +81,23 @@ def test_elastic_pair_with_a_tp_server():
     case = Case(pair.engine_a, pair.model_a, "c1", tag="elastic", tp=pair.tp_a)
     assert case.name == "elastic-sglang-qwen35_4b-kv_c1-tp2"
     assert case.args()[-2:] == ("--tp-size", "2")
+
+
+@pytest.mark.parametrize("growth, expected, seconds", [
+    ([1776, 2032, 1712], 2032, 1),  # A releases pages just after crossing the threshold.
+    ([1888, 1712], 1888, 0),
+    ([1776] * 120 + [1712], 1712, 120),
+])
+def test_wait_for_growth_returns_the_triggering_sample(monkeypatch, growth, expected, seconds):
+    from e2e import elastic
+
+    sleeps: list[float] = []
+    clock = types.SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append)
+    monkeypatch.setattr(elastic, "time", clock)
+    usage = Mock()
+    usage.used.side_effect = [80 + value for value in growth]
+    assert elastic.wait_for_growth(usage, Mock(), 80, 1888) == expected
+    assert sum(sleeps) == seconds
 
 
 def test_host_gpu_is_the_runs_gpu_at_the_container_index(tmp_path, monkeypatch):
