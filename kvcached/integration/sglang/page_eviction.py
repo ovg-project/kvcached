@@ -207,11 +207,6 @@ class _RadixBlockIndex:
                 self.block_owners[block_id] = node
                 self.block_offsets[block_id] = offset
 
-    def count_tokens(self, nodes: Dict[Any, int]) -> int:
-        return sum(
-            int(self.node_value(node).numel()) - split_len for node, split_len in nodes.items()
-        )
-
 
 def _evictable_radix_nodes(radix_cache: Any) -> Set[Any]:
     """Return every node reachable by repeatedly evicting current leaves."""
@@ -258,11 +253,11 @@ def _align_radix_eviction_budget(radix_cache: Any, num_tokens: int) -> int:
     return min(aligned_tokens, _evictable_size(radix_cache))
 
 
-def _radix_suffix_closure(
-    index: _RadixBlockIndex,
-    plans: Sequence[_RadixSuffixPlan],
-) -> Optional[Tuple[List[_RadixSuffixPlan], Dict[Any, int]]]:
-    """Normalize suffix roots and expand them to their descendant closure."""
+def _radix_suffix_roots(plans: Sequence[_RadixSuffixPlan]) -> List[_RadixSuffixPlan]:
+    """Keep the earliest split per node and drop descendants of planned roots."""
+    if len(plans) == 1:
+        return list(plans)
+
     split_by_node: Dict[Any, int] = {}
     for node, split_len in plans:
         previous = split_by_node.get(node)
@@ -276,16 +271,28 @@ def _radix_suffix_closure(
             ancestor = ancestor.parent
         if ancestor is None:
             roots.append((node, split_len))
+    return roots
 
+
+def _radix_suffix_closure(
+    index: _RadixBlockIndex,
+    roots: Sequence[_RadixSuffixPlan],
+    token_budget: int,
+) -> Optional[Tuple[Dict[Any, int], int]]:
+    """Stop expanding as soon as the disjoint suffixes exceed the budget."""
     closure: Dict[Any, int] = {}
+    token_cost = 0
     stack = list(roots)
     while stack:
         node, retained_prefix = stack.pop()
         if node not in index.node_blocks or index.node_lock_ref(node) != 0:
             return None
+        token_cost += int(index.node_value(node).numel()) - retained_prefix
+        if token_cost > token_budget:
+            return None
         closure[node] = retained_prefix
         stack.extend((child, 0) for child in node.children.values())
-    return roots, closure
+    return closure, token_cost
 
 
 def _select_page_aware_plan(
@@ -354,16 +361,12 @@ def _select_page_aware_plan(
             block_offset = index.block_offsets[block_id]
             previous = split_by_node.get(owner)
             split_by_node[owner] = block_offset if previous is None else min(previous, block_offset)
-        plan = _radix_suffix_closure(
-            index,
+        suffix_plans = _radix_suffix_roots(
             [
                 (node, block_offset * logical_page_size)
                 for node, block_offset in split_by_node.items()
-            ],
+            ]
         )
-        if plan is None:
-            continue
-        suffix_plans, closure = plan
         if not can_split and any(split_len > 0 for _, split_len in suffix_plans):
             continue
         plan_key = frozenset(suffix_plans)
@@ -371,9 +374,10 @@ def _select_page_aware_plan(
             continue
         seen_plans.add(plan_key)
 
-        token_cost = index.count_tokens(closure)
-        if token_cost > token_budget:
+        plan = _radix_suffix_closure(index, suffix_plans, token_budget)
+        if plan is None:
             continue
+        closure, token_cost = plan
 
         selected_blocks: Dict[int, int] = {}
         for node, split_len in closure.items():
@@ -422,10 +426,7 @@ def _select_page_aware_plan(
 
     # Normalize roots once, after selection, rather than repeatedly walking
     # the growing set of previously selected descendants for each candidate.
-    plan = _radix_suffix_closure(index, selected_plans)
-    assert plan is not None
-    roots, _closure = plan
-    return _RadixEvictionSelection(roots, selected_tokens)
+    return _RadixEvictionSelection(_radix_suffix_roots(selected_plans), selected_tokens)
 
 
 def _split_eviction_suffixes(
