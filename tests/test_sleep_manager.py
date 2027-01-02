@@ -984,18 +984,46 @@ async def test_concurrent_first_requests_share_one_probe(fake_vllm, monkeypatch)
     assert probes == ["m"]
 
 
-async def test_model_without_vllm_config_is_verified_without_a_probe(
-        monkeypatch):
+async def test_unknown_model_is_verified_without_a_probe(monkeypatch):
     manager = SleepManager(SleepConfig(), traffic_monitor=TrafficMonitor())
-    manager.config.sglang_models_config["s"] = {"host": "127.0.0.1", "port": "1"}
     probe = AsyncMock(return_value=None)
     monkeypatch.setattr(manager, "check_model_sleep_status", probe)
-
-    await manager.resync_sleep_state_if_needed("s")
-
+    await manager.resync_sleep_state_if_needed("u")
     probe.assert_not_awaited()
-    assert "s" in manager._verified
-    assert "s" not in manager._model_locks
+    assert "u" in manager._verified and "u" not in manager._model_locks
+
+
+@pytest.mark.parametrize("status,mode",
+                         [(True, "abort"), (False, "abort"), (True, "wait")])
+async def test_sglang_model_is_probed_for_sleep_state(monkeypatch, status, mode):
+    manager = SleepManager(SleepConfig(vllm_sleep_mode=mode),
+                           traffic_monitor=TrafficMonitor())
+    manager.config.sglang_models_config["s"] = {"host": "127.0.0.1", "port": "1"}
+    probe = AsyncMock(return_value=status)
+    monkeypatch.setattr(manager, "check_model_sleep_status", probe)
+    await manager.resync_sleep_state_if_needed("s")
+    probe.assert_awaited_once_with("s", timeout=2)
+    assert manager.is_model_sleeping("s") is status and "s" in manager._verified
+    assert "s" not in manager._unknown_sleeps
+
+
+async def test_sglang_probe_without_an_answer_is_retried():
+    headers = {"X-KVCached-Memory-Released": "unknown"}
+
+    async def model_info(request):
+        return web.json_response({}, headers=headers)
+
+    app = web.Application()
+    app.router.add_get("/model_info", model_info)
+    async with TestServer(app) as server:
+        manager = SleepManager(SleepConfig(), traffic_monitor=TrafficMonitor())
+        manager.config.sglang_models_config["s"] = {"host": server.host, "port": server.port}
+        await manager.resync_sleep_state_if_needed("s")
+        assert "s" not in manager._verified
+        headers["X-KVCached-Memory-Released"] = "0"
+        manager._last_failed_probe["s"] -= _RESYNC_RETRY_SECONDS
+        await manager.resync_sleep_state_if_needed("s")
+        assert "s" in manager._verified and not manager.is_model_sleeping("s")
 
 
 async def test_mute_engine_is_probed_once_with_a_short_timeout(fake_vllm):

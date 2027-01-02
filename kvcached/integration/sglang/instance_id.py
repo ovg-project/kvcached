@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bind SGLang memory operations to one HTTP server lifetime."""
 
+import asyncio
 from functools import wraps
 from types import ModuleType
 from uuid import uuid4
 
 INSTANCE_HEADER = "X-KVCached-Instance-ID"
 _HEADER = INSTANCE_HEADER.lower().encode()
+_STATE_HEADER = b"x-kvcached-memory-state"
+_RELEASED_HEADER = b"x-kvcached-memory-released"
+_pending_probes: set = set()
 
 
 def _route_path(scope: dict) -> str:
@@ -67,11 +71,26 @@ def patch_http_server(server: ModuleType) -> None:
                 manager.server_status == server.ServerStatus.Starting or manager.gracefully_exit
             ):
                 return await app(scope, receive, send)
+            released = None
+            asked = any(name.lower() == _STATE_HEADER for name, _ in scope.get("headers", ()))
+            get_state = getattr(manager, "get_internal_state", None)
+            if path == "/model_info" and asked and get_state is not None:
+                try:
+                    probe = asyncio.create_task(get_state())
+                    _pending_probes.add(probe)
+                    probe.add_done_callback(_pending_probes.discard)
+                    probe.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                    states = await asyncio.wait_for(asyncio.shield(probe), 1)
+                    released = "1" if any(s.get("offload_tags") for s in states) else "0"
+                except Exception:
+                    released = "unknown"
 
             async def send_with_id(message):
                 if message["type"] == "http.response.start" and message["status"] == 200:
                     headers = list(message.get("headers") or ())
                     headers.append((_HEADER, instance))
+                    if released is not None:
+                        headers.append((_RELEASED_HEADER, released.encode()))
                     message = {**message, "headers": headers}
                 await send(message)
 

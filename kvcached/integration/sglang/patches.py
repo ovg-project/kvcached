@@ -5103,6 +5103,30 @@ class SchedulerSharedBudgetPatch(VersionAwarePatch, BasePatch):
         return _patched
 
 
+class SchedulerMemoryStatePatch(BasePatch):
+    library = "sglang"
+    target_module = "sglang.srt.managers.scheduler"
+    target_class = "Scheduler"
+
+    def apply(self, sched_mod: types.ModuleType) -> bool:
+        scheduler = self._get_target_class(sched_mod)
+        original = getattr(scheduler, "get_internal_state", None)
+        if original is None or self._is_already_patched(original):
+            return original is not None
+
+        @functools.wraps(original)
+        def _patched(owner, recv_req):
+            result = original(owner, recv_req)
+            # Before 0.5.13 the tags live on the scheduler itself.
+            tags = getattr(owner, "weight_updater", owner).offload_tags
+            result.internal_state["offload_tags"] = sorted(tags)
+            return result
+
+        self._mark_as_patched(_patched)
+        scheduler.get_internal_state = _patched
+        return True
+
+
 class SchedulerMemoryLeakPatch(VersionAwarePatch, BasePatch):
     """Patch SGLang scheduler to suppress memory leak check when kvcached is enabled"""
 

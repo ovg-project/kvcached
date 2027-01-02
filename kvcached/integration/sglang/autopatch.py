@@ -55,6 +55,7 @@ from kvcached.integration.sglang.patches import (
     SchedulerCapacityMissPatch,
     SchedulerIdleLimitPatch,
     SchedulerMemoryLeakPatch,
+    SchedulerMemoryStatePatch,
     SchedulerSharedBudgetPatch,
     SGLangLegacyVirtualKVCapacityPatch,
     SGLangVirtualKVCapacityPatch,
@@ -116,6 +117,7 @@ def _patch_sglang(_sglang: types.ModuleType) -> None:
             (SGLangVirtualKVCapacityPatch(), ">=0.5.16"),
             (ResidentDSAPoolPatch(), ">=0.5.20"),
             (SchedulerMemoryLeakPatch(), SGLANG_ALL_RANGE),
+            (SchedulerMemoryStatePatch(), SGLANG_ALL_RANGE),
             # A kvcached pool can miss after admission. These turn the
             # miss into a retried prefill instead of a scheduler exit
             # (#547); they read the 0.5.20 batch and request shapes.
