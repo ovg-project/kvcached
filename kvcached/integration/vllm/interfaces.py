@@ -9,7 +9,7 @@ import torch
 from kvcached import runtime_reservations
 from kvcached.device import current_device_string, get_device_module
 from kvcached.kv_cache_manager import KVCacheManager
-from kvcached.kv_geometry import PAGE_GRANULARITY
+from kvcached.kv_geometry import PAGE_GRANULARITY, backing_blocks_for_capacity
 from kvcached.observability import (
     RuntimeReservationSnapshot,
     build_runtime_snapshot,
@@ -52,6 +52,8 @@ _pp_rank: int = 0
 _contiguous_layout: bool = CONTIGUOUS_LAYOUT
 _is_worker: bool = False
 _startup_cleanup_pending = False
+_explicit_kv_cache_memory_bytes: Optional[int] = None
+_backing_rounding_warned: set[tuple[int, int, int]] = set()
 # Geometry of the KV cache tensors created by alloc_kv_cache() in this
 # process, keyed by group_id: the per-layer capacity actually reserved
 # (num_blocks, ftensor_bytes_per_layer) and the num_layers / num_kv_buffers
@@ -66,6 +68,19 @@ _created_kv_tensor_capacity: Dict[int, Dict[str, int]] = {}
 # reported record cannot drift apart.
 SUPPORTED_ATTENTION_TYPES = ("MHA", "GQA", "MLA", "HYBRID_LINEAR")
 SUPPORTED_KV_LAYOUTS = ("NHD", "HND")
+
+
+def set_explicit_kv_cache_memory_bytes(budget_bytes: Optional[int]) -> None:
+    """Record an explicit ``--kv-cache-memory-bytes`` budget for startup checks."""
+    global _explicit_kv_cache_memory_bytes
+    _explicit_kv_cache_memory_bytes = (
+        budget_bytes
+        if isinstance(budget_bytes, int)
+        and not isinstance(budget_bytes, bool)
+        and budget_bytes > 0
+        else None
+    )
+    _backing_rounding_warned.clear()
 
 
 def should_use_worker_ipc() -> bool:
@@ -1114,9 +1129,10 @@ def _validate_registered_managers(group_id: int, record: Dict[str, int]) -> None
     for manager, _ in get_registered_kv_cache_pools(integration="vllm"):
         if manager.group_id != group_id:
             continue
+        logical_blocks = getattr(manager, "max_block_id", None)
         _validate_manager_against_created_tensors(
             record,
-            manager.num_blocks,
+            manager.num_blocks if logical_blocks is None else logical_blocks,
             manager.block_mem_size,
             manager.num_layers,
             manager.num_kv_buffers,
@@ -1197,17 +1213,54 @@ def _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_
     resolved_page_size = get_page_size_for_block(block_bytes, PAGE_SIZE) if page_size is None else page_size
     if page_size is not None and (page_size <= 0 or page_size % PAGE_GRANULARITY):
         raise KVCachedConfigError("Manager page size must be a positive multiple of 2 MiB")
-    num_blocks = _resolve_manager_num_blocks(
+    logical_num_blocks = _resolve_manager_num_blocks(
         num_blocks, block_size, cell_size, num_layers, num_kv_buffers, group_id, resolved_page_size
     )
-    if page_size is not None and num_blocks * block_bytes < page_size:
+    if page_size is not None and logical_num_blocks * block_bytes < page_size:
         minimum = (page_size + block_bytes - 1) // block_bytes
         raise KVCachedConfigError(
-            f"KV pool has {num_blocks} blocks and needs at least {minimum} for one physical page"
+            f"KV pool has {logical_num_blocks} blocks and needs at least {minimum} for one physical page"
         )
+    backing_num_blocks = backing_blocks_for_capacity(
+        logical_num_blocks, block_bytes, resolved_page_size
+    )
+    backing_bytes = (
+        (backing_num_blocks * block_bytes // resolved_page_size)
+        * resolved_page_size
+        * num_layers
+        * num_kv_buffers
+    )
+    if (
+        _explicit_kv_cache_memory_bytes is not None
+        and backing_num_blocks > logical_num_blocks
+        and backing_bytes > _explicit_kv_cache_memory_bytes
+    ):
+        warn_key = (group_id, _explicit_kv_cache_memory_bytes, backing_bytes)
+        if warn_key not in _backing_rounding_warned:
+            _backing_rounding_warned.add(warn_key)
+            mib = 1024 * 1024
+            configured_mib = (
+                f"{_explicit_kv_cache_memory_bytes / mib:.1f}".rstrip("0").rstrip(".")
+            )
+            backing_mib = f"{backing_bytes / mib:.1f}".rstrip("0").rstrip(".")
+            logger.warning(
+                "Whole-page KV backing exceeds explicit --kv-cache-memory-bytes: "
+                "%s MiB configured (%d bytes), up to %s MiB (%d bytes) of "
+                "physical backing if fully mapped (%d logical blocks -> %d backing "
+                "blocks, page_size=%d bytes, group_id=%d). Extra physical pages are "
+                "governed by the available GPU physical budget and any explicit kvctl limit.",
+                configured_mib,
+                _explicit_kv_cache_memory_bytes,
+                backing_mib,
+                backing_bytes,
+                logical_num_blocks,
+                backing_num_blocks,
+                resolved_page_size,
+                group_id,
+            )
 
     manager = KVCacheManager(
-        num_blocks,
+        backing_num_blocks,
         block_size,
         cell_size,
         num_layers,
@@ -1220,6 +1273,8 @@ def _create_cache_manager(num_blocks, block_size, cell_size, num_layers, num_kv_
         pool_name=pool_name,
         defer_physical_release=_async_sched,
         page_size=resolved_page_size,
+        logical_num_blocks=logical_num_blocks,
+        max_block_id=logical_num_blocks,
         permanent_block_ids=permanent_block_ids,
         reserve_padding_together=bool(permanent_block_ids),
     )
