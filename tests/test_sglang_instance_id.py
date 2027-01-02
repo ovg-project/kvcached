@@ -283,6 +283,9 @@ async def test_cancelled_instance_check_releases_request(engine):
     finally:
         engine.unblock.set()
     engine.instance = "replacement"
+    # The wake outlives the request; health checks fail until it is done.
+    async with engine.manager._model_locks["m"]:
+        pass
     assert all((await engine.router.health_check("m")).values())
 
 

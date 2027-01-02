@@ -3,10 +3,11 @@
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 import yaml
 from aiohttp import web
@@ -20,6 +21,7 @@ from utils import (
     extract_kv_policy,
     extract_models_mapping,
     resolve_kv_ledger_dir,
+    run_to_completion,
     set_ulimit,
 )
 
@@ -209,6 +211,18 @@ def _abort_downstream_stream(request: web.Request) -> None:
         transport.close()
 
 
+def _ignore_disconnect(
+    handler: Callable[[web.Request], Awaitable[web.Response]]
+) -> Callable[[web.Request], Awaitable[web.Response]]:
+    """Finish a state-changing action even if its client leaves midway."""
+
+    @functools.wraps(handler)
+    async def wrapper(request: web.Request) -> web.Response:
+        return await run_to_completion(handler(request))
+
+    return wrapper
+
+
 class MultiLLMFrontend:
 
     def __init__(self,
@@ -270,18 +284,18 @@ class MultiLLMFrontend:
         self.app.router.add_get('/sleep/candidates',
                                 self.handle_sleep_candidates)
         self.app.router.add_post('/action/sleep/{model_name}',
-                                 self.handle_model_sleep)
+                                 _ignore_disconnect(self.handle_model_sleep))
         self.app.router.add_post('/action/reconcile_sleep/{model_name}',
                                  self.handle_reconcile_sleep)
         self.app.router.add_post('/action/wakeup/{model_name}',
-                                 self.handle_model_wakeup)
+                                 _ignore_disconnect(self.handle_model_wakeup))
 
         # kvcached ledger status and control endpoints
         self.app.router.add_get('/kv/status', self.handle_kv_status)
         self.app.router.add_get('/kv/status/{model_name}',
                                 self.handle_model_kv_status)
         self.app.router.add_post('/kv/action/{model_name}',
-                                 self.handle_kv_action)
+                                 _ignore_disconnect(self.handle_kv_action))
 
     async def handle_completion(self, request: web.Request) -> web.StreamResponse:
         """Handle completion requests"""
@@ -953,7 +967,9 @@ class MultiLLMFrontend:
         # Start LLM servers based on the configuration
         # await self.router.start_llm_servers()
 
-        runner = web.AppRunner(self.app)
+        # Cancel the handler when its client leaves. That closes the upstream
+        # connection, which is how the engine learns to abort the request.
+        runner = web.AppRunner(self.app, handler_cancellation=True)
         await runner.setup()
         site = web.TCPSite(runner, '0.0.0.0', self.port)
         await site.start()

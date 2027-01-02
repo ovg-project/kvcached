@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import asyncio
 import resource
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Coroutine, Dict, List, Mapping, Optional, Set, TypeVar
 
 from kv_control import (
     check_unique_ipc_names,
@@ -20,6 +21,19 @@ from kv_policy import KVInstanceTarget, KVPolicyConfig, parse_kv_target
 from kvcached.utils import get_kvcached_logger
 
 logger = get_kvcached_logger()
+
+T = TypeVar("T")
+
+# The event loop only keeps weak references to tasks.
+_detached_tasks: Set[asyncio.Task] = set()
+
+
+async def run_to_completion(coro: Coroutine[Any, Any, T]) -> T:
+    """Await ``coro``, but let it finish in the background if the caller is cancelled."""
+    task = asyncio.ensure_future(coro)
+    _detached_tasks.add(task)
+    task.add_done_callback(_detached_tasks.discard)
+    return await asyncio.shield(task)
 
 
 def extract_models_mapping(
